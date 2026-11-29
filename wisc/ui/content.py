@@ -24,7 +24,7 @@ from PyQt6.QtWidgets import (
 from wisc.mods.markdown import normalize_mod_markdown
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    REVEAL_TOTAL_MS, GlassButton, GlassMenu, build_profile_actions_menu, compose_profile_surface,
+    REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, build_profile_actions_menu, compose_profile_surface,
     enable_smooth_scroll, paint_glass, paint_profile_actions, paint_profile_caption, paint_switch,
     reveal_wave_sample, reveal_wave_window, text_label,
 )
@@ -300,6 +300,7 @@ class ContentList(QListView):
         self.setMouseTracking(True)
         self.viewport().setAutoFillBackground(False)
         enable_smooth_scroll(self)
+        attach_bottom_fade(self)
         self.source = ContentListModel(self)
         self.proxy = ContentFilterModel(self)
         self.proxy.setSourceModel(self.source)
@@ -317,6 +318,12 @@ class ContentList(QListView):
         self._wave_anim.setDuration(REVEAL_TOTAL_MS)
         self._wave_anim.valueChanged.connect(self._on_wave_step)
         images.ready.connect(self._image_ready)
+
+    def updateGeometries(self) -> None:
+        super().updateGeometries()
+        bar = self.verticalScrollBar()
+        if bar.maximum() > 0:
+            bar.setMaximum(bar.maximum() + 36)
 
     def _on_wave_step(self, value: object) -> None:
         self._wave_progress = float(value)
@@ -705,6 +712,7 @@ class ContentMarkdown(QTextBrowser):
         self.setOpenExternalLinks(False)
         self.viewport().setAutoFillBackground(False)
         enable_smooth_scroll(self)
+        attach_bottom_fade(self)
         self.images = images
         self._accent: QColor | None = None
         self._resources: dict[str, QUrl] = {}

@@ -115,6 +115,10 @@ class HomePage(QWidget):
         self.folder_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
         self.folder_button.clicked.connect(lambda: self._request(self.folder_requested))
         actions.addWidget(self.folder_button)
+        self.logs_button = GlassButton("Logs")
+        self.logs_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        self.logs_button.clicked.connect(self.logs_requested.emit)
+        actions.addWidget(self.logs_button)
         actions.addStretch(1)
         hero.addLayout(actions)
         hero.addStretch(2)
@@ -160,10 +164,6 @@ class HomePage(QWidget):
         self.status.setFont(ui_font(theme.FONT_DETAIL))
         self.status.setProperty("muted", True)
         footer.addWidget(self.status, 1)
-        logs = GlassButton("Logs")
-        logs.setFixedHeight(theme.COMPACT_HEIGHT)
-        logs.clicked.connect(self.logs_requested.emit)
-        footer.addWidget(logs)
         layout.addLayout(footer)
 
         if profiles:

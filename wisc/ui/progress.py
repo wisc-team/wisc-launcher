@@ -6,7 +6,7 @@ from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
 
 from wisc.ui import theme as theme
-from wisc.ui.components import ElidedLabel, GlassButton, GlassPanel, text_label
+from wisc.ui.components import ElidedLabel, text_label
 from wisc.ui.theme import ui_font
 
 
@@ -32,23 +32,20 @@ class ProgressHost(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(theme.PAGE_MARGINS[0], 4, theme.PAGE_MARGINS[2], 8)
         layout.setSpacing(0)
-        self.text_row = GlassPanel(parent, radius=theme.RADIUS_BUTTON, opacity=0.82)
-        self.text_row.setFixedHeight(36)
+        self.text_row = QWidget(parent)
+        self.text_row.setFixedHeight(20)
+        self.text_row.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.text_row.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         header = QHBoxLayout(self.text_row)
-        header.setContentsMargins(12, 4, 8, 4)
+        header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(12)
         self.status = ElidedLabel()
         self.status.setFont(ui_font(theme.FONT_BODY))
         self.status.setProperty("progressStatus", True)
         header.addWidget(self.status, 1)
-        self.detail = text_label("", theme.FONT_DETAIL)
-        self.detail.setStyleSheet("color: #FFFFFF;")
+        self.detail = text_label("", theme.FONT_DETAIL, muted=True)
         self.detail.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(self.detail)
-        self.cancel = GlassButton("Cancel")
-        self.cancel.setFixedHeight(28)
-        self.cancel.clicked.connect(self._cancel)
-        header.addWidget(self.cancel)
         if parent is None:
             layout.addWidget(self.text_row)
         else:
@@ -67,7 +64,7 @@ class ProgressHost(QWidget):
         left, _, right, _ = theme.PAGE_MARGINS
         width = max(0, parent.width() - left - right)
         height = self.text_row.height()
-        y = max(0, self.y() - height - 4)
+        y = max(0, self.y() - height)
         self.text_row.setGeometry(left, y, width, height)
         if self.text_row.isVisible():
             self.text_row.raise_()
@@ -109,7 +106,6 @@ class ProgressHost(QWidget):
             self.text_row.hide()
             self.status.setText("")
             self.detail.setText("")
-            self.cancel.hide()
             self.bar.setRange(0, 1000)
             self.bar.setValue(0)
             return
@@ -127,8 +123,6 @@ class ProgressHost(QWidget):
             details.append(f"+{len(self._operations) - 1} more")
         self.detail.setText(" \u00b7 ".join(details))
         self.detail.setVisible(bool(details))
-        self.cancel.setVisible(operation.cancelable is not None)
-        self.cancel.setEnabled(bool(operation.cancelable))
         self.bar.setRange(0, 0 if operation.value is None else 1000)
         if operation.value is not None:
             self.bar.setValue(operation.value)

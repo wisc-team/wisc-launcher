@@ -1,4 +1,4 @@
-"""Cross-platform Wisc title bar with isolated native Windows enhancements."""
+"""Cross-platform Wisc title bar and left icon rail with isolated native Windows enhancements."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRect
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractButton, QApplication, QHBoxLayout, QLabel, QMainWindow,
-    QPushButton, QWidget,
+    QPushButton, QVBoxLayout, QWidget,
 )
 
 from wisc.core.paths import ASSETS_DIR
@@ -22,7 +22,12 @@ if TYPE_CHECKING:
     from wisc.ui.native import NativeWindow
 
 
-TITLE_BAR_HEIGHT = 52
+TITLE_BAR_HEIGHT = 46
+SIDE_RAIL_WIDTH = 72
+SIDE_RAIL_ICON_SIZE = 24
+SIDE_RAIL_BTN_W = 54
+SIDE_RAIL_BTN_H = 48
+SIDE_RAIL_BTN_SPACING = 8
 
 
 def navigation_icon(page: str, color: str) -> QIcon:
@@ -37,10 +42,10 @@ class WindowButton(QAbstractButton):
         self.action, self._window = action, window
         self._accent = theme.DEFAULT_ACCENT
         self.native_hover = False
-        self.setFixedSize(40, 40)
+        self.setFixedSize(36, 36)
         self.setToolTip(action.capitalize())
         self.setAccessibleName(action.capitalize())
-        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clicked.connect(lambda: window.request_window_action(self.action))
 
@@ -55,8 +60,7 @@ class WindowButton(QAbstractButton):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if (self.native_hover or self.underMouse() or self.isDown()
-                or (self.hasFocus() and self.property("keyboardFocus"))):
+        if self.native_hover or self.underMouse() or self.isDown():
             tint = QColor(self._accent) if self.action == "close" else QColor(TEXT)
             tint.setAlpha(theme.WINDOW_PRESSED_ALPHA if self.isDown() else theme.WINDOW_HOVER_ALPHA)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -65,25 +69,25 @@ class WindowButton(QAbstractButton):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(self._accent if self.action == "close" else TEXT), theme.STROKE_ICON))
         if self.action == "minimize":
-            painter.drawLine(15, 20, 25, 20)
+            painter.drawLine(13, 18, 23, 18)
         elif self.action == "close":
-            painter.drawLine(15, 15, 25, 25)
-            painter.drawLine(25, 15, 15, 25)
+            painter.drawLine(13, 13, 23, 23)
+            painter.drawLine(23, 13, 13, 23)
         elif self._window.window_maximized:
             rear = QPainterPath()
-            rear.moveTo(17, 16)
-            rear.lineTo(17, 14)
-            rear.lineTo(26, 14)
-            rear.lineTo(26, 23)
-            rear.lineTo(24, 23)
+            rear.moveTo(15, 14)
+            rear.lineTo(15, 12)
+            rear.lineTo(24, 12)
+            rear.lineTo(24, 21)
+            rear.lineTo(22, 21)
             painter.drawPath(rear)
-            painter.drawRect(QRectF(14, 17, 9, 9))
+            painter.drawRect(QRectF(12, 15, 9, 9))
         else:
-            painter.drawRect(QRectF(15, 15, 10, 10))
+            painter.drawRect(QRectF(13, 13, 10, 10))
 
 
 class _NavTabButton(QPushButton):
-    """Top navigation button with hover fade and smooth icon tint crossfade."""
+    """Side-rail navigation button with hover fade and smooth icon tint crossfade."""
 
     def __init__(self, page: str, label: str, parent: QWidget | None = None):
         super().__init__(parent)
@@ -94,8 +98,8 @@ class _NavTabButton(QPushButton):
         self._pixmaps: dict[tuple[str, float], QPixmap] = {}
 
         self.setObjectName("nav")
-        self.setFixedSize(58, 38)
-        self.setIconSize(QSize(23, 23))
+        self.setFixedSize(SIDE_RAIL_BTN_W, SIDE_RAIL_BTN_H)
+        self.setIconSize(QSize(SIDE_RAIL_ICON_SIZE, SIDE_RAIL_ICON_SIZE))
         self.setToolTip(label)
         self.setAccessibleName(label)
         self.setCheckable(True)
@@ -170,7 +174,7 @@ class _NavTabButton(QPushButton):
 
         focus_active = self.hasFocus() and bool(self.property("keyboardFocus"))
         if self._hover_progress > 0.005 or focus_active:
-            alpha = max(round(10 * self._hover_progress), 14 if focus_active else 0)
+            alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
             painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
@@ -194,106 +198,173 @@ class _NavTabButton(QPushButton):
             painter.drawPixmap(target_rect, accent_px, QRectF(accent_px.rect()))
 
 
-class _NavTabsBar(QWidget):
-    """Tab container painting the sliding active selection pill behind nav icons."""
+class SideRail(GlassPanel):
+    """Left icon rail: nav buttons stacked vertically with sliding highlight pill, settings pinned at bottom."""
+
+    navigation_requested = pyqtSignal(str)
+
+    # Pages shown in top group (order matters)
+    NAV_PAGES = [
+        ("home", "Home"),
+        ("installations", "Library"),
+        ("mods", "Mods & Modpacks"),
+        ("skins", "Skins"),
+    ]
+    BOTTOM_PAGES = [
+        ("options", "Options"),
+    ]
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("tabs")
-        self.setFixedHeight(44)
-        self._accent = theme.DEFAULT_ACCENT
-        self._active_button: _NavTabButton | None = None
-        self._pill_x = 3.0
-        self._pill_width = 58.0
-        self._pill_initialized = False
+        super().__init__(parent, radius=theme.RADIUS_SQUARE, opacity=0.0)
+        self.setFixedWidth(SIDE_RAIL_WIDTH)
 
+        self._accent = theme.DEFAULT_ACCENT
+        self._page = "home"
+        self._icon_colors: dict[str, str] = {}
+        self._active_button: _NavTabButton | None = None
+
+        # Sliding highlight pill Y position
+        self._pill_y = 0.0
+        self._pill_height = float(SIDE_RAIL_BTN_H)
+        self._pill_initialized = False
         self._pill_anim = QVariantAnimation(self)
         self._pill_anim.setDuration(220)
         self._pill_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._pill_anim.valueChanged.connect(self._on_pill_step)
 
+        # Layout: upper-middle nav group matching reference placement, settings pinned near bottom
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 12, 0, 16)
+        layout.setSpacing(SIDE_RAIL_BTN_SPACING)
+
+        self.buttons: dict[str, _NavTabButton] = {}
+
+        layout.addStretch(1)
+
+        for page, label in self.NAV_PAGES:
+            btn = _NavTabButton(page, label, self)
+            btn.clicked.connect(lambda checked=False, k=page: self._request_navigation(k))
+            self.buttons[page] = btn
+            layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        layout.addStretch(2)
+
+        for page, label in self.BOTTOM_PAGES:
+            btn = _NavTabButton(page, label, self)
+            btn.clicked.connect(lambda checked=False, k=page: self._request_navigation(k))
+            self.buttons[page] = btn
+            layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        self.set_current_page("home", animate=False)
+
+    # ------------------------------------------------------------------ #
+    # Sliding highlight pill animation                                     #
+    # ------------------------------------------------------------------ #
+
     def _on_pill_step(self, value: object) -> None:
-        self._pill_x = float(value)
+        self._pill_y = float(value)
         self.update()
 
-    def set_accent(self, accent: str) -> None:
-        if self._accent != accent:
-            self._accent = accent
-            self.update()
-
-    def set_active_button(self, button: _NavTabButton, *, animate: bool = True) -> None:
+    def _set_active_button(self, button: _NavTabButton | None, *, animate: bool = True) -> None:
         self._active_button = button
-        target_x = float(button.x())
-        target_w = float(button.width() or 58)
-        if not animate or not self.isVisible() or not self._pill_initialized or button.width() <= 0:
-            self._pill_anim.stop()
-            self._pill_x = target_x
-            self._pill_width = target_w
-            self._pill_initialized = button.width() > 0
+        if button is None:
             self.update()
             return
-        if abs(target_x - self._pill_x) < 0.5 and self._pill_anim.state() != QAbstractAnimation.State.Running:
-            self._pill_x = target_x
-            self._pill_width = target_w
+        target_y = float(button.y())
+        target_h = float(button.height() or SIDE_RAIL_BTN_H)
+        if not animate or not self.isVisible() or not self._pill_initialized or button.height() <= 0:
+            self._pill_anim.stop()
+            self._pill_y = target_y
+            self._pill_height = target_h
+            self._pill_initialized = button.height() > 0
+            self.update()
+            return
+        if abs(target_y - self._pill_y) < 0.5 and self._pill_anim.state() != QAbstractAnimation.State.Running:
+            self._pill_y = target_y
+            self._pill_height = target_h
             self.update()
             return
         self._pill_anim.stop()
-        self._pill_anim.setStartValue(self._pill_x)
-        self._pill_anim.setEndValue(target_x)
-        self._pill_width = target_w
+        self._pill_anim.setStartValue(self._pill_y)
+        self._pill_anim.setEndValue(target_y)
+        self._pill_height = target_h
         self._pill_anim.start()
 
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        if self._active_button is not None and not self._pill_initialized:
-            self.set_active_button(self._active_button, animate=False)
+    def set_current_page(self, page: str, *, animate: bool = True) -> None:
+        changed = page != self._page
+        self._page = page
+        for key, btn in self.buttons.items():
+            is_active = key == page
+            btn.set_active(is_active, animate=changed)
+            color = self._accent if is_active else MUTED
+            if self._icon_colors.get(key) != color:
+                btn.setIcon(navigation_icon(key, color))
+                self._icon_colors[key] = color
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        if self._active_button is not None and self._pill_anim.state() != QAbstractAnimation.State.Running:
-            self._pill_x = float(self._active_button.x())
-            self._pill_width = float(self._active_button.width() or 58)
-            self._pill_initialized = self._active_button.width() > 0
+        self._set_active_button(self.buttons.get(page), animate=animate and changed)
+
+    def apply_theme(self, colors: dict[str, str]) -> None:
+        self._accent = colors["btn_primary"]
+        for btn in self.buttons.values():
+            btn.set_accent(self._accent)
+        self.set_current_page(self._page, animate=False)
+
+    def _request_navigation(self, page: str) -> None:
+        self.navigation_requested.emit(page)
 
     def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(255, 255, 255, 4))
-        painter.drawRoundedRect(QRectF(self.rect()), 11.0, 11.0)
+        super().paintEvent(event)  # glass backdrop
         if self._active_button is not None:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
             pill = QColor(self._accent)
             pill.setAlpha(46)
             painter.setBrush(pill)
+            pill_x = (self.width() - SIDE_RAIL_BTN_W) / 2.0
             painter.drawRoundedRect(
-                QRectF(self._pill_x, 3.0, self._pill_width, 38.0),
+                QRectF(pill_x, self._pill_y, SIDE_RAIL_BTN_W, self._pill_height),
                 float(theme.RADIUS_BUTTON),
                 float(theme.RADIUS_BUTTON),
             )
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._active_button is not None and not self._pill_initialized:
+            self._set_active_button(self._active_button, animate=False)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._active_button is not None and self._pill_anim.state() != QAbstractAnimation.State.Running:
+            self._pill_y = float(self._active_button.y())
+            self._pill_height = float(self._active_button.height() or SIDE_RAIL_BTN_H)
+            self._pill_initialized = self._active_button.height() > 0
+
 
 class TitleBar(GlassPanel):
-    navigation_requested = pyqtSignal(str)
+    """Slim top bar: brand on the left, window controls on the right. No nav buttons."""
+
+    navigation_requested = pyqtSignal(str)  # kept for compatibility; not emitted
 
     def __init__(self, window: QMainWindow):
-        super().__init__(radius=theme.RADIUS_SQUARE)
+        super().__init__(radius=theme.RADIUS_SQUARE, opacity=0.0)
         self._window = window
         self.setFixedHeight(TITLE_BAR_HEIGHT)
         row = QHBoxLayout(self)
-        row.setContentsMargins(20, 0, 20, 0)
+        row.setContentsMargins(18, 0, 12, 0)
         row.setSpacing(0)
-        branding = QWidget()
-        branding.setFixedWidth(200)
-        brand = QHBoxLayout(branding)
-        brand.setContentsMargins(15, 0, 0, 0)
+
+        # Brand
+        brand = QHBoxLayout()
+        brand.setContentsMargins(4, 0, 0, 0)
         brand.setSpacing(8)
         logo = QLabel()
-        logo.setContentsMargins(0, 0, 0, 2)
+        logo.setContentsMargins(0, 0, 0, 1)
         logo.setPixmap(artwork_image(str(ASSETS_DIR / "icons" / "wisc_mark.png")).scaledToHeight(
-            22, Qt.TransformationMode.SmoothTransformation,
+            19, Qt.TransformationMode.SmoothTransformation,
         ))
         brand.addWidget(logo)
-        title_label = text_label("Wisc", 20, bold=True)
+        title_label = text_label("Wisc", 18, bold=True)
         title_font = title_label.font()
         title_font.setFamily("Outfit")
         title_font.setVariableAxis(title_font.Tag(b"wght"), 600.0)
@@ -301,65 +372,29 @@ class TitleBar(GlassPanel):
         title_label.setFont(title_font)
         title_label.setStyleSheet(f"color: {TEXT};")
         brand.addWidget(title_label)
-        brand.addStretch(1)
-        row.addWidget(branding)
+        row.addLayout(brand)
         row.addStretch(1)
-        self._tabs = _NavTabsBar()
-        tab_layout = QHBoxLayout(self._tabs)
-        tab_layout.setContentsMargins(3, 3, 3, 3)
-        tab_layout.setSpacing(4)
-        self.buttons: dict[str, _NavTabButton] = {}
-        for page, label in (("home", "Home"), ("installations", "Library"),
-                            ("mods", "Mods & Modpacks"), ("skins", "Skins"), ("options", "Options")):
-            button = _NavTabButton(page, label)
-            button.clicked.connect(lambda checked=False, key=page: self._request_navigation(key))
-            self.buttons[page] = button
-            tab_layout.addWidget(button)
-        row.addWidget(self._tabs)
-        row.addStretch(1)
-        controls = QWidget()
-        controls.setFixedWidth(200)
-        control_layout = QHBoxLayout(controls)
-        control_layout.setContentsMargins(0, 0, 0, 0)
-        control_layout.setSpacing(0)
-        control_layout.addStretch(1)
+
+        # Window controls
         self.window_buttons: dict[str, WindowButton] = {}
         for action in ("minimize", "maximize", "close"):
             button = WindowButton(action, window)
             self.window_buttons[action] = button
-            control_layout.addWidget(button)
-        row.addWidget(controls)
-        self._page = "home"
-        self._accent = theme.DEFAULT_ACCENT
-        self._icon_colors: dict[str, str] = {}
-        self.set_current_page("home")
+            row.addWidget(button)
 
-    def set_current_page(self, page: str) -> None:
-        changed = page != self._page
-        self._page = page
-        for key, button in self.buttons.items():
-            button.set_active(key == page, animate=changed)
-            color = self._accent if key == page else MUTED
-            if self._icon_colors.get(key) != color:
-                button.setIcon(navigation_icon(key, color))
-                self._icon_colors[key] = color
-        active = self.buttons.get(page)
-        if active is not None:
-            self._tabs.set_active_button(active, animate=changed)
+        self._accent = theme.DEFAULT_ACCENT
+        # Legacy compat: kept so app.py's apply_theme can still call title_bar.apply_theme
+        self.buttons: dict[str, _NavTabButton] = {}
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._accent = colors["btn_primary"]
-        self._tabs.set_accent(self._accent)
-        for button in self.buttons.values():
-            button.set_accent(self._accent)
-        self.set_current_page(self._page)
         for button in self.window_buttons.values():
             button._accent = self._accent
             button.update()
 
-    def _request_navigation(self, page: str) -> None:
-        self.set_current_page(self._page)
-        self.navigation_requested.emit(page)
+    def set_current_page(self, page: str) -> None:
+        """No-op — navigation state is now owned by SideRail."""
+        pass
 
     def is_drag_area(self, point: QPoint) -> bool:
         widget = self.childAt(point)
@@ -398,6 +433,8 @@ class TitleBar(GlassPanel):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+
+
 
 
 class FramelessWindow(QMainWindow):

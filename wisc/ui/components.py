@@ -334,6 +334,13 @@ class ArtworkBackground(QWidget):
         for stop, alpha in theme.VIGNETTE_VERTICAL:
             vertical.setColorAt(stop, theme.with_alpha(SURFACE, round(alpha * strength)))
         painter.fillRect(bounds, vertical)
+        if frosted:
+            # Bake a uniform dark wash so the rail, title bar, and all glass
+            # panels share the same near-black tone without each widget
+            # needing an independent additional tint layer.
+            wash = QColor(SURFACE)
+            wash.setAlphaF(theme.FROSTED_BACKDROP_WASH)
+            painter.fillRect(bounds, wash)
 
 
 def paint_glass(widget: QWidget, painter: QPainter, *, radius: float = theme.RADIUS_BUTTON,
@@ -366,7 +373,7 @@ def paint_glass(widget: QWidget, painter: QPainter, *, radius: float = theme.RAD
 
 class GlassPanel(QWidget):
     def __init__(self, parent: QWidget | None = None, *, radius: float = theme.RADIUS_PANEL,
-                 opacity: float = GLASS_OPACITY):
+                 opacity: float = theme.GLASS_CARD_OPACITY):
         super().__init__(parent)
         self._radius, self._opacity = radius, opacity
 
@@ -1654,3 +1661,88 @@ def enable_smooth_scroll(
     filt = SmoothScrollFilter(area, step_px=step_px, decay=decay)
     area._smooth_scroll_filter = filt
     return filt
+
+
+class BottomFadeOverlay(QWidget):
+    """Softly fade the bottom edge of a scrollable viewport into the frosted backdrop."""
+
+    def __init__(self, area: QAbstractScrollArea):
+        super().__init__(area)
+        self._area = area
+        self._viewport = area.viewport()
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._viewport.installEventFilter(self)
+        area.verticalScrollBar().rangeChanged.connect(self._sync_geometry)
+        self._sync_geometry()
+
+    def _sync_geometry(self, *_args) -> None:
+        try:
+            vp = self._area.viewport()
+            if vp is None or vp.width() <= 0 or vp.height() <= 0:
+                return
+            if self._area.verticalScrollBar().maximum() <= 0:
+                self.hide()
+                return
+            vp_geo = vp.geometry()
+            fade_h = max(40, min(64, round(vp_geo.height() * 0.14)))
+            self.setGeometry(
+                vp_geo.x(),
+                vp_geo.y() + max(0, vp_geo.height() - fade_h),
+                vp_geo.width(),
+                fade_h,
+            )
+            self.show()
+            self.raise_()
+        except RuntimeError:
+            return
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            try:
+                if watched is self._viewport:
+                    self._sync_geometry()
+            except RuntimeError:
+                return False
+        return False
+
+    def paintEvent(self, event) -> None:
+        if self.width() <= 0 or self.height() <= 0:
+            return
+        source = self.parentWidget()
+        while source is not None and not isinstance(source, ArtworkBackground):
+            central_widget = getattr(source, "centralWidget", None)
+            if callable(central_widget) and isinstance(central_widget(), ArtworkBackground):
+                source = central_widget()
+                break
+            source = source.parentWidget()
+        dpr = self.devicePixelRatioF()
+        strip = QPixmap(max(1, ceil(self.width() * dpr)), max(1, ceil(self.height() * dpr)))
+        strip.setDevicePixelRatio(dpr)
+        strip.fill(Qt.GlobalColor.transparent)
+        p = QPainter(strip)
+        if source is not None:
+            origin = source.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
+            p.translate(-origin.x(), -origin.y())
+            source.paint_artwork(p, frosted=True)
+            p.translate(origin.x(), origin.y())
+        else:
+            p.fillRect(QRectF(self.rect()), QColor(SURFACE))
+        mask = QLinearGradient(0, 0, 0, self.height())
+        mask.setColorAt(0.0, QColor(0, 0, 0, 0))
+        mask.setColorAt(1.0, QColor(0, 0, 0, 255))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        p.fillRect(QRectF(self.rect()), mask)
+        p.end()
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, strip)
+
+
+def attach_bottom_fade(area: QAbstractScrollArea) -> BottomFadeOverlay:
+    """Attach a bottom-edge fade overlay to a QListView or QScrollArea."""
+    existing = getattr(area, "_bottom_fade_overlay", None)
+    if isinstance(existing, BottomFadeOverlay):
+        return existing
+    overlay = BottomFadeOverlay(area)
+    area._bottom_fade_overlay = overlay
+    return overlay

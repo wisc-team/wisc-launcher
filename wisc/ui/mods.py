@@ -353,10 +353,6 @@ class ModsPage(QWidget):
         self.body.addWidget(self.listing)
         self.notice_host = QWidget()
         self.notice_host.setFixedHeight(theme.SEGMENT_HEIGHT)
-        # Keep the notice strip's height reserved so transient messages never resize the list.
-        notice_policy = self.notice_host.sizePolicy()
-        notice_policy.setRetainSizeWhenHidden(True)
-        self.notice_host.setSizePolicy(notice_policy)
         notice = QHBoxLayout(self.notice_host)
         notice.setContentsMargins(0, 0, 0, 0)
         self.notice = ElidedLabel()

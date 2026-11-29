@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Sequence
 
 from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
-from PyQt6.QtWidgets import QApplication, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QHBoxLayout, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
 
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
@@ -33,7 +33,7 @@ from wisc.ui.theme import (
 )
 from wisc.ui.toasts import ToastHost
 from wisc.ui.updates import UpdateController
-from wisc.ui.window import FramelessWindow, TitleBar
+from wisc.ui.window import FramelessWindow, SideRail, TitleBar
 
 if TYPE_CHECKING:
     from wisc.services.discord_presence import DiscordPresence
@@ -239,8 +239,20 @@ class QtLauncherWindow(FramelessWindow):
         self.title_bar = TitleBar(self)
         self.title_bar.navigation_requested.connect(self.navigate)
         layout.addWidget(self.title_bar)
+        self.side_rail = SideRail()
+        self.side_rail.navigation_requested.connect(self.navigate)
         self.pages = QStackedWidget()
-        layout.addWidget(self.pages, 1)
+        content_container = QWidget()
+        content_layout = QVBoxLayout(content_container)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        content_layout.addWidget(self.pages, 1)
+        body_layout = QHBoxLayout()
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(0)
+        body_layout.addWidget(self.side_rail)
+        body_layout.addWidget(content_container, 1)
+        layout.addLayout(body_layout, 1)
         from wisc.core.storage import load_settings
 
         selected_id = str(load_settings().get("last_selected_profile") or "") or None if self._raw_profiles else None
@@ -251,9 +263,9 @@ class QtLauncherWindow(FramelessWindow):
             images=ContentImages(self.services, self),
         )
         self.pages.addWidget(self.home)
-        self.progress_host = ProgressHost(self.background)
+        self.progress_host = ProgressHost(content_container)
         self.progress_host.cancel_requested.connect(self._cancel_operation)
-        layout.addWidget(self.progress_host)
+        content_layout.addWidget(self.progress_host)
         self.toasts = ToastHost(self.background, self._colors["btn_primary"])
         self.toasts.set_bottom_offset(theme.PROGRESS_HOST_HEIGHT + 8)
         self.updater = UpdateController(
@@ -547,6 +559,7 @@ class QtLauncherWindow(FramelessWindow):
             self.presence.set_page("settings" if page == "options" else ("library" if page == "installations" else page))
         self.background.set_frosted(page != "home")
         self.title_bar.set_current_page(page)
+        self.side_rail.set_current_page(page)
         attribute = attributes[page]
         self.progress_host.set_operation("navigation", None)
         if page == "home" or getattr(self, "_" + attribute) is not None or attribute in self._prepared_modules:
@@ -574,7 +587,7 @@ class QtLauncherWindow(FramelessWindow):
         self._start_preparation(page, attribute)
 
     def _nav_origin(self, page: str, target_widget: QWidget) -> QPoint | None:
-        button = self.title_bar.buttons.get(page)
+        button = self.side_rail.buttons.get(page)
         if button is None:
             return None
         global_pos = button.mapToGlobal(QPoint(button.width() // 2, button.height() // 2))
@@ -1096,6 +1109,7 @@ class QtLauncherWindow(FramelessWindow):
             if secondary is not None:
                 secondary.apply_theme(colors)
         self.title_bar.apply_theme(colors)
+        self.side_rail.apply_theme(colors)
         if self.toasts is not None:
             self.toasts.set_accent(colors["btn_primary"])
         if self.updater is not None:
@@ -1122,6 +1136,7 @@ class QtLauncherWindow(FramelessWindow):
         intro, self._intro = self._intro, None
         if intro is not None:
             intro.deleteLater()
+        install_focus_cues().pointer_input()
         if self._home_ready and "library" not in self._prepared_modules:
             self._library_preload.start(75)
 
