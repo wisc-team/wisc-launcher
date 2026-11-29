@@ -11,8 +11,3 @@
 
 - The launcher window can shrink to 1000x620 while keeping the title bar and pages
   usable on smaller displays.
-- Pages that are built the first time you open them (Skins, Settings, Mods), a mod's
-  details view, and the profile editor appear fully drawn instead of playing the
-  rise-and-settle wave over content that is still loading, so there is no
-  half-animated snap. The wave still plays when you return to a page, reopen a mod's
-  details, or reopen the profile editor.

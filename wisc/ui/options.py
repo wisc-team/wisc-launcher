@@ -521,8 +521,7 @@ class OptionsPage(QWidget):
     def show_subpage(self, key: str, *, animate: bool = True) -> None:
         if key == "options_updates":
             key = "options_about"
-        first_build = key not in self._subpages
-        if first_build:
+        if key not in self._subpages:
             build_page = {
                 "options_ui": self._build_appearance_page,
                 "options_java": self._build_java_page,
@@ -539,7 +538,7 @@ class OptionsPage(QWidget):
         if key == "options_java" and hasattr(self, "_sync_java_fields"):
             self._sync_java_fields()
         self.stack.setCurrentWidget(widget)
-        if animate and not first_build and self.isVisible():
+        if animate and self.isVisible():
             self._reveal.reveal(widget, targets=self._cards if key == "options" else None)
 
     def _persist(self, key: str, value: object) -> None:

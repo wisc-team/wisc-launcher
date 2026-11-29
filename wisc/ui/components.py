@@ -1117,6 +1117,10 @@ class _RevealOverlay(QWidget):
         self._progress = progress
         self.update()
 
+    def set_items(self, items: list[tuple[QPixmap, QPointF, float, float]]) -> None:
+        self._items = items
+        self.update()
+
     def paintEvent(self, event) -> None:  # type: ignore[override]
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
@@ -1138,6 +1142,15 @@ class StaggeredReveal(QObject):
         self._offset_y = float(offset_y)
         self._max_items = max_items
         self._widgets: list[QWidget] = []
+        self._watched: list[QWidget] = []
+        self._effects: dict[int, QGraphicsOpacityEffect] = {}
+        self._timings: dict[int, tuple[float, float]] = {}
+        self._wave_origin = QPoint(0, 0)
+        self._explicit_targets: list[QWidget] | None = None
+        self._min_dist = 0.0
+        self._span = 1.0
+        self._refresh_pending = False
+        self._refreshing = False
         self._overlay: _RevealOverlay | None = None
         self._container: QWidget | None = None
         self._generation = 0
@@ -1150,20 +1163,33 @@ class StaggeredReveal(QObject):
         self._anim.finished.connect(self._on_finished)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._container and event.type() in (QEvent.Type.Resize, QEvent.Type.Hide):
-            self.stop()
+        if watched is self._container:
+            if event.type() == QEvent.Type.Hide:
+                self.stop()
+            elif event.type() == QEvent.Type.Resize and event.size() != event.oldSize():
+                self.stop()
+        if (
+            event.type() == QEvent.Type.LayoutRequest
+            and watched in self._watched
+            and not self._refreshing
+            and self._overlay is not None
+            and self._anim.state() == QAbstractAnimation.State.Running
+        ):
+            self._schedule_refresh()
         return super().eventFilter(watched, event)
 
     def stop(self) -> None:
         self._generation += 1
+        self._refresh_pending = False
         if self._anim.state() != QAbstractAnimation.State.Stopped:
             self._anim.stop()
-        if self._container is not None:
+        for watched in self._watched:
             try:
-                self._container.removeEventFilter(self)
+                watched.removeEventFilter(self)
             except RuntimeError:
                 pass
-            self._container = None
+        self._watched.clear()
+        self._container = None
         if self._overlay is not None:
             try:
                 self._overlay.hide()
@@ -1177,12 +1203,15 @@ class StaggeredReveal(QObject):
             except RuntimeError:
                 pass
         self._widgets.clear()
+        self._effects.clear()
+        self._timings.clear()
+        self._explicit_targets = None
 
     def reveal(self, container: QWidget, *, origin: QPoint | None = None,
                targets: list[QWidget] | None = None) -> None:
         self.stop()
         gen = self._generation
-        QTimer.singleShot(0, lambda: self._start_wave(container, origin, targets, gen))
+        QTimer.singleShot(0, lambda: self._start_wave(container, origin, targets, gen, 0))
 
     def _collect_targets(self, container: QWidget) -> list[QWidget]:
         candidates: list[QWidget] = []
@@ -1214,21 +1243,52 @@ class StaggeredReveal(QObject):
             if child.layout() is not None and child.isVisible():
                 child.layout().activate()
 
+    def _snapshot_widget(self, widget: QWidget, container: QWidget) -> tuple[QPixmap, QPointF]:
+        dpr = widget.devicePixelRatioF()
+        pixmap = QPixmap(max(1, round(widget.width() * dpr)), max(1, round(widget.height() * dpr)))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        effect = self._effects.get(id(widget))
+        was_enabled = effect.isEnabled() if effect is not None else False
+        was_translucent = widget.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        if effect is not None and was_enabled:
+            effect.setEnabled(False)
+        widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        try:
+            widget.render(
+                pixmap,
+                QPoint(0, 0),
+                QRegion(),
+                QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren,
+            )
+        finally:
+            widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, was_translucent)
+            if effect is not None and was_enabled:
+                effect.setEnabled(True)
+        pos = QPointF(widget.mapTo(container, QPoint(0, 0)))
+        return pixmap, pos
+
     def _start_wave(self, container: QWidget, origin: QPoint | None,
-                    targets: list[QWidget] | None, gen: int) -> None:
+                    targets: list[QWidget] | None, gen: int, attempt: int = 0) -> None:
         if gen != self._generation:
             return
         try:
             if not container.isVisible():
                 return
-            # A page that has not been laid out yet cannot be animated without snapping.
+            parent = container.parentWidget()
+            if (container.width() <= 8 or container.height() <= 8) and parent is not None and parent.layout() is not None:
+                parent.layout().activate()
             if container.width() <= 8 or container.height() <= 8:
+                if attempt < 2:
+                    QTimer.singleShot(0, lambda: self._start_wave(container, origin, targets, gen, attempt + 1))
                 return
         except RuntimeError:
             return
 
         self._activate_layouts(container)
         wave_origin = origin if origin is not None else QPoint(0, 0)
+        self._wave_origin = wave_origin
+        self._explicit_targets = list(targets) if targets is not None else None
 
         for view in container.findChildren(QListView):
             if view.isVisible() and callable(getattr(view, "reveal_wave", None)):
@@ -1249,39 +1309,90 @@ class StaggeredReveal(QObject):
         min_dist = scored[0][0]
         max_dist = max(scored[-1][0], min_dist + 1.0)
         span = max_dist - min_dist
+        self._min_dist = min_dist
+        self._span = span
 
         overlay_items: list[tuple[QPixmap, QPointF, float, float]] = []
         for dist, widget in scored:
             ratio = (dist - min_dist) / span
             start_t, span_t = reveal_wave_window(ratio)
-            dpr = widget.devicePixelRatioF()
-            pixmap = QPixmap(max(1, round(widget.width() * dpr)), max(1, round(widget.height() * dpr)))
-            pixmap.setDevicePixelRatio(dpr)
-            pixmap.fill(Qt.GlobalColor.transparent)
-            was_translucent = widget.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-            widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-            try:
-                widget.render(
-                    pixmap,
-                    QPoint(0, 0),
-                    QRegion(),
-                    QWidget.RenderFlag.DrawWindowBackground | QWidget.RenderFlag.DrawChildren,
-                )
-            finally:
-                widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, was_translucent)
-            pos = QPointF(widget.mapTo(container, QPoint(0, 0)))
+            pixmap, pos = self._snapshot_widget(widget, container)
             effect = QGraphicsOpacityEffect(widget)
             effect.setOpacity(0.0)
             widget.setGraphicsEffect(effect)
+            self._effects[id(widget)] = effect
+            self._timings[id(widget)] = (start_t, span_t)
             self._widgets.append(widget)
             overlay_items.append((pixmap, pos, start_t, span_t))
 
         self._container = container
-        container.installEventFilter(self)
         rise_scale = self._offset_y / max(REVEAL_RISE_PX, 1e-4)
         self._overlay = _RevealOverlay(container, overlay_items, rise_scale)
+        self._watched = [container]
+        for area in container.findChildren(QScrollArea):
+            inner = area.widget()
+            if inner is not None and inner not in self._watched:
+                self._watched.append(inner)
+        for watched in self._watched:
+            watched.installEventFilter(self)
         self._anim.setDuration(self._duration_ms)
         self._anim.start()
+
+    def _schedule_refresh(self) -> None:
+        if self._refresh_pending:
+            return
+        self._refresh_pending = True
+        gen = self._generation
+        QTimer.singleShot(0, lambda: self._refresh_wave(gen))
+
+    def _refresh_wave(self, gen: int) -> None:
+        self._refresh_pending = False
+        if gen != self._generation or self._overlay is None or self._container is None:
+            return
+        container = self._container
+        self._refreshing = True
+        try:
+            if not container.isVisible():
+                return
+            self._activate_layouts(container)
+            source = self._explicit_targets if self._explicit_targets is not None else self._collect_targets(container)
+            widgets = [w for w in source if w.isVisible()]
+            active_ids = {id(w) for w in widgets}
+            for old in self._widgets:
+                if id(old) not in active_ids:
+                    try:
+                        old.setGraphicsEffect(None)
+                    except RuntimeError:
+                        pass
+                    self._effects.pop(id(old), None)
+                    self._timings.pop(id(old), None)
+            overlay_items: list[tuple[QPixmap, QPointF, float, float]] = []
+            next_widgets: list[QWidget] = []
+            for widget in widgets:
+                wid = id(widget)
+                timing = self._timings.get(wid)
+                if timing is None:
+                    center = widget.mapTo(container, QPoint(widget.width() // 2, widget.height() // 2))
+                    dist = hypot(center.x() - self._wave_origin.x(), center.y() - self._wave_origin.y())
+                    ratio = max(0.0, min(1.0, (dist - self._min_dist) / self._span))
+                    timing = reveal_wave_window(ratio)
+                    self._timings[wid] = timing
+                pixmap, pos = self._snapshot_widget(widget, container)
+                if wid not in self._effects:
+                    effect = QGraphicsOpacityEffect(widget)
+                    effect.setOpacity(0.0)
+                    widget.setGraphicsEffect(effect)
+                    self._effects[wid] = effect
+                next_widgets.append(widget)
+                overlay_items.append((pixmap, pos, timing[0], timing[1]))
+            self._widgets = next_widgets
+            self._overlay.setGeometry(container.rect())
+            self._overlay.set_items(overlay_items)
+            self._overlay.raise_()
+        except RuntimeError:
+            self.stop()
+        finally:
+            self._refreshing = False
 
     def _on_step(self, value: object) -> None:
         if self._overlay is not None:

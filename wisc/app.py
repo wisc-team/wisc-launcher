@@ -552,14 +552,9 @@ class QtLauncherWindow(FramelessWindow):
         if page == "home" or getattr(self, "_" + attribute) is not None or attribute in self._prepared_modules:
             if page == "home":
                 self._refresh_home_account()
-            existed = page == "home" or getattr(self, "_" + attribute, None) is not None
             target_widget = getattr(self, attribute)
             self.pages.setCurrentWidget(target_widget)
-            if existed:
-                self._reveal.reveal(target_widget)
-            else:
-                # A page built on first navigation is shown settled, not animated.
-                self._reveal.stop()
+            self._reveal.reveal(target_widget)
             return
         if self._loading_page is None:
             self._loading_page = QWidget()
@@ -597,11 +592,8 @@ class QtLauncherWindow(FramelessWindow):
                         subpage = self._pending_options_subpage
                         self._pending_options_subpage = None
                         target_widget.show_subpage(subpage, animate=False)
-                    # First appearance: show the settled page instead of animating content
-                    # that is about to change (skin state, mod reload, settings cards), which
-                    # would be cancelled mid-wave and snap into place.
-                    self._reveal.stop()
                     self.pages.setCurrentWidget(target_widget)
+                    self._reveal.reveal(target_widget)
                 except Exception as error:
                     failed(error)
 
@@ -881,17 +873,12 @@ class QtLauncherWindow(FramelessWindow):
     def _open_create_profile(self) -> None:
         self._profile_return_page = self._current_page
         self.background.set_frosted(True)
-        appeared = self._profile_editor is not None
         self.profile_editor.open_profile(
             None,
             existing_profiles=list(self._raw_profiles.values()),
         )
         self.pages.setCurrentWidget(self.profile_editor)
-        if appeared:
-            self._reveal.reveal(self.profile_editor)
-        else:
-            # The editor repopulates versions and choices right after it appears.
-            self._reveal.stop()
+        self._reveal.reveal(self.profile_editor)
 
     def _open_edit_profile(self, profile_id: str) -> None:
         raw = self._raw_profiles.get(profile_id)
@@ -900,16 +887,12 @@ class QtLauncherWindow(FramelessWindow):
             return
         self._profile_return_page = self._current_page
         self.background.set_frosted(True)
-        appeared = self._profile_editor is not None
         self.profile_editor.open_profile(
             raw,
             existing_profiles=list(self._raw_profiles.values()),
         )
         self.pages.setCurrentWidget(self.profile_editor)
-        if appeared:
-            self._reveal.reveal(self.profile_editor)
-        else:
-            self._reveal.stop()
+        self._reveal.reveal(self.profile_editor)
 
     def _close_profile_editor(self) -> None:
         target = self._profile_return_page or "home"

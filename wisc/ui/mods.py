@@ -159,7 +159,6 @@ class ModsPage(QWidget):
         self._details = None
         self._detail_item: ContentItem | None = None
         self._detail_loaded = False
-        self._details_shown = False
         self._profile_task = LatestServiceTask(runner)
         self._context_task = LatestServiceTask(runner)
         self._scan_task = LatestServiceTask(runner)
@@ -927,13 +926,7 @@ class ModsPage(QWidget):
         self.details.set_release(self._release)
         self.body.setCurrentWidget(self.details)
         self._render()
-        # The details page finishes loading right after it appears, so only a returning
-        # visit is animated; a first-open wave would be cancelled and snap into place.
-        if self._details_shown:
-            self._reveal.reveal(self.details)
-        else:
-            self._reveal.stop()
-        self._details_shown = True
+        self._reveal.reveal(self.details)
         self._load_details()
 
     def close_details(self) -> None:
