@@ -11,7 +11,7 @@ from PyQt6.QtCore import (
     QPoint, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, QVariantAnimation,
 )
 from PyQt6.QtGui import (
-    QColor, QIcon, QImageReader, QLinearGradient, QPainter, QPainterPath, QPalette,
+    QColor, QIcon, QImage, QImageReader, QLinearGradient, QPainter, QPainterPath, QPalette,
     QPen, QPixmap, QRadialGradient, QRegion,
 )
 from PyQt6.QtWidgets import (
@@ -1400,6 +1400,230 @@ class StaggeredReveal(QObject):
             self.stop()
         finally:
             self._refreshing = False
+
+    def _on_step(self, value: object) -> None:
+        if self._overlay is not None:
+            self._overlay.set_progress(float(value))
+
+    def _on_finished(self) -> None:
+        self.stop()
+
+
+class _RadialRevealOverlay(QWidget):
+    """Paints a page snapshot expanding radially over the previous page with a soft edge."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        pixmap: QPixmap,
+        origin: QPointF,
+        *,
+        previous_pixmap: QPixmap | None = None,
+        feather_px: float = 56.0,
+    ):
+        super().__init__(parent)
+        self._pixmap = pixmap
+        self._previous_pixmap = previous_pixmap if previous_pixmap is not None and not previous_pixmap.isNull() else None
+        self._origin = origin
+        self._feather_px = max(1.0, float(feather_px))
+        self._progress = 0.0
+        w = float(max(1, parent.width()))
+        h = float(max(1, parent.height()))
+        # Start right where the circle first enters the page so no frames are wasted off-screen.
+        dx_min = 0.0 if 0.0 <= origin.x() <= w else min(abs(origin.x()), abs(origin.x() - w))
+        dy_min = 0.0 if 0.0 <= origin.y() <= h else min(abs(origin.y()), abs(origin.y() - h))
+        self._min_r = hypot(dx_min, dy_min)
+        self._max_r = max(
+            hypot(origin.x() - x, origin.y() - y)
+            for x in (0.0, w)
+            for y in (0.0, h)
+        )
+        dpr = max(1.0, float(pixmap.devicePixelRatio()))
+        self._new_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        self._new_buffer.setDevicePixelRatio(dpr)
+        self._old_buffer: QImage | None = None
+        if self._previous_pixmap is not None:
+            self._old_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            self._old_buffer.setDevicePixelRatio(dpr)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def set_progress(self, progress: float) -> None:
+        self._progress = max(0.0, min(1.0, float(progress)))
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        t = self._progress
+        if self._pixmap.isNull():
+            return
+        if t <= 0.001:
+            if self._previous_pixmap is not None:
+                painter = QPainter(self)
+                painter.drawPixmap(0, 0, self._previous_pixmap)
+            return
+
+        # OutCubic: fast initial expansion from the tab button, smooth settle at the far corners.
+        eased = 1.0 - (1.0 - t) ** 3
+        end_r = self._max_r + self._feather_px
+        outer_r = max(1.0, self._min_r + (end_r - self._min_r) * eased)
+        inner_r = max(0.0, outer_r - self._feather_px)
+        inner_stop = min(0.95, inner_r / outer_r) if outer_r > 0.0 else 0.0
+        center_alpha = round(255 * min(1.0, t / 0.08))
+
+        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        grad = QRadialGradient(self._origin, outer_r)
+        grad.setColorAt(0.0, QColor(0, 0, 0, center_alpha))
+        if inner_stop > 0.01:
+            grad.setColorAt(inner_stop, QColor(0, 0, 0, center_alpha))
+        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+
+        new_painter = QPainter(self._new_buffer)
+        new_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        new_painter.drawPixmap(0, 0, self._pixmap)
+        new_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        new_painter.fillRect(rect, grad)
+        new_painter.end()
+
+        if self._previous_pixmap is not None and self._old_buffer is not None:
+            old_painter = QPainter(self._old_buffer)
+            old_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            old_painter.drawPixmap(0, 0, self._previous_pixmap)
+            old_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            old_painter.fillRect(rect, grad)
+            old_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
+            old_painter.drawImage(0, 0, self._new_buffer)
+            old_painter.end()
+            out_image = self._old_buffer
+        else:
+            out_image = self._new_buffer
+
+        painter = QPainter(self)
+        painter.drawImage(0, 0, out_image)
+
+
+class RadialPageReveal(QObject):
+    """Radial page-appear transition anchored at the selected tab button."""
+
+    def __init__(self, parent: QObject | None = None, *, duration_ms: int = 520, feather_px: float = 56.0):
+        super().__init__(parent)
+        self._duration_ms = duration_ms
+        self._feather_px = feather_px
+        self._container: QWidget | None = None
+        self._target: QWidget | None = None
+        self._previous_pixmap: QPixmap | None = None
+        self._overlay: _RadialRevealOverlay | None = None
+        self._generation = 0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(self._duration_ms)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.Linear)
+        self._anim.valueChanged.connect(self._on_step)
+        self._anim.finished.connect(self._on_finished)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is self._container:
+            if event.type() == QEvent.Type.Hide:
+                self.stop()
+            elif event.type() == QEvent.Type.Resize and event.size() != event.oldSize():
+                self.stop()
+        return super().eventFilter(watched, event)
+
+    def stop(self) -> None:
+        self._generation += 1
+        if self._anim.state() != QAbstractAnimation.State.Stopped:
+            self._anim.stop()
+        if self._container is not None:
+            try:
+                self._container.removeEventFilter(self)
+            except RuntimeError:
+                pass
+            self._container = None
+        if self._overlay is not None:
+            try:
+                self._overlay.hide()
+                self._overlay.deleteLater()
+            except RuntimeError:
+                pass
+            self._overlay = None
+        if self._target is not None:
+            try:
+                self._target.setGraphicsEffect(None)
+            except RuntimeError:
+                pass
+            self._target = None
+        self._previous_pixmap = None
+
+    @staticmethod
+    def capture_widget(container: QWidget, widget: QWidget | None) -> QPixmap | None:
+        if widget is None or not container.isVisible() or container.width() <= 0 or container.height() <= 0:
+            return None
+        try:
+            if widget.size() != container.size():
+                widget.resize(container.size())
+            if widget.layout() is not None:
+                widget.layout().activate()
+            dpr = max(1.0, float(container.devicePixelRatioF()))
+            pixmap = QPixmap(int(round(container.width() * dpr)), int(round(container.height() * dpr)))
+            pixmap.setDevicePixelRatio(dpr)
+            pixmap.fill(Qt.GlobalColor.transparent)
+            prev_effect = widget.graphicsEffect()
+            was_enabled = prev_effect.isEnabled() if prev_effect is not None else False
+            if prev_effect is not None and was_enabled:
+                prev_effect.setEnabled(False)
+            widget.render(pixmap, QPoint(0, 0), flags=QWidget.RenderFlag.DrawChildren)
+            if prev_effect is not None and was_enabled:
+                prev_effect.setEnabled(True)
+            return pixmap
+        except RuntimeError:
+            return None
+
+    def reveal(
+        self,
+        container: QWidget,
+        target: QWidget,
+        *,
+        origin: QPoint | None = None,
+        previous_pixmap: QPixmap | None = None,
+    ) -> None:
+        self.stop()
+        if not container.isVisible() or container.width() <= 0 or container.height() <= 0:
+            return
+        self._container = container
+        self._target = target
+        self._previous_pixmap = previous_pixmap
+        effect = QGraphicsOpacityEffect(target)
+        effect.setOpacity(0.0)
+        target.setGraphicsEffect(effect)
+        container.installEventFilter(self)
+        gen = self._generation
+        QTimer.singleShot(0, lambda: self._begin(gen, origin))
+
+    def _begin(self, gen: int, origin: QPoint | None) -> None:
+        if gen != self._generation or self._container is None or self._target is None:
+            return
+        container = self._container
+        target = self._target
+        pixmap = self.capture_widget(container, target)
+        if pixmap is None:
+            self.stop()
+            return
+
+        origin_pt = QPointF(origin) if origin is not None else QPointF(container.rect().center())
+        self._overlay = _RadialRevealOverlay(
+            container,
+            pixmap,
+            origin_pt,
+            previous_pixmap=self._previous_pixmap,
+            feather_px=self._feather_px,
+        )
+        self._previous_pixmap = None
+        self._overlay.setGeometry(container.rect())
+        self._overlay.show()
+        self._overlay.raise_()
+        self._anim.setDuration(self._duration_ms)
+        self._anim.start()
 
     def _on_step(self, value: object) -> None:
         if self._overlay is not None:

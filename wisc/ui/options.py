@@ -518,6 +518,10 @@ class OptionsPage(QWidget):
         self._build_dashboard()
         self.show_subpage("options", animate=False)
 
+    def is_root_page(self) -> bool:
+        root = self._subpages.get("options")
+        return root is None or self.stack.currentWidget() is root
+
     def show_subpage(self, key: str, *, animate: bool = True) -> None:
         if key == "options_updates":
             key = "options_about"
@@ -566,10 +570,6 @@ class OptionsPage(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(12)
-        back = GlassButton("Back")
-        back.setFixedHeight(theme.COMPACT_HEIGHT)
-        back.clicked.connect(lambda: self.show_subpage("options"))
-        header.addWidget(back)
         header.addWidget(text_label(title, theme.FONT_PAGE_TITLE, bold=True))
         header.addStretch(1)
         if on_reset is not None:

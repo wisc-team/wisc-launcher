@@ -21,7 +21,7 @@ from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
 from wisc.core.themes import get_theme_names
 from wisc.ui import theme as theme
-from wisc.ui.components import ArtworkBackground, StaggeredReveal, resolve_profile_icon_path, text_label
+from wisc.ui.components import ArtworkBackground, RadialPageReveal, StaggeredReveal, resolve_profile_icon_path, text_label
 from wisc.ui.home import HomePage, HomeProfile
 from wisc.ui.images import ContentImages
 from wisc.ui.intro import StartupIntroOverlay
@@ -225,6 +225,7 @@ class QtLauncherWindow(FramelessWindow):
         self._raw_profiles = data.raw_profiles
         self._colors = get_theme(data.theme_name)
         self._reveal = StaggeredReveal(self)
+        self._tab_reveal = RadialPageReveal(self)
         self.presence = data.presence
         self.presence.start()
         self.presence.set_page("home")
@@ -241,7 +242,9 @@ class QtLauncherWindow(FramelessWindow):
         layout.addWidget(self.title_bar)
         self.side_rail = SideRail()
         self.side_rail.navigation_requested.connect(self.navigate)
+        self.side_rail.back_requested.connect(self._go_back)
         self.pages = QStackedWidget()
+        self.pages.currentChanged.connect(lambda _index: self._sync_back_button())
         content_container = QWidget()
         content_layout = QVBoxLayout(content_container)
         content_layout.setContentsMargins(0, 0, 0, 0)
@@ -341,6 +344,7 @@ class QtLauncherWindow(FramelessWindow):
                                   selected_profile=lambda: getattr(self.home.selected_profile, "id", None))
             self._mods.progress_changed.connect(self._content_progress_changed)
             self._mods.loading_changed.connect(self._content_loading_changed)
+            self._mods.body.currentChanged.connect(lambda _index: self._sync_back_button())
             if self._requested_mod_profile is not None:
                 self._mods.enter(self._requested_mod_profile)
                 self._requested_mod_profile = None
@@ -450,6 +454,8 @@ class QtLauncherWindow(FramelessWindow):
         if self._closing:
             return
         self._closing = True
+        if getattr(self, "_tab_reveal", None) is not None:
+            self._tab_reveal.stop()
         if self._intro is not None:
             self._intro.shutdown()
         self.services.cancel(self._startup_token)
@@ -492,6 +498,7 @@ class QtLauncherWindow(FramelessWindow):
             self._options.theme_requested.connect(self.apply_theme)
             self._options.accounts_changed.connect(self._refresh_home_account)
             self._options.settings_changed.connect(self._on_settings_changed)
+            self._options.stack.currentChanged.connect(lambda _index: self._sync_back_button())
             self.pages.addWidget(self._options)
         return self._options
 
@@ -566,8 +573,20 @@ class QtLauncherWindow(FramelessWindow):
             if page == "home":
                 self._refresh_home_account()
             target_widget = getattr(self, attribute)
+            prev_widget = self.pages.currentWidget()
+            self._tab_reveal.stop()
+            prev_pixmap = (
+                RadialPageReveal.capture_widget(self.pages, prev_widget)
+                if prev_widget not in (None, target_widget, self._loading_page)
+                else None
+            )
             self.pages.setCurrentWidget(target_widget)
-            self._reveal.reveal(target_widget)
+            self._tab_reveal.reveal(
+                self.pages,
+                target_widget,
+                origin=self._nav_origin(page, self.pages),
+                previous_pixmap=prev_pixmap,
+            )
             return
         if self._loading_page is None:
             self._loading_page = QWidget()
@@ -580,6 +599,7 @@ class QtLauncherWindow(FramelessWindow):
             self.pages.addWidget(self._loading_page)
         title = {"library": "Library", "skins": "Skins", "mods": "Mods & Modpacks", "options": "Settings"}[attribute]
         self._loading_label.setText("")
+        self._tab_reveal.stop()
         self.pages.setCurrentWidget(self._loading_page)
         self.progress_host.set_operation("navigation", title, priority=10, show_text=False)
         if page in self._preparations:
@@ -588,10 +608,40 @@ class QtLauncherWindow(FramelessWindow):
 
     def _nav_origin(self, page: str, target_widget: QWidget) -> QPoint | None:
         button = self.side_rail.buttons.get(page)
-        if button is None:
+        if button is None or button.width() <= 0 or button.height() <= 0:
             return None
         global_pos = button.mapToGlobal(QPoint(button.width() // 2, button.height() // 2))
         return target_widget.mapFromGlobal(global_pos)
+
+    def _is_main_page(self) -> bool:
+        current = self.pages.currentWidget()
+        if current is None or current is self._loading_page:
+            return True
+        if current is self._profile_editor:
+            return False
+        if self._mods is not None and current is self._mods:
+            return not self._mods.is_details_open()
+        if self._options is not None and current is self._options:
+            return self._options.is_root_page()
+        return True
+
+    def _sync_back_button(self) -> None:
+        if hasattr(self, "side_rail"):
+            self.side_rail.set_back_visible(not self._is_main_page())
+
+    def _go_back(self) -> None:
+        if self._closing:
+            return
+        current = self.pages.currentWidget()
+        if current is self._profile_editor:
+            self._close_profile_editor()
+            return
+        if self._mods is not None and current is self._mods and self._mods.is_details_open():
+            self._mods.close_details()
+            return
+        if self._options is not None and current is self._options and not self._options.is_root_page():
+            self._options.show_subpage("options")
+            return
 
     def _start_preparation(self, page: str, attribute: str) -> None:
         def ready(module) -> None:
@@ -606,7 +656,7 @@ class QtLauncherWindow(FramelessWindow):
                         self._pending_options_subpage = None
                         target_widget.show_subpage(subpage, animate=False)
                     self.pages.setCurrentWidget(target_widget)
-                    self._reveal.reveal(target_widget)
+                    self._tab_reveal.reveal(self.pages, target_widget, origin=self._nav_origin(page, self.pages))
                 except Exception as error:
                     failed(error)
 
@@ -890,6 +940,7 @@ class QtLauncherWindow(FramelessWindow):
             None,
             existing_profiles=list(self._raw_profiles.values()),
         )
+        self._tab_reveal.stop()
         self.pages.setCurrentWidget(self.profile_editor)
         self._reveal.reveal(self.profile_editor)
 
@@ -904,6 +955,7 @@ class QtLauncherWindow(FramelessWindow):
             raw,
             existing_profiles=list(self._raw_profiles.values()),
         )
+        self._tab_reveal.stop()
         self.pages.setCurrentWidget(self.profile_editor)
         self._reveal.reveal(self.profile_editor)
 

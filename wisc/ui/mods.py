@@ -925,6 +925,9 @@ class ModsPage(QWidget):
         self._reveal.reveal(self.details)
         self._load_details()
 
+    def is_details_open(self) -> bool:
+        return hasattr(self, "body") and self._details is not None and self.body.currentWidget() is self._details
+
     def close_details(self) -> None:
         if not hasattr(self, "body"):
             return

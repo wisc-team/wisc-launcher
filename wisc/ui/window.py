@@ -198,10 +198,75 @@ class _NavTabButton(QPushButton):
             painter.drawPixmap(target_rect, accent_px, QRectF(accent_px.rect()))
 
 
+class _SideRailBackButton(QPushButton):
+    """Unselectable side-rail back button matching _NavTabButton styling without active highlight."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._hover_progress = 0.0
+        self.setObjectName("navBack")
+        self.setFixedSize(SIDE_RAIL_BTN_W, SIDE_RAIL_BTN_H)
+        self.setToolTip("Back")
+        self.setAccessibleName("Back")
+        self.setCheckable(False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        sp = self.sizePolicy()
+        sp.setRetainSizeWhenHidden(True)
+        self.setSizePolicy(sp)
+
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(140)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_step)
+
+    def _on_hover_step(self, value: object) -> None:
+        self._hover_progress = float(value)
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(1.0)
+        self._hover_anim.start()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(0.0)
+        self._hover_anim.start()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        focus_active = self.hasFocus() and bool(self.property("keyboardFocus"))
+        if self._hover_progress > 0.005 or focus_active:
+            alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, alpha))
+            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        pen = QPen(QColor(MUTED), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(cx + 6.0, cy)
+        path.lineTo(cx - 6.0, cy)
+        path.moveTo(cx - 1.0, cy - 5.0)
+        path.lineTo(cx - 6.0, cy)
+        path.lineTo(cx - 1.0, cy + 5.0)
+        painter.drawPath(path)
+
+
 class SideRail(GlassPanel):
     """Left icon rail: nav buttons stacked vertically with sliding highlight pill, settings pinned at bottom."""
 
     navigation_requested = pyqtSignal(str)
+    back_requested = pyqtSignal()
 
     # Pages shown in top group (order matters)
     NAV_PAGES = [
@@ -238,6 +303,10 @@ class SideRail(GlassPanel):
         layout.setSpacing(SIDE_RAIL_BTN_SPACING)
 
         self.buttons: dict[str, _NavTabButton] = {}
+        self.back_button = _SideRailBackButton(self)
+        self.back_button.clicked.connect(self.back_requested.emit)
+        self.back_button.setVisible(False)
+        layout.addWidget(self.back_button, 0, Qt.AlignmentFlag.AlignHCenter)
 
         layout.addStretch(1)
 
@@ -256,6 +325,9 @@ class SideRail(GlassPanel):
             layout.addWidget(btn, 0, Qt.AlignmentFlag.AlignHCenter)
 
         self.set_current_page("home", animate=False)
+
+    def set_back_visible(self, visible: bool) -> None:
+        self.back_button.setVisible(bool(visible))
 
     # ------------------------------------------------------------------ #
     # Sliding highlight pill animation                                     #
