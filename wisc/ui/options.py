@@ -1445,12 +1445,6 @@ class OptionsPage(QWidget):
         self._cancel_update_btn.hide()
         update_row.addWidget(self._cancel_update_btn)
 
-        # Reserve the update buttons' space so the row never reflows when they appear.
-        for button in (self._view_update_btn, self._cancel_update_btn):
-            policy = button.sizePolicy()
-            policy.setRetainSizeWhenHidden(True)
-            button.setSizePolicy(policy)
-
         content.addWidget(
             _setting_row(
                 f"Wisc Launcher ({launcher_updates.version_label()})",
@@ -1477,7 +1471,7 @@ class OptionsPage(QWidget):
 
         self._auto_dl_switch = GlassSwitch(
             "Download automatically",
-            bool(self._settings.get("download_updates_automatically", False)),
+            bool(self._settings.get("download_updates_automatically", True)),
             self._colors["btn_primary"],
         )
         self._auto_dl_switch.toggled.connect(lambda v: self._persist("download_updates_automatically", v))
@@ -1631,7 +1625,7 @@ class OptionsPage(QWidget):
             self._updater.show_release_notes()
             return
         from wisc.ui.updates import UpdateController
-        controller = UpdateController(
+        self._fallback_updater = UpdateController(
             self.runner,
             parent_widget=lambda: self,
             notify=lambda *_: None,
@@ -1639,7 +1633,7 @@ class OptionsPage(QWidget):
             close_window=lambda: None,
             accent=self._colors["btn_primary"],
         )
-        controller.show_release_notes()
+        self._fallback_updater.show_release_notes()
 
     def _reset_all_settings(self) -> None:
         from PyQt6.QtWidgets import QMessageBox

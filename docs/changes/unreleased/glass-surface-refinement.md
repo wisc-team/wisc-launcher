@@ -1,5 +1,3 @@
-# Glass Surface Refinement & Left Navigation Rail
-
 ### Changed
 
 - Moved navigation from the top title bar pill to a new **left icon rail** (`SideRail`) — 72 px wide, icon-only, with the sliding rounded accent highlight pill gliding vertically behind the active page icon.

@@ -27,9 +27,9 @@ import zipfile
 from wisc.core.paths import application_root
 
 
-REPOSITORY = "wisc-launcher/wisc"
-# Keep previously cached release links valid after the GitHub repository move.
-LEGACY_REPOSITORIES = ("jaydeeppatil23/Gr8Launcher",)
+REPOSITORY = "wisc-team/wisc-launcher"
+# Keep previously cached release links valid after the GitHub repository moves.
+LEGACY_REPOSITORIES = ("wisc-launcher/wisc", "jaydeeppatil23/Gr8Launcher")
 BUNDLE_NAMES = ("Wisc", "Gr8Launcher")
 RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 CHECK_INTERVAL = 6 * 60 * 60
@@ -622,11 +622,12 @@ class UpdateService:
                 new_manifest = extract_bundle(package, staging / "payload", release.version, self.cancel)
                 bundle_root = Path(manifest_executable(new_manifest)).stem
             shutil.copy2(self.root / "updater.exe", operation / "updater.exe")
-            for font in (self.root / "_internal" / ".assets" / "fonts" / "PixelifySans.ttf",
-                         self.root / ".assets" / "fonts" / "PixelifySans.ttf"):
-                if font.is_file():
-                    shutil.copy2(font, operation / "PixelifySans.ttf")
-                    break
+            for font_name in ("ClashDisplay-Variable.ttf", "Outfit-Variable.ttf"):
+                for font in (self.root / "_internal" / ".assets" / "fonts" / font_name,
+                             self.root / ".assets" / "fonts" / font_name):
+                    if font.is_file():
+                        shutil.copy2(font, operation / font_name)
+                        break
             for mark in (self.root / "_internal" / ".assets" / "icons" / "wisc_mark.png",
                          self.root / ".assets" / "icons" / "wisc_mark.png"):
                 if mark.is_file():

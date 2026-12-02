@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QSize, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
@@ -17,8 +17,11 @@ from wisc.ui.components import GlassButton, GlassPanel, text_label
 
 MAX_VISIBLE_TOASTS = 4
 TOAST_WIDTH = 340
+TOAST_SHADOW_PAD_X = 8
+TOAST_SHADOW_PAD_TOP = 4
+TOAST_SHADOW_PAD_BOTTOM = 12
 TOAST_MARGIN = 18
-TOAST_GAP = 10
+TOAST_GAP = 4
 
 _KIND_COLORS = {
     "success": "#68d391",
@@ -35,16 +38,37 @@ class _ToastSpec:
     duration_ms: int
 
 
-class _ToastCard(GlassPanel):
+class _ToastPanel(GlassPanel):
+    def __init__(self, accent_color: QColor, parent: QWidget):
+        super().__init__(parent, radius=theme.RADIUS_BUTTON, opacity=0.92)
+        self._accent_color = accent_color
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._accent_color)
+        painter.drawRoundedRect(0, 6, 3, max(8, self.height() - 12), 1.5, 1.5)
+
+
+class _ToastCard(QWidget):
     dismissed = pyqtSignal(object)
 
     def __init__(self, spec: _ToastSpec, accent: str, parent: QWidget):
-        super().__init__(parent, radius=theme.RADIUS_BUTTON)
-        self._accent_color = QColor(_KIND_COLORS.get(spec.kind, accent))
-        self.setFixedWidth(TOAST_WIDTH)
+        super().__init__(parent)
+        accent_color = QColor(_KIND_COLORS.get(spec.kind, accent))
+        self.setFixedWidth(TOAST_WIDTH + TOAST_SHADOW_PAD_X * 2)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        outer = QHBoxLayout(self)
+        shell = QVBoxLayout(self)
+        shell.setContentsMargins(TOAST_SHADOW_PAD_X, TOAST_SHADOW_PAD_TOP, TOAST_SHADOW_PAD_X, TOAST_SHADOW_PAD_BOTTOM)
+        shell.setSpacing(0)
+
+        panel = _ToastPanel(accent_color, self)
+        shell.addWidget(panel)
+
+        outer = QHBoxLayout(panel)
         outer.setContentsMargins(14, 10, 10, 10)
         outer.setSpacing(10)
 
@@ -92,12 +116,17 @@ class _ToastCard(GlassPanel):
         self._closing = False
 
     def paintEvent(self, event) -> None:
-        super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(self._accent_color)
-        painter.drawRoundedRect(0, 6, 3, max(8, self.height() - 12), 1.5, 1.5)
+        left = TOAST_SHADOW_PAD_X
+        top = TOAST_SHADOW_PAD_TOP
+        width = max(0, self.width() - TOAST_SHADOW_PAD_X * 2)
+        height = max(0, self.height() - TOAST_SHADOW_PAD_TOP - TOAST_SHADOW_PAD_BOTTOM)
+        for spread, y_off, alpha in ((6, 5, 22), (4, 4, 36), (2, 2, 54), (1, 1, 72)):
+            painter.setBrush(QColor(0, 0, 0, alpha))
+            rect = QRectF(left - spread * 0.6, top + y_off - spread * 0.3, width + spread * 1.2, height + spread * 0.9)
+            painter.drawRoundedRect(rect, theme.RADIUS_BUTTON + spread * 0.5, theme.RADIUS_BUTTON + spread * 0.5)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -178,13 +207,14 @@ class ToastHost(QWidget):
         parent = self.parentWidget()
         if parent is None or not self._active:
             return
-        right = parent.width() - TOAST_MARGIN
-        y = parent.height() - TOAST_MARGIN - self._bottom_offset
+        right = parent.width() - TOAST_MARGIN + TOAST_SHADOW_PAD_X
+        y = parent.height() - TOAST_MARGIN - self._bottom_offset + TOAST_SHADOW_PAD_BOTTOM
+        card_width = TOAST_WIDTH + TOAST_SHADOW_PAD_X * 2
         for card in reversed(self._active):
             card.adjustSize()
             h = card.sizeHint().height()
             y -= h
-            card.setGeometry(max(TOAST_MARGIN, right - TOAST_WIDTH), max(TOAST_MARGIN, y), TOAST_WIDTH, h)
+            card.setGeometry(max(TOAST_MARGIN - TOAST_SHADOW_PAD_X, right - card_width), max(TOAST_MARGIN, y), card_width, h)
             card.raise_()
             y -= TOAST_GAP
 

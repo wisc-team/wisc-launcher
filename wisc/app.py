@@ -226,7 +226,7 @@ class QtLauncherWindow(FramelessWindow):
     log_line_received = pyqtSignal(str, tuple)
     game_exited = pyqtSignal(int, str)
 
-    def __init__(self, profiles: Sequence[HomeProfile] | None = None, *, defer_startup: bool = False):
+    def __init__(self, profiles: Sequence[HomeProfile] | None = None, *, defer_startup: bool = False, play_intro: bool = True):
         super().__init__()
         install_focus_cues()
         self.setWindowTitle("Wisc")
@@ -236,14 +236,15 @@ class QtLauncherWindow(FramelessWindow):
         self._home_ready = False
         self._startup_profiles = profiles if defer_startup else None
         self._startup_token: int | None = None
-        self._intro_played = False
+        self._intro_played = not play_intro
         self._intro: StartupIntroOverlay | None = None
         self.presence: DiscordPresence | None = None
         self.updater: UpdateController | None = None
         self.toasts: ToastHost | None = None
         self._logs_window: GameLogsWindow | None = None
-        self._library = self._skins = self._mods = self._options = self._profile_editor = None
+        self._library = self._skins = self._mods = self._options = self._profile_editor = self._update_ready_page = None
         self._profile_return_page = "home"
+        self._update_return_page = "home"
         self._current_page = "home"
         self._preparations: dict[str, int] = {}
         self._prepared_modules: set[str] = set()
@@ -366,6 +367,7 @@ class QtLauncherWindow(FramelessWindow):
             accent=self._colors["btn_primary"],
         )
         self.updater.progress_changed.connect(self._update_progress_changed)
+        self.updater.ready_to_restart.connect(self._open_update_ready_page)
         self.launch_progress.connect(self.home.set_operation)
         self.home.operation_changed.connect(self._home_progress_changed)
         self.home.profile_selected.connect(self._selected_profile_changed)
@@ -691,7 +693,9 @@ class QtLauncherWindow(FramelessWindow):
         if page not in attributes:
             self.page_requested.emit(page)
             return
-        if page == self._current_page and self.pages.currentWidget() not in (self._loading_page, self._profile_editor):
+        if page == self._current_page and self.pages.currentWidget() not in (
+            self._loading_page, self._profile_editor, self._update_ready_page
+        ):
             return
         self._current_page = page
         if self.presence is not None:
@@ -739,7 +743,7 @@ class QtLauncherWindow(FramelessWindow):
         current = self.pages.currentWidget()
         if current is None or current is self._loading_page:
             return True
-        if current is self._profile_editor:
+        if current is self._profile_editor or current is self._update_ready_page:
             return False
         if self._mods is not None and current is self._mods:
             return not self._mods.is_details_open()
@@ -757,6 +761,9 @@ class QtLauncherWindow(FramelessWindow):
         current = self.pages.currentWidget()
         if current is self._profile_editor:
             self._close_profile_editor()
+            return
+        if current is self._update_ready_page:
+            self._close_update_ready_page()
             return
         if self._mods is not None and current is self._mods and self._mods.is_details_open():
             self._mods.close_details()
@@ -1111,6 +1118,43 @@ class QtLauncherWindow(FramelessWindow):
         self.pages.setCurrentWidget(self.profile_editor)
         self._reveal.reveal(self.profile_editor)
 
+    @property
+    def update_ready_page(self):
+        if self._update_ready_page is None:
+            from wisc.ui.updates import UpdateReadyPage
+            self._update_ready_page = UpdateReadyPage(self._colors, self)
+            self._update_ready_page.back_requested.connect(self._close_update_ready_page)
+            self._update_ready_page.later_requested.connect(self._later_update_ready_page)
+            self._update_ready_page.restart_requested.connect(
+                lambda: self.updater.apply() if self.updater is not None else None
+            )
+            self.pages.addWidget(self._update_ready_page)
+        return self._update_ready_page
+
+    def _open_update_ready_page(self) -> None:
+        if self._closing or self.updater is None:
+            return
+        if self.pages.currentWidget() is not self._update_ready_page:
+            self._update_return_page = self._current_page or "home"
+        page = self.update_ready_page
+        can_apply = self.updater.service.can_apply() or self.updater.service.mock
+        page.set_release(self.updater.release, can_apply=can_apply)
+        self.background.set_frosted(True)
+        if hasattr(self, "_content_container"):
+            self._content_container.set_home_gradient(False)
+        self._tab_reveal.stop()
+        self.pages.setCurrentWidget(page)
+        self._reveal.reveal(page)
+
+    def _close_update_ready_page(self) -> None:
+        target = self._update_return_page or "home"
+        self.navigate(target)
+
+    def _later_update_ready_page(self) -> None:
+        if self.updater is not None:
+            self.updater.later()
+        self._close_update_ready_page()
+
     def _close_profile_editor(self) -> None:
         target = self._profile_return_page or "home"
         self.navigate(target)
@@ -1310,7 +1354,7 @@ class QtLauncherWindow(FramelessWindow):
         self.setPalette(palette)
         self.setStyleSheet(stylesheet(colors))
         self.home.apply_theme(colors)
-        for secondary in (self._library, self._skins, self._mods, self._options, self._profile_editor):
+        for secondary in (self._library, self._skins, self._mods, self._options, self._profile_editor, self._update_ready_page):
             if secondary is not None:
                 secondary.apply_theme(colors)
         self.title_bar.apply_theme(colors)

@@ -24,7 +24,7 @@ def capture(output: Path, *, route: str = "home", width: int = 1100, height: int
 
     app = QApplication([])
     install_fonts()
-    window = QtLauncherWindow(profiles=preview_profiles())
+    window = QtLauncherWindow(profiles=preview_profiles(), play_intro=False)
     window.resize(width, height)
     window.show()
     app.processEvents()

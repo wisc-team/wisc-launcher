@@ -107,7 +107,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "enable_custom_skins": True,
     "discord_rpc": True,
     "check_updates_automatically": True,
-    "download_updates_automatically": False,
+    "download_updates_automatically": True,
     "onboarding_completed": False,
     "last_selected_profile": "",
 }

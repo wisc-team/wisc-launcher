@@ -704,7 +704,7 @@ class ContentMarkdown(QTextBrowser):
 
     link_requested = pyqtSignal(str)
 
-    def __init__(self, images: ContentImages, parent: QWidget | None = None):
+    def __init__(self, images: ContentImages | None = None, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("contentMarkdown")
         self.setFrameShape(QTextBrowser.Shape.NoFrame)
@@ -717,7 +717,8 @@ class ContentMarkdown(QTextBrowser):
         self._accent: QColor | None = None
         self._resources: dict[str, QUrl] = {}
         self.anchorClicked.connect(lambda url: self.link_requested.emit(url.toString()))
-        images.ready.connect(self._image_ready)
+        if images is not None:
+            images.ready.connect(self._image_ready)
         self.document().setDefaultFont(ui_font(theme.FONT_LABEL))
 
     def display(self, value: str, base_url: str = "https://modrinth.com/") -> None:
@@ -755,7 +756,7 @@ class ContentMarkdown(QTextBrowser):
 
     def loadResource(self, kind: int, url: QUrl):
         resolved = self.document().baseUrl().resolved(url)
-        if kind != QTextDocument.ResourceType.ImageResource or resolved.scheme() not in {"http", "https"}:
+        if self.images is None or kind != QTextDocument.ResourceType.ImageResource or resolved.scheme() not in {"http", "https"}:
             return None
         source = resolved.toString()
         key = self.images.key(source, 768)
@@ -768,6 +769,8 @@ class ContentMarkdown(QTextBrowser):
         return placeholder
 
     def _image_ready(self, key: str) -> None:
+        if self.images is None:
+            return
         url = self._resources.get(key)
         if url is not None and self.isVisible():
             source = self.document().baseUrl().resolved(url).toString()

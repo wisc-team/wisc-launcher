@@ -644,7 +644,10 @@ namespace WiscUpdater
 
     internal sealed class UpdateWindow : Form
     {
-        readonly Color navy = ColorTranslator.FromHtml("#182842"), gold = ColorTranslator.FromHtml("#f5de9a");
+        readonly Color surfaceDark = ColorTranslator.FromHtml("#0c0f15");
+        readonly Color surfaceLight = ColorTranslator.FromHtml("#151a24");
+        readonly Color textPrimary = ColorTranslator.FromHtml("#f4f6fb");
+        readonly Color accent = ColorTranslator.FromHtml("#46ba34");
         readonly PrivateFontCollection fonts = new PrivateFontCollection();
         readonly Label heading, description, detail;
         readonly Button close;
@@ -658,13 +661,29 @@ namespace WiscUpdater
             ClientSize = new Size(550, 310);
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = navy;
+            BackColor = surfaceDark;
             Text = "Wisc Update";
             DoubleBuffered = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
-            string font = Path.Combine(Application.StartupPath, "PixelifySans.ttf");
-            if (File.Exists(font)) fonts.AddFontFile(font);
-            Font primary = fonts.Families.Length > 0 ? new Font(fonts.Families[0], 13) : new Font("Segoe UI", 12);
+            string clashFont = Path.Combine(Application.StartupPath, "ClashDisplay-Variable.ttf");
+            string outfitFont = Path.Combine(Application.StartupPath, "Outfit-Variable.ttf");
+            FontFamily displayFamily = null;
+            FontFamily bodyFamily = null;
+            if (File.Exists(clashFont))
+            {
+                fonts.AddFontFile(clashFont);
+                if (fonts.Families.Length > 0) displayFamily = fonts.Families[fonts.Families.Length - 1];
+            }
+            if (File.Exists(outfitFont))
+            {
+                fonts.AddFontFile(outfitFont);
+                if (fonts.Families.Length > 0) bodyFamily = fonts.Families[fonts.Families.Length - 1];
+            }
+            if (displayFamily == null) displayFamily = bodyFamily;
+            Font primary = displayFamily != null ? new Font(displayFamily, 13, FontStyle.Bold) : new Font("Segoe UI", 12, FontStyle.Bold);
+            Font headingFont = displayFamily != null ? new Font(displayFamily, 22, FontStyle.Bold) : new Font("Segoe UI", 20, FontStyle.Bold);
+            Font bodyFont = bodyFamily != null ? new Font(bodyFamily, 11) : new Font("Segoe UI", 11);
+            Font detailFont = bodyFamily != null ? new Font(bodyFamily, 9) : new Font("Segoe UI", 9);
             string mark = Path.Combine(Application.StartupPath, "wisc_mark.png");
             if (File.Exists(mark))
             {
@@ -672,17 +691,18 @@ namespace WiscUpdater
                 logo.MouseDown += Drag;
                 Controls.Add(logo);
             }
-            Label brand = new Label { Text = "Wisc", ForeColor = gold, BackColor = Color.Transparent, Font = primary, Location = new Point(File.Exists(mark) ? 65 : 24, 18), AutoSize = true };
+            Label brand = new Label { Text = "Wisc", ForeColor = textPrimary, BackColor = Color.Transparent, Font = primary, Location = new Point(File.Exists(mark) ? 64 : 24, 17), AutoSize = true };
             brand.MouseDown += Drag;
             Controls.Add(brand);
-            close = new Button { Text = "×", ForeColor = gold, BackColor = navy, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 16), Location = new Point(506, 6), Size = new Size(36, 32), Enabled = false, TabStop = false };
+            close = new Button { Text = "\u2715", ForeColor = Color.FromArgb(200, 208, 220), BackColor = Color.Transparent, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 11), Location = new Point(498, 13), Size = new Size(32, 32), Enabled = false, TabStop = false, TextAlign = ContentAlignment.MiddleCenter };
             close.FlatAppearance.BorderSize = 0;
-            close.FlatAppearance.MouseOverBackColor = navy;
+            close.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 255, 255, 255);
+            close.FlatAppearance.MouseDownBackColor = Color.FromArgb(50, 255, 255, 255);
             close.Click += delegate { Close(); };
             Controls.Add(close);
-            heading = new Label { Text = "Preparing update", ForeColor = gold, BackColor = Color.Transparent, Font = fonts.Families.Length > 0 ? new Font(fonts.Families[0], 25) : new Font("Segoe UI", 22), Location = new Point(28, 74), Size = new Size(494, 44) };
-            description = new Label { Text = "Getting your launcher ready...", ForeColor = Color.FromArgb(215, 220, 231), BackColor = Color.Transparent, Font = new Font("Segoe UI", 11), Location = new Point(30, 131), Size = new Size(490, 50) };
-            detail = new Label { ForeColor = Color.FromArgb(146, 157, 177), BackColor = Color.Transparent, Font = new Font("Segoe UI", 9), Location = new Point(30, 232), Size = new Size(490, 54) };
+            heading = new Label { Text = "Preparing update", ForeColor = textPrimary, BackColor = Color.Transparent, Font = headingFont, Location = new Point(28, 74), Size = new Size(494, 44) };
+            description = new Label { Text = "Getting your launcher ready...", ForeColor = Color.FromArgb(215, 222, 234), BackColor = Color.Transparent, Font = bodyFont, Location = new Point(30, 131), Size = new Size(490, 50) };
+            detail = new Label { ForeColor = Color.FromArgb(142, 152, 168), BackColor = Color.Transparent, Font = detailFont, Location = new Point(30, 232), Size = new Size(490, 54) };
             Controls.AddRange(new Control[] { heading, description, detail });
             MouseDown += Drag;
             FormClosing += delegate(object sender, FormClosingEventArgs e) { if (!finished) e.Cancel = true; };
@@ -694,10 +714,10 @@ namespace WiscUpdater
         protected override void OnPaint(PaintEventArgs e)
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            using (LinearGradientBrush ambient = new LinearGradientBrush(ClientRectangle, navy, ColorTranslator.FromHtml("#454641"), 315)) e.Graphics.FillRectangle(ambient, ClientRectangle);
-            using (SolidBrush surface = new SolidBrush(Color.FromArgb(66, 0, 0, 0))) e.Graphics.FillRectangle(surface, 30, 202, 490, 7);
-            using (SolidBrush fill = new SolidBrush(gold)) e.Graphics.FillRectangle(fill, 30, 202, (int)(490 * progress), 7);
-            using (Pen edge = new Pen(Color.FromArgb(38, 245, 222, 154))) e.Graphics.DrawRectangle(edge, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            using (LinearGradientBrush ambient = new LinearGradientBrush(ClientRectangle, surfaceDark, surfaceLight, 315)) e.Graphics.FillRectangle(ambient, ClientRectangle);
+            using (SolidBrush surface = new SolidBrush(Color.FromArgb(36, 255, 255, 255))) e.Graphics.FillRectangle(surface, 30, 202, 490, 7);
+            using (SolidBrush fill = new SolidBrush(accent)) e.Graphics.FillRectangle(fill, 30, 202, (int)(490 * progress), 7);
+            using (Pen edge = new Pen(Color.FromArgb(28, 255, 255, 255))) e.Graphics.DrawRectangle(edge, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
             base.OnPaint(e);
         }
         public void Report(string title, string message, double fraction)
