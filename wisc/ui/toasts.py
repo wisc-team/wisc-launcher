@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from PyQt6.QtCore import QEasingCurve, QPropertyAnimation, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter
+from PyQt6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QSize, QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QVBoxLayout, QWidget,
 )
@@ -62,8 +62,14 @@ class _ToastCard(GlassPanel):
         text_col.addWidget(body_lbl)
         outer.addLayout(text_col, 1)
 
-        close_btn = GlassButton("\u00d7", radius=theme.RADIUS_BUTTON)
-        close_btn.setFixedSize(22, 22)
+        close_btn = GlassButton("", radius=theme.RADIUS_BUTTON, opacity=theme.GLASS_CARD_OPACITY)
+        close_btn.setFixedSize(24, 24)
+        close_btn.setIconSize(QSize(12, 12))
+        close_btn.setIcon(self._close_icon())
+        close_btn.setStyleSheet("padding: 0;")
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setToolTip("Dismiss")
+        close_btn.setAccessibleName("Dismiss")
         close_btn.clicked.connect(self._close)
         outer.addWidget(close_btn, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -99,6 +105,20 @@ class _ToastCard(GlassPanel):
             event.accept()
             return
         super().mousePressEvent(event)
+
+    @staticmethod
+    def _close_icon() -> QIcon:
+        pm = QPixmap(24, 24)
+        pm.setDevicePixelRatio(2.0)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(theme.TEXT), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(3.0, 3.0), QPointF(9.0, 9.0))
+        p.drawLine(QPointF(9.0, 3.0), QPointF(3.0, 9.0))
+        p.end()
+        return QIcon(pm)
 
     def _close(self) -> None:
         if self._closing:

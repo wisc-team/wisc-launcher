@@ -92,8 +92,11 @@ THEME_FILE = DATA_DIR / "theme.txt"
 DEFAULT_SETTINGS: dict[str, object] = {
     "ram_mb": 4096,
     "java_path": "",
-    "jvm_preset": "Default",
+    "jvm_preset": "Auto (Max FPS)",
     "jvm_arguments": "",
+    "process_priority": "Above Normal",
+    "prefer_dedicated_gpu": True,
+    "allow_newer_java": False,
     "window_width": 854,
     "window_height": 480,
     "fullscreen": False,
@@ -106,6 +109,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "check_updates_automatically": True,
     "download_updates_automatically": False,
     "onboarding_completed": False,
+    "last_selected_profile": "",
 }
 
 
@@ -126,11 +130,20 @@ def load_settings() -> dict[str, object]:
         value = saved.get(key)
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             settings[key] = value
-    for key in ("java_path", "launch_action"):
+    for key in (
+        "java_path",
+        "jvm_preset",
+        "jvm_arguments",
+        "process_priority",
+        "launch_action",
+        "last_selected_profile",
+    ):
         value = saved.get(key)
         if isinstance(value, str):
             settings[key] = value
     for key in (
+        "prefer_dedicated_gpu",
+        "allow_newer_java",
         "fullscreen",
         "capture_logs",
         "enable_orbs",
@@ -166,6 +179,8 @@ def load_settings() -> dict[str, object]:
         "Close launcher",
     ):
         settings["launch_action"] = DEFAULT_SETTINGS["launch_action"]
+    if settings["process_priority"] not in ("Normal", "Above Normal", "High"):
+        settings["process_priority"] = DEFAULT_SETTINGS["process_priority"]
     return settings
 
 

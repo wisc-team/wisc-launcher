@@ -1,22 +1,24 @@
 """Qt Home composition; service actions are delivered through explicit signals."""
 
-import time
 from dataclasses import dataclass, replace
+from math import ceil
 from pathlib import Path
 from typing import Sequence
 
-from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (
+    QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient,
+)
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton, QStyle,
-    QVBoxLayout, QWidget,
+    QApplication, QComboBox, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QLineEdit,
+    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    ElidedLabel, GlassButton, LauncherComboBox, ProfileCard,
-    artwork_image, asset_icon, build_profile_actions_menu, played_ago, text_label,
+    ElidedLabel, GlassButton,
+    artwork_image, asset_icon, played_ago,
 )
 from wisc.ui.images import ContentImages
 from wisc.ui.theme import ui_font
@@ -62,19 +64,22 @@ class HomePage(QWidget):
         self._selected: HomeProfile | None = None
         self._busy = False
         self._running = False
-        self._cards: dict[str, ProfileCard] = {}
+        self._shadow_cache: QImage | None = None
+        self._shadow_key: tuple | None = None
         self._notice = QTimer(self)
         self._notice.setSingleShot(True)
         self._notice.timeout.connect(self._restore_status)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(32, 24, 32, 16)
+        layout.setContentsMargins(32, 24, 32, 32)
         layout.setSpacing(0)
+
         account_row = QHBoxLayout()
         account_row.addStretch(1)
-        self.account_button = GlassButton("")
+        self.account_button = GlassButton("", opacity=theme.GLASS_CARD_OPACITY)
         self.account_button.setIconSize(QSize(24, 24))
         self.account_button.setFixedHeight(theme.SEGMENT_HEIGHT)
+        self.account_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.account_button.setToolTip("Accounts")
         self.account_button.setAccessibleName("Accounts")
         self.account_button.clicked.connect(self.account_requested.emit)
@@ -82,101 +87,150 @@ class HomePage(QWidget):
         account_row.addWidget(self.account_button)
         layout.addLayout(account_row)
 
-        hero = QVBoxLayout()
-        hero.setContentsMargins(0, 25, 0, 25)
-        hero.setSpacing(0)
-        hero.addStretch(1)
-        hero.addWidget(text_label("MINECRAFT JAVA EDITION", theme.FONT_LABEL, pixel=True, muted=True))
-        hero.addSpacing(8)
+        layout.addStretch(1)
+
+        # --- Unified bottom bar: profile identity + switcher (left) | Play + actions (right) ---
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setContentsMargins(0, 0, 0, 0)
+        bottom_bar.setSpacing(16)
+
+        self.profile_icon = QLabel()
+        self.profile_icon.setFixedSize(64, 64)
+        self.profile_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bottom_bar.addWidget(self.profile_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.identity_container = QWidget()
+        identity = QVBoxLayout(self.identity_container)
+        identity.setContentsMargins(0, 0, 0, 0)
+        identity.setSpacing(2)
+
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(10)
         self.title = ElidedLabel()
         self.title.setFont(ui_font(theme.FONT_HERO, bold=True))
-        self.title.setFixedHeight(theme.HERO_TITLE_HEIGHT)
-        hero.addWidget(self.title)
-        hero.addSpacing(8)
+        self.title.setFixedHeight(52)
+        self._apply_text_glow(self.title, blur=14.0, alpha=120)
+        title_row.addWidget(self.title, 100)
+
+        seg_radius = 10.0
+        self.switch_profile_button = GlassButton("", radius=theme.RADIUS_BUTTON)
+        self.switch_profile_button.setFixedSize(36, 36)
+        self.switch_profile_button.setIconSize(QSize(18, 18))
+        self.switch_profile_button.setToolTip("Switch profile")
+        self.switch_profile_button.setAccessibleName("Switch profile")
+        self.switch_profile_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.switch_profile_button.clicked.connect(self.library_requested.emit)
+        title_row.addWidget(self.switch_profile_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        identity.addLayout(title_row)
+
         self.details = ElidedLabel()
         self.details.setFont(ui_font(theme.FONT_LABEL))
         self.details.setProperty("muted", True)
-        hero.addWidget(self.details)
-        hero.addSpacing(20)
+        self._apply_text_glow(self.details, blur=10.0, alpha=110)
+        identity.addWidget(self.details)
+        bottom_bar.addWidget(self.identity_container, 1, Qt.AlignmentFlag.AlignVCenter)
+
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setContentsMargins(0, 0, 0, 0)
+        actions.setSpacing(1)
+
+        pill_h = theme.PRIMARY_BUTTON_HEIGHT + 6
         self.play_button = QPushButton()
         self.play_button.setObjectName("launch")
-        self.play_button.setFixedWidth(theme.LAUNCH_BUTTON_WIDTH)
-        self.play_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        self.play_button.setFixedWidth(theme.LAUNCH_BUTTON_WIDTH + 20)
+        self.play_button.setFixedHeight(pill_h)
         self.play_button.setIconSize(QSize(18, 18))
+        self.play_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.play_button.setStyleSheet(
+            f"border-top-left-radius: {int(seg_radius)}px;"
+            f"border-bottom-left-radius: {int(seg_radius)}px;"
+            "border-top-right-radius: 0px;"
+            "border-bottom-right-radius: 0px;"
+        )
         self.play_button.clicked.connect(self._play)
-        actions.addWidget(self.play_button)
-        self.edit_button = GlassButton("Edit")
-        self.edit_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        actions.addWidget(self.play_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.edit_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0))
+        self.edit_button.setFixedSize(pill_h, pill_h)
+        self.edit_button.setIconSize(QSize(18, 18))
+        self.edit_button.setToolTip("Edit")
+        self.edit_button.setAccessibleName("Edit")
+        self.edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit_button.clicked.connect(lambda: self._request(self.edit_requested))
-        actions.addWidget(self.edit_button)
-        self.folder_button = GlassButton("Folder")
-        self.folder_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        actions.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.folder_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0))
+        self.folder_button.setFixedSize(pill_h, pill_h)
+        self.folder_button.setIconSize(QSize(18, 18))
+        self.folder_button.setToolTip("Open folder")
+        self.folder_button.setAccessibleName("Folder")
+        self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.folder_button.clicked.connect(lambda: self._request(self.folder_requested))
-        actions.addWidget(self.folder_button)
-        self.logs_button = GlassButton("Logs")
-        self.logs_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        actions.addWidget(self.folder_button, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.logs_button = GlassButton("", radius=(0.0, seg_radius, seg_radius, 0.0))
+        self.logs_button.setFixedSize(pill_h, pill_h)
+        self.logs_button.setIconSize(QSize(18, 18))
+        self.logs_button.setToolTip("Logs")
+        self.logs_button.setAccessibleName("Logs")
+        self.logs_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.logs_button.clicked.connect(self.logs_requested.emit)
-        actions.addWidget(self.logs_button)
-        actions.addStretch(1)
-        hero.addLayout(actions)
-        hero.addStretch(2)
-        layout.addLayout(hero, 1)
+        actions.addWidget(self.logs_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        shelf_heading = QHBoxLayout()
-        shelf_heading.setSpacing(10)
-        shelf_heading.addWidget(text_label("Library", theme.FONT_SHELF_HEADING, bold=True))
-        count = len(profiles)
-        self._shelf_count = text_label(f"{count} profile{'s' if count != 1 else ''}", theme.FONT_DETAIL, muted=True)
-        shelf_heading.addWidget(self._shelf_count)
-        shelf_heading.addStretch(1)
-        view_all = QPushButton("View all  \u2192")
-        view_all.setObjectName("quiet")
-        view_all.setFixedHeight(theme.COMPACT_HEIGHT)
-        view_all.clicked.connect(self.library_requested.emit)
-        shelf_heading.addWidget(view_all)
-        layout.addLayout(shelf_heading)
-        layout.addSpacing(12)
-        self._shelf = QHBoxLayout()
-        self._shelf.setSpacing(12)
-        self.new_profile = GlassButton(radius=theme.RADIUS_CARD)
-        self.new_profile.setObjectName("newProfile")
-        self.new_profile.setFixedSize(theme.PROFILE_TILE_WIDTH, theme.PROFILE_TILE_HEIGHT)
-        self.new_profile.setAccessibleName("Create a new profile")
-        self.new_profile.setCursor(Qt.CursorShape.PointingHandCursor)
-        tile = QVBoxLayout(self.new_profile)
-        tile.setSpacing(8)
-        tile.addStretch(1)
-        for label in (text_label("+", theme.FONT_ADD_PROFILE), text_label("New profile", theme.FONT_DETAIL, muted=True)):
-            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-            tile.addWidget(label)
-        tile.addStretch(1)
-        self.new_profile.clicked.connect(self.create_requested.emit)
-        self._shelf.addWidget(self.new_profile)
-        layout.addLayout(self._shelf)
-        layout.addSpacing(18)
+        bottom_bar.addLayout(actions)
+        layout.addLayout(bottom_bar)
 
-        footer = QHBoxLayout()
-        footer.setSpacing(12)
-        self.status = ElidedLabel()
+        self.status = ElidedLabel("", self)
         self.status.setFont(ui_font(theme.FONT_DETAIL))
         self.status.setProperty("muted", True)
-        footer.addWidget(self.status, 1)
-        layout.addLayout(footer)
+        self.status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._apply_text_glow(self.status, blur=10.0, alpha=110)
+        self.status.hide()
+        self._layout_status()
 
         if profiles:
             self.select_profile(selected_id if selected_id in self._profiles_by_id else profiles[0].id)
         else:
-            self.title.setText("No profiles")
+            self._set_title_text("No profiles")
             self.details.setText(self._empty_details_text())
+            self._update_profile_icon(None)
             self._refresh_actions()
             self._restore_status()
 
     @property
     def selected_profile(self) -> HomeProfile | None:
         return self._selected
+
+    def _update_profile_icon(self, profile: HomeProfile | None) -> None:
+        fallback = ASSETS_DIR / "icons" / "icon_blocks" / "crafting_table.png"
+        icon_path = profile.icon if profile is not None else fallback
+        pm = artwork_image(str(icon_path))
+        if pm.isNull():
+            pm = artwork_image(str(fallback))
+        if pm.isNull():
+            self.profile_icon.clear()
+            return
+        size = 64
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        scaled = pm.scaled(
+            int(round(size * dpr)),
+            int(round(size * dpr)),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.FastTransformation,
+        )
+        rounded = QPixmap(scaled.size())
+        rounded.setDevicePixelRatio(dpr)
+        rounded.fill(Qt.GlobalColor.transparent)
+        p = QPainter(rounded)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0.0, 0.0, float(size), float(size)), 12.0, 12.0)
+        p.setClipPath(clip)
+        p.drawPixmap(0, 0, scaled)
+        p.end()
+        self.profile_icon.setPixmap(rounded)
 
     def set_account(self, username: str, skin_path: Path | str | None = None) -> None:
         name = (username or "Player").strip() or "Player"
@@ -194,9 +248,6 @@ class HomePage(QWidget):
             raise ValueError("Home profile IDs must be unique.")
         self._profiles = list(profiles)
         self._profiles_by_id = {profile.id: profile for profile in profiles}
-        # Cards are pruned by _refresh_shelf, so the shelf is never emptied and rebuilt.
-        count = len(self._profiles)
-        self._shelf_count.setText(f"{count} profile{'s' if count != 1 else ''}")
         if self._profiles:
             target_id = selected_id if selected_id in self._profiles_by_id else (
                 self._selected.id if self._selected and self._selected.id in self._profiles_by_id
@@ -206,10 +257,10 @@ class HomePage(QWidget):
             self.select_profile(target_id)
         else:
             self._selected = None
-            self.title.setText("No profiles")
+            self._set_title_text("No profiles")
             self.details.setText(self._empty_details_text())
+            self._update_profile_icon(None)
             self._refresh_actions()
-            self._refresh_shelf()
             self._restore_status()
 
     def select_profile(self, profile_id: str) -> None:
@@ -219,11 +270,11 @@ class HomePage(QWidget):
         if profile is None:
             return
         self._selected = profile
-        self.title.setText(profile.name)
+        self._set_title_text(profile.name)
         self.details.setText(self._details_text(profile))
+        self._update_profile_icon(profile)
         self._notice.stop()
         self._refresh_actions()
-        self._refresh_shelf()
         self._restore_status()
         self.profile_selected.emit(profile)
 
@@ -231,27 +282,25 @@ class HomePage(QWidget):
         self._accent = colors["btn_primary"]
         self._accent_text = colors.get("btn_primary_text", theme.TEXT)
         self._action_icons.clear()
-        for card in self._cards.values():
-            card.set_accent(colors["btn_primary"])
         self._refresh_actions()
 
     def show_notice(self, message: str, duration: int = 5000) -> None:
         self.status.setText(message)
+        self.status.setVisible(bool(message))
         self._notice.start(duration)
 
     def set_operation(self, label: str | None, progress: int | None = None) -> None:
         """Update launch controls and publish progress to the window's shared host."""
         self._busy = bool(label)
         self._notice.stop()
-        for card in self._cards.values():
-            card.setEnabled(not self._busy)
-        self.new_profile.setEnabled(not self._busy)
+        self.switch_profile_button.setEnabled(not self._busy)
         self._refresh_actions()
         self._restore_status()
         self.operation_changed.emit(label, progress)
 
     def _restore_status(self) -> None:
         self.status.setText("")
+        self.status.hide()
 
     def set_running(self, running: bool) -> None:
         """Reflect an active game process on the launch button."""
@@ -270,13 +319,82 @@ class HomePage(QWidget):
     def _empty_details_text() -> str:
         return "Create your first profile to start playing."
 
-    def _action_icon(self, name: str) -> QIcon:
-        key = f"{name}:{self._accent_text}"
+    def _action_icon(self, name: str, color: str | None = None) -> QIcon:
+        tint = color or self._accent_text
+        key = f"{name}:{tint}"
         icon = self._action_icons.get(key)
-        if icon is None:
-            icon = asset_icon(ASSETS_DIR / "tab-icons" / f"{name}.svg", self._accent_text)
-            self._action_icons[key] = icon
+        if icon is not None:
+            return icon
+        if name in {"edit", "folder", "logs", "switch"}:
+            icon = self._vector_action_icon(name, tint)
+        else:
+            icon = asset_icon(ASSETS_DIR / "tab-icons" / f"{name}.svg", tint)
+        self._action_icons[key] = icon
         return icon
+
+    def _vector_action_icon(self, name: str, color: str) -> QIcon:
+        dpr = max(2.0, float(self.devicePixelRatioF()))
+        size = 18
+        pm = QPixmap(int(round(size * dpr)), int(round(size * dpr)))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), 1.65, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if name == "edit":
+            path = QPainterPath()
+            path.moveTo(11.8, 3.2)
+            path.lineTo(14.8, 6.2)
+            path.lineTo(6.3, 14.7)
+            path.lineTo(2.8, 15.2)
+            path.lineTo(3.3, 11.7)
+            path.closeSubpath()
+            p.drawPath(path)
+            p.drawLine(QPointF(10.0, 5.0), QPointF(13.0, 8.0))
+        elif name == "folder":
+            path = QPainterPath()
+            path.moveTo(2.5, 5.0)
+            path.lineTo(2.5, 13.8)
+            path.quadTo(2.5, 15.0, 3.7, 15.0)
+            path.lineTo(14.3, 15.0)
+            path.quadTo(15.5, 15.0, 15.5, 13.8)
+            path.lineTo(15.5, 6.8)
+            path.quadTo(15.5, 5.6, 14.3, 5.6)
+            path.lineTo(8.8, 5.6)
+            path.lineTo(7.3, 3.8)
+            path.lineTo(3.7, 3.8)
+            path.quadTo(2.5, 3.8, 2.5, 5.0)
+            p.drawPath(path)
+        elif name == "logs":
+            p.drawRoundedRect(QRectF(2.5, 3.2, 13.0, 11.6), 2.4, 2.4)
+            prompt = QPainterPath()
+            prompt.moveTo(5.2, 7.0)
+            prompt.lineTo(7.8, 9.2)
+            prompt.lineTo(5.2, 11.4)
+            p.drawPath(prompt)
+            p.drawLine(QPointF(9.2, 11.4), QPointF(12.6, 11.4))
+        elif name == "switch":
+            # Opposing horizontal arrows (⇄)
+            p.drawLine(QPointF(3.0, 6.2), QPointF(14.5, 6.2))
+            top_arrow = QPainterPath()
+            top_arrow.moveTo(11.5, 3.4)
+            top_arrow.lineTo(14.5, 6.2)
+            top_arrow.lineTo(11.5, 9.0)
+            p.drawPath(top_arrow)
+            p.drawLine(QPointF(15.0, 11.8), QPointF(3.5, 11.8))
+            bot_arrow = QPainterPath()
+            bot_arrow.moveTo(6.5, 9.0)
+            bot_arrow.lineTo(3.5, 11.8)
+            bot_arrow.lineTo(6.5, 14.6)
+            p.drawPath(bot_arrow)
+        p.end()
+        return QIcon(pm)
+
+    def _set_title_text(self, text: str) -> None:
+        self.title.setMaximumWidth(self.title.fontMetrics().horizontalAdvance(text) + 6)
+        self.title.setText(text)
 
     def update_played(self, profile_id: str, timestamp: float) -> None:
         """Show a fresh last-played label without reloading every profile."""
@@ -306,6 +424,10 @@ class HomePage(QWidget):
         self.play_button.setText(text)
         self.play_button.setIcon(self._action_icon("stop" if self._busy else "play"))
         self.play_button.setEnabled(not self._running and (self._busy or not has_profiles or selected))
+        self.edit_button.setIcon(self._action_icon("edit", theme.TEXT))
+        self.folder_button.setIcon(self._action_icon("folder", theme.TEXT))
+        self.logs_button.setIcon(self._action_icon("logs", theme.TEXT))
+        self.switch_profile_button.setIcon(self._action_icon("switch", theme.TEXT))
         self.edit_button.setEnabled(selected and not self._busy)
         self.folder_button.setEnabled(selected and not self._busy)
 
@@ -330,41 +452,17 @@ class HomePage(QWidget):
                 return
         super().keyPressEvent(event)
 
-    def _refresh_shelf(self) -> None:
-        slots = 4 if self.width() >= 1366 else 3
-        visible = [profile.id for profile in self._profiles[:slots]]
-        if self._selected and self._selected.id not in visible and visible:
-            visible[-1] = self._selected.id
-        for key in tuple(self._cards):
-            if key not in visible:
-                card = self._cards.pop(key)
-                self._shelf.removeWidget(card)
-                card.hide()
-                card.deleteLater()
-        for index, key in enumerate(visible):
-            card = self._cards.get(key)
-            if card is None:
-                profile = self._profiles_by_id[key]
-                card = ProfileCard(profile.name, f"{profile.version} \u00b7 {profile.loader}",
-                                   profile.artwork, profile.icon, self._accent, images=self._images)
-                card.clicked.connect(lambda checked=False, identity=key: self.select_profile(identity))
-                menu = build_profile_actions_menu(
-                    card,
-                    installed=profile.installed,
-                    include_open_home=False,
-                    on_action=lambda action, identity=key: self.action_requested.emit(identity, action),
-                )
-                card.set_actions_menu(menu)
-                self._cards[key] = card
-            if self._shelf.indexOf(card) != index:
-                self._shelf.insertWidget(index, card, 1)
-            card.setChecked(self._selected is not None and key == self._selected.id)
-            card.setEnabled(not self._busy)
-            card.show()
+    def _layout_status(self) -> None:
+        self.status.setGeometry(32, max(0, self.height() - 24), max(0, self.width() - 64), 18)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout_status()
 
     def showEvent(self, event) -> None:
         if self._images is not None:
             self._images.set_visible(True)
+        self._layout_status()
         super().showEvent(event)
 
     def hideEvent(self, event) -> None:
@@ -372,6 +470,114 @@ class HomePage(QWidget):
             self._images.set_visible(False)
         super().hideEvent(event)
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._refresh_shelf()
+    def _widget_rect(self, widget: QWidget, *, clamp_text: bool = False) -> QRect | None:
+        if not widget.isVisible() or widget.width() <= 0 or widget.height() <= 0:
+            return None
+        w = widget.width()
+        if clamp_text and isinstance(widget, QLabel):
+            text = widget.text()
+            if not text:
+                return None
+            w = min(w, widget.fontMetrics().horizontalAdvance(text) + 8)
+        return QRect(widget.mapTo(self, QPoint(0, 0)), QSize(w, widget.height()))
+
+    @staticmethod
+    def _rect_key(rect: QRect | None) -> tuple[int, int, int, int] | None:
+        return None if rect is None else (rect.x(), rect.y(), rect.width(), rect.height())
+
+    @staticmethod
+    def _apply_text_glow(widget: QWidget, *, blur: float = 12.0, alpha: int = 160) -> None:
+        effect = QGraphicsDropShadowEffect(widget)
+        effect.setBlurRadius(blur)
+        effect.setOffset(0.0, 0.0)
+        effect.setColor(QColor(0, 0, 0, alpha))
+        widget.setGraphicsEffect(effect)
+
+    @staticmethod
+    def _draw_edge_glow(
+        painter: QPainter,
+        rect: QRectF,
+        *,
+        radius: float = 10.0,
+        spread: float = 10.0,
+        y_offset: float = 0.0,
+        max_alpha: int = 44,
+        steps: int = 7,
+    ) -> None:
+        """Draw a tight dark outer glow that hugs the element's rounded edges and corners."""
+        painter.setPen(Qt.PenStyle.NoPen)
+        base = rect.translated(0.0, y_offset)
+        for i in range(steps, 0, -1):
+            t = i / float(steps)
+            expand = spread * t
+            alpha = int(round(max_alpha * ((1.0 - t) ** 1.6 + 0.12)))
+            if alpha <= 0:
+                continue
+            path = QPainterPath()
+            path.addRoundedRect(
+                base.adjusted(-expand, -expand, expand, expand),
+                radius + expand,
+                radius + expand,
+            )
+            painter.setBrush(QColor(0, 0, 0, min(255, alpha)))
+            painter.drawPath(path)
+
+    def _ensure_shadow_cache(self) -> QImage | None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        icon_rect = self._widget_rect(self.profile_icon)
+        switch_rect = self._widget_rect(self.switch_profile_button)
+        account_rect = self._widget_rect(self.account_button)
+        play_rect = self._widget_rect(self.play_button)
+        logs_rect = self._widget_rect(self.logs_button)
+        actions_rect = (
+            play_rect.united(logs_rect)
+            if play_rect is not None and logs_rect is not None
+            else (play_rect or logs_rect)
+        )
+
+        key = (
+            w,
+            h,
+            dpr,
+            self._rect_key(icon_rect),
+            self._rect_key(switch_rect),
+            self._rect_key(actions_rect),
+            self._rect_key(account_rect),
+        )
+        if self._shadow_cache is not None and self._shadow_key == key:
+            return self._shadow_cache
+
+        img = QImage(
+            max(1, ceil(w * dpr)),
+            max(1, ceil(h * dpr)),
+            QImage.Format.Format_ARGB32_Premultiplied,
+        )
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if account_rect is not None:
+            self._draw_edge_glow(p, QRectF(account_rect), radius=10.0, spread=9.0, y_offset=0.0, max_alpha=26)
+        if icon_rect is not None:
+            self._draw_edge_glow(p, QRectF(icon_rect), radius=12.0, spread=11.0, y_offset=0.0, max_alpha=32)
+        if switch_rect is not None:
+            self._draw_edge_glow(p, QRectF(switch_rect), radius=10.0, spread=8.0, y_offset=0.0, max_alpha=24)
+        if actions_rect is not None:
+            self._draw_edge_glow(p, QRectF(actions_rect), radius=10.0, spread=11.0, y_offset=0.0, max_alpha=30)
+        p.end()
+
+        self._shadow_cache = img
+        self._shadow_key = key
+        return img
+
+    def paintEvent(self, event) -> None:
+        shadow = self._ensure_shadow_cache()
+        if shadow is not None:
+            painter = QPainter(self)
+            painter.drawImage(0, 0, shadow)
+            painter.end()
+        super().paintEvent(event)

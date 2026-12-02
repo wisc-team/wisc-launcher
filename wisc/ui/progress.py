@@ -2,11 +2,12 @@
 
 from dataclasses import dataclass
 
-from PyQt6.QtCore import QEvent, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, Qt, pyqtSignal
+from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import QHBoxLayout, QProgressBar, QVBoxLayout, QWidget
 
 from wisc.ui import theme as theme
-from wisc.ui.components import ElidedLabel, text_label
+from wisc.ui.components import ElidedLabel, find_artwork_background, text_label
 from wisc.ui.theme import ui_font
 
 
@@ -77,6 +78,16 @@ class ProgressHost(QWidget):
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
         self._position_overlay()
+
+    def paintEvent(self, event) -> None:
+        source = find_artwork_background(self)
+        if source is not None:
+            painter = QPainter(self)
+            origin = source.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
+            painter.translate(-origin.x(), -origin.y())
+            source.paint_artwork(painter, frosted=True)
+            painter.end()
+        super().paintEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

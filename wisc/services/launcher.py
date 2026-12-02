@@ -1,8 +1,11 @@
 import asyncio
+import contextlib
 import ctypes
 import hashlib
 import heapq
+import importlib
 import json
+import lzma
 import os
 import re
 import shlex
@@ -14,6 +17,7 @@ from pathlib import Path
 
 import requests
 import minecraft_launcher_lib
+from minecraft_launcher_lib import _helper as _mcl_helper
 from wisc.services import auth as ely_auth
 from wisc.services import java as java_runtimes
 from wisc.services.profiles import has_pending_pack
@@ -37,6 +41,177 @@ minecraft_directory = minecraft_launcher_lib.utils.get_minecraft_directory()
 
 class DownloadCancelled(Exception):
 	pass
+
+
+_DOWNLOAD_LOCK = threading.Lock()
+_ACTIVE_CANCEL_EVENTS: list[threading.Event] = []
+_ACTIVE_RESPONSES: set[requests.Response] = set()
+_ORIGINAL_DOWNLOAD_FILE = None
+_DOWNLOAD_PATCHED = False
+_PATCHED_MCL_MODULES = (
+	"minecraft_launcher_lib._helper",
+	"minecraft_launcher_lib.install",
+	"minecraft_launcher_lib.runtime",
+	"minecraft_launcher_lib.mrpack",
+	"minecraft_launcher_lib.fabric",
+	"minecraft_launcher_lib.forge",
+	"minecraft_launcher_lib.quilt",
+	"minecraft_launcher_lib.mod_loader._fabric",
+	"minecraft_launcher_lib.mod_loader._forge",
+	"minecraft_launcher_lib.mod_loader._neoforge",
+	"minecraft_launcher_lib.mod_loader._quilt",
+)
+
+
+def _any_download_cancelled() -> bool:
+	with _DOWNLOAD_LOCK:
+		return any(event.is_set() for event in _ACTIVE_CANCEL_EVENTS)
+
+
+def abort_cancellable_downloads() -> None:
+	"""Close active download responses so blocked transfers unwind immediately."""
+	with _DOWNLOAD_LOCK:
+		responses = tuple(_ACTIVE_RESPONSES)
+	for response in responses:
+		try:
+			response.close()
+		except Exception:
+			pass
+
+
+def _cancellable_download_file(
+	url: str,
+	path: str,
+	callback=None,
+	sha1: str | None = None,
+	lzma_compressed: bool | None = False,
+	session: requests.sessions.Session | None = None,
+	minecraft_directory: str | os.PathLike | None = None,
+	overwrite: bool | None = False,
+) -> bool:
+	with _DOWNLOAD_LOCK:
+		has_active = bool(_ACTIVE_CANCEL_EVENTS)
+	if not has_active and _ORIGINAL_DOWNLOAD_FILE is not None:
+		return _ORIGINAL_DOWNLOAD_FILE(
+			url,
+			path,
+			{} if callback is None else callback,
+			sha1=sha1,
+			lzma_compressed=lzma_compressed,
+			session=session,
+			minecraft_directory=minecraft_directory,
+			overwrite=overwrite,
+		)
+
+	if _any_download_cancelled():
+		raise DownloadCancelled("Download cancelled.")
+
+	if minecraft_directory is not None:
+		_mcl_helper.check_path_inside_minecraft_directory(minecraft_directory, path)
+
+	if os.path.isfile(path) and not overwrite:
+		if sha1 is None:
+			return False
+		if _mcl_helper.get_sha1_hash(path) == sha1:
+			return False
+
+	parent_dir = os.path.dirname(path)
+	if parent_dir:
+		os.makedirs(parent_dir, exist_ok=True)
+
+	if callback:
+		callback.get("setStatus", lambda *_: None)("Download " + os.path.basename(path))
+
+	if _any_download_cancelled():
+		raise DownloadCancelled("Download cancelled.")
+
+	headers = {"user-agent": _mcl_helper.get_user_agent()}
+	client = requests if session is None else session
+	response = client.get(url, stream=True, headers=headers, timeout=(10, 30))
+	with _DOWNLOAD_LOCK:
+		_ACTIVE_RESPONSES.add(response)
+	try:
+		if response.status_code != 200:
+			return False
+		decompressor = lzma.LZMADecompressor() if lzma_compressed else None
+		try:
+			with open(path, "wb") as handle:
+				response.raw.decode_content = True
+				while True:
+					if _any_download_cancelled():
+						raise DownloadCancelled("Download cancelled.")
+					try:
+						chunk = response.raw.read(65536)
+					except (OSError, ValueError, AttributeError, requests.RequestException) as error:
+						if _any_download_cancelled():
+							raise DownloadCancelled("Download cancelled.") from error
+						raise
+					if _any_download_cancelled():
+						raise DownloadCancelled("Download cancelled.")
+					if not chunk:
+						break
+					if decompressor is not None:
+						data = decompressor.decompress(chunk)
+						if data:
+							handle.write(data)
+					else:
+						handle.write(chunk)
+		except Exception:
+			try:
+				if os.path.isfile(path):
+					os.remove(path)
+			except OSError:
+				pass
+			raise
+	finally:
+		with _DOWNLOAD_LOCK:
+			_ACTIVE_RESPONSES.discard(response)
+		try:
+			response.close()
+		except Exception:
+			pass
+
+	if sha1 is not None:
+		checksum = _mcl_helper.get_sha1_hash(path)
+		if checksum != sha1:
+			raise _mcl_helper.InvalidChecksum(url, path, sha1, checksum)
+
+	return True
+
+
+def _ensure_cancellable_download_patch() -> None:
+	global _ORIGINAL_DOWNLOAD_FILE, _DOWNLOAD_PATCHED
+	with _DOWNLOAD_LOCK:
+		if _DOWNLOAD_PATCHED:
+			return
+		_ORIGINAL_DOWNLOAD_FILE = _mcl_helper.download_file
+		for module_name in _PATCHED_MCL_MODULES:
+			try:
+				module = importlib.import_module(module_name)
+			except ImportError:
+				continue
+			if hasattr(module, "download_file"):
+				setattr(module, "download_file", _cancellable_download_file)
+		_DOWNLOAD_PATCHED = True
+
+
+@contextlib.contextmanager
+def cancellable_downloads(cancel_event: threading.Event | None):
+	"""Track a cancellation event so in-flight minecraft_launcher_lib downloads abort promptly."""
+	if cancel_event is None:
+		yield
+		return
+	_ensure_cancellable_download_patch()
+	with _DOWNLOAD_LOCK:
+		_ACTIVE_CANCEL_EVENTS.append(cancel_event)
+	try:
+		yield
+	finally:
+		with _DOWNLOAD_LOCK:
+			try:
+				_ACTIVE_CANCEL_EVENTS.remove(cancel_event)
+			except ValueError:
+				pass
 
 
 def get_system_memory_mb() -> int:
@@ -825,6 +1000,7 @@ class InstallationProgressTracker:
 
 
 JVM_OPTIMIZATION_PRESETS: dict[str, tuple[str, ...]] = {
+	"Auto (Max FPS)": (),
 	"Default": (),
 	"Aikar's Flags (G1GC)": (
 		"-XX:+UseG1GC",
@@ -856,6 +1032,183 @@ JVM_OPTIMIZATION_PRESETS: dict[str, tuple[str, ...]] = {
 		"-XX:+AlwaysPreTouch",
 	),
 }
+
+
+def clamp_ram_mb(requested_mb: int, system_ram_mb: int | None = None) -> int:
+	"""Clamp requested heap so Windows/OS keeps enough breathing room to avoid paging."""
+	ram = max(256, int(requested_mb or 4096))
+	total = int(system_ram_mb if system_ram_mb is not None else get_system_memory_mb())
+	if total <= 0:
+		return ram
+	safe_ceiling = max(1024, total - 2048) if total >= 8192 else max(512, int(total * 0.75))
+	return min(ram, safe_ceiling)
+
+
+def _split_jvm_args(raw: str) -> list[str]:
+	text = str(raw or "").strip()
+	if not text:
+		return []
+	try:
+		return shlex.split(text)
+	except Exception:
+		return text.split()
+
+
+def _is_gc_selector(flag: str) -> bool:
+	return flag.startswith("-XX:+Use") and flag.endswith("GC")
+
+
+def build_optimized_jvm_args(
+	preset_name: str,
+	ram_mb: int,
+	*,
+	system_ram_mb: int | None = None,
+	java_capabilities: dict[str, object] | None = None,
+	user_args: list[str] | None = None,
+	cpu_count: int | None = None,
+) -> list[str]:
+	"""Build compatible, deduplicated JVM memory and GC flags for the target Java runtime."""
+	caps = java_capabilities or {}
+	major = caps.get("major")
+	major_int = int(major) if isinstance(major, int) else None
+	cores = int(cpu_count or os.cpu_count() or 4)
+	extra = list(user_args or [])
+
+	has_user_xms = any(arg.startswith("-Xms") for arg in extra)
+	has_user_xmx = any(arg.startswith("-Xmx") for arg in extra)
+	has_user_gc = any(_is_gc_selector(arg) for arg in extra)
+
+	safe_xmx = clamp_ram_mb(ram_mb, system_ram_mb)
+	args: list[str] = []
+
+	if not has_user_xms:
+		if preset_name == "Default":
+			args.append("-Xms256M")
+		else:
+			args.append(f"-Xms{safe_xmx}M")
+	if not has_user_xmx:
+		args.append(f"-Xmx{safe_xmx}M")
+
+	if has_user_gc or preset_name == "Default":
+		return args
+
+	def _g1_flags(pause_ms: int = 100) -> list[str]:
+		region_size = "16M" if safe_xmx >= 8192 else "8M"
+		flags = [
+			"-XX:+UseG1GC",
+			"-XX:+ParallelRefProcEnabled",
+			f"-XX:MaxGCPauseMillis={pause_ms}",
+			"-XX:+UnlockExperimentalVMOptions",
+			"-XX:+DisableExplicitGC",
+			"-XX:+AlwaysPreTouch",
+			"-XX:+PerfDisableSharedMem",
+		]
+		if major_int is None or major_int >= 8:
+			flags.append("-XX:+UseStringDeduplication")
+		if major_int is None or major_int >= 17:
+			flags.extend([
+				"-XX:G1NewSizePercent=30",
+				"-XX:G1MaxNewSizePercent=40",
+				f"-XX:G1HeapRegionSize={region_size}",
+				"-XX:G1ReservePercent=20",
+				"-XX:G1HeapWastePercent=5",
+				"-XX:G1MixedGCCountTarget=4",
+				"-XX:InitiatingHeapOccupancyPercent=15",
+				"-XX:G1MixedGCLiveThresholdPercent=90",
+				"-XX:G1RSetUpdatingPauseTimePercent=5",
+				"-XX:SurvivorRatio=32",
+				"-XX:MaxTenuringThreshold=1",
+			])
+		return flags
+
+	if preset_name == "Auto (Max FPS)":
+		if major_int is not None and major_int >= 21 and caps.get("zgc") and safe_xmx >= 6144 and cores >= 4:
+			args.extend(["-XX:+UseZGC"])
+			if caps.get("z_generational"):
+				args.append("-XX:+ZGenerational")
+			args.extend([
+				"-XX:+AlwaysPreTouch",
+				"-XX:+DisableExplicitGC",
+				"-XX:+PerfDisableSharedMem",
+				"-XX:+UseStringDeduplication",
+			])
+			if caps.get("compact_headers"):
+				args.extend(["-XX:+UnlockExperimentalVMOptions", "-XX:+UseCompactObjectHeaders"])
+		else:
+			args.extend(_g1_flags(pause_ms=100))
+	elif preset_name == "ZGC (Low Latency)":
+		if caps.get("zgc"):
+			args.append("-XX:+UseZGC")
+			if caps.get("z_generational"):
+				args.append("-XX:+ZGenerational")
+			args.extend(["-XX:+AlwaysPreTouch", "-XX:+DisableExplicitGC"])
+		else:
+			args.extend(_g1_flags(pause_ms=100))
+	elif preset_name == "Shenandoah GC":
+		if caps.get("shenandoah"):
+			args.extend(["-XX:+UseShenandoahGC", "-XX:+AlwaysPreTouch", "-XX:+DisableExplicitGC"])
+		else:
+			args.extend(_g1_flags(pause_ms=100))
+	elif preset_name == "Aikar's Flags (G1GC)":
+		args.extend(_g1_flags(pause_ms=200))
+	else:
+		preset_flags = JVM_OPTIMIZATION_PRESETS.get(preset_name, ())
+		args.extend(preset_flags)
+
+	return args
+
+
+def register_windows_gpu_preference(java_executable: str | os.PathLike | None) -> bool:
+	"""Register javaw.exe for High Performance GPU in Windows DirectX preferences."""
+	if os.name != "nt" or not java_executable:
+		return False
+	try:
+		import winreg
+
+		exe = Path(java_executable)
+		if exe.name.lower() == "java.exe":
+			javaw = exe.with_name("javaw.exe")
+			if javaw.exists():
+				exe = javaw
+		key_path = r"Software\Microsoft\DirectX\UserGpuPreferences"
+		with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+			winreg.SetValueEx(key, str(exe), 0, winreg.REG_SZ, "GpuPreference=2;")
+		return True
+	except OSError:
+		return False
+
+
+def _disable_windows_ecoqos(process: subprocess.Popen) -> None:
+	"""Opt javaw.exe out of Windows 11 Efficiency Mode / EcoQoS throttling."""
+	if os.name != "nt":
+		return
+	try:
+		import ctypes
+
+		class _PowerThrottlingState(ctypes.Structure):
+			_fields_ = [
+				("Version", ctypes.c_ulong),
+				("ControlMask", ctypes.c_ulong),
+				("StateMask", ctypes.c_ulong),
+			]
+
+		PROCESS_POWER_THROTTLING_CURRENT_VERSION = 1
+		PROCESS_POWER_THROTTLING_EXECUTION_SPEED = 0x1
+		PROCESS_POWER_THROTTLING_INFORMATION = 4
+
+		state = _PowerThrottlingState(
+			Version=PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+			ControlMask=PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+			StateMask=0,
+		)
+		ctypes.windll.kernel32.SetProcessInformation(
+			int(process._handle),
+			PROCESS_POWER_THROTTLING_INFORMATION,
+			ctypes.byref(state),
+			ctypes.sizeof(state),
+		)
+	except Exception:
+		pass
 
 
 def detect_java_installations(minecraft_dir: str | Path | None = None) -> list[str]:
@@ -997,11 +1350,14 @@ def resolve_java_executable(
 			component, major = java_runtimes.runtime_for_version(minecraft_version, minecraft_dir)
 	if manual:
 		selected_major = java_runtimes.java_major(manual)
-		if major and selected_major and selected_major != major:
-			raise ValueError(
-				f"This version needs Java {major}, but the selected Java is version {selected_major}. "
-				f"Choose Use Automatic in Options > Java, or select a Java {major} installation."
-			)
+		allow_newer = bool((settings or {}).get("allow_newer_java", False))
+		if major and selected_major:
+			incompatible = selected_major < major if allow_newer else selected_major != major
+			if incompatible:
+				raise ValueError(
+					f"This version needs Java {major}, but the selected Java is version {selected_major}. "
+					f"Choose Use Automatic in Options > Java, or select a Java {major} installation."
+				)
 		return manual
 	if not component:
 		return None
@@ -1075,20 +1431,26 @@ async def start_game(
 		if not save_pending_installations(pending_versions):
 			raise RuntimeError("Could not record the pending version installation.")
 		if target["loader"] == "Vanilla":
-			await asyncio.to_thread(
-				minecraft_launcher_lib.install.install_minecraft_version,
-				target["minecraft_version"],
-				minecraft_directory,
-				install_callback,
-			)
+			def _install_vanilla():
+				with cancellable_downloads(cancel_event):
+					minecraft_launcher_lib.install.install_minecraft_version(
+						target["minecraft_version"],
+						minecraft_directory,
+						install_callback,
+					)
+
+			await asyncio.to_thread(_install_vanilla)
 		else:
-			installed_version_id = await asyncio.to_thread(
-				get_mod_loader(target["loader"]).install,
-				target["minecraft_version"],
-				minecraft_directory,
-				loader_version=target["loader_version"],
-				callback=install_callback,
-			)
+			def _install_modded():
+				with cancellable_downloads(cancel_event):
+					return get_mod_loader(target["loader"]).install(
+						target["minecraft_version"],
+						minecraft_directory,
+						loader_version=target["loader_version"],
+						callback=install_callback,
+					)
+
+			installed_version_id = await asyncio.to_thread(_install_modded)
 			if installed_version_id != version_id:
 				raise RuntimeError("The installer returned a different version than the pinned profile. Launch stopped.")
 		pending_versions.add(version_id)
@@ -1181,10 +1543,7 @@ async def start_game(
 		"resolutionHeight": str(
 			int((settings or {}).get("window_height", 480))
 		),
-		"jvmArguments": [
-			f"-Xms256M",
-			f"-Xmx{int((settings or {}).get('ram_mb', 4096))}M",
-		],
+		"jvmArguments": [],
 	}
 
 	if account_type in {"ely", "offline"} and (settings or {}).get("enable_custom_skins", True):
@@ -1199,29 +1558,39 @@ async def start_game(
 		launch_options["jvmArguments"].extend(skin_jvm_args)
 		launch_options["uuid"] = active_uuid
 
-	preset_name = str((settings or {}).get("jvm_preset") or "Default").strip()
-	preset_flags = JVM_OPTIMIZATION_PRESETS.get(preset_name, ())
-	if preset_flags:
-		launch_options["jvmArguments"].extend(preset_flags)
+	if cancel_event is not None and cancel_event.is_set():
+		raise DownloadCancelled("Launch cancelled.")
 
-	global_jvm = str((settings or {}).get("jvm_arguments") or "").strip()
-	if global_jvm:
-		try:
-			launch_options["jvmArguments"].extend(shlex.split(global_jvm))
-		except Exception:
-			launch_options["jvmArguments"].extend(global_jvm.split())
-
-	profile_jvm = str((target or {}).get("jvm_arguments") or "").strip()
-	if profile_jvm:
-		try:
-			launch_options["jvmArguments"].extend(shlex.split(profile_jvm))
-		except Exception:
-			launch_options["jvmArguments"].extend(profile_jvm.split())
-	java_executable = resolve_java_executable(
-		target, minecraft_directory, settings, callback, cancel_event, online_available
-	)
+	with cancellable_downloads(cancel_event):
+		java_executable = await asyncio.to_thread(
+			resolve_java_executable,
+			target, minecraft_directory, settings, callback, cancel_event, online_available
+		)
 	if java_executable:
 		launch_options["executablePath"] = java_executable
+
+	probe_java_path = java_executable
+	if not probe_java_path:
+		component, _ = java_runtimes.runtime_for_version(
+			str(target.get("version_id") or "") or str(target.get("minecraft_version") or ""),
+			minecraft_directory,
+		)
+		probe_java_path = java_runtimes.runtime_executable(component, minecraft_directory)
+
+	global_args = _split_jvm_args(str((settings or {}).get("jvm_arguments") or ""))
+	profile_args = _split_jvm_args(str((target or {}).get("jvm_arguments") or ""))
+	preset_name = str((settings or {}).get("jvm_preset") or "Auto (Max FPS)").strip()
+	java_caps = await asyncio.to_thread(java_runtimes.probe_jvm_capabilities, probe_java_path)
+	optimized_args = build_optimized_jvm_args(
+		preset_name,
+		int((settings or {}).get("ram_mb", 4096)),
+		java_capabilities=java_caps,
+		user_args=[*global_args, *profile_args],
+	)
+	launch_options["jvmArguments"].extend(optimized_args)
+	launch_options["jvmArguments"].extend(global_args)
+	launch_options["jvmArguments"].extend(profile_args)
+
 	command = await asyncio.to_thread(
 		minecraft_launcher_lib.command.get_minecraft_command,
 		version_id,
@@ -1237,6 +1606,8 @@ async def start_game(
 			javaw_path = exe_path.with_name("javaw.exe")
 			if javaw_path.exists():
 				command[0] = str(javaw_path)
+		if (settings or {}).get("prefer_dedicated_gpu", True):
+			register_windows_gpu_preference(command[0])
 	elif os.name != "nt" and command:
 		try:
 			java_bin = Path(command[0])
@@ -1245,35 +1616,56 @@ async def start_game(
 		except Exception:
 			pass
 
+	if cancel_event is not None and cancel_event.is_set():
+		if skin_server_instance is not None:
+			try:
+				skin_server_instance.stop()
+			except Exception:
+				pass
+		raise DownloadCancelled("Launch cancelled.")
+
 	callback["setStatus"]("Starting Minecraft...")
+	capture_logs = bool((settings or {}).get("capture_logs", True))
 	log_file = None
-	process_options = {}
+	process_options: dict[str, object] = {}
 	if os.name == "nt":
+		creation_flags = 0
 		# Only use CREATE_NO_WINDOW if the executable is console java.exe (javaw.exe does not need it)
 		# Do NOT use STARTUPINFO with SW_HIDE, because Windows forces SW_HIDE on Minecraft's first game window!
 		if command and Path(command[0]).name.lower() == "java.exe":
-			process_options["creationflags"] = subprocess.CREATE_NO_WINDOW
+			creation_flags |= subprocess.CREATE_NO_WINDOW
+		priority_choice = str((settings or {}).get("process_priority", "Above Normal"))
+		if priority_choice == "Above Normal":
+			creation_flags |= getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0x00008000)
+		elif priority_choice == "High":
+			creation_flags |= getattr(subprocess, "HIGH_PRIORITY_CLASS", 0x00000080)
+		if creation_flags:
+			process_options["creationflags"] = creation_flags
 
-	if (settings or {}).get("capture_logs", True):
+	if capture_logs:
 		log_path = Path(minecraft_directory) / "logs" / "wisc.log"
 		log_path.parent.mkdir(parents=True, exist_ok=True)
 		log_file = log_path.open("a", encoding="utf-8", errors="replace")
 		log_file.write(f"\n[Wisc] Profile: {target.get('id', '')}; version: {version_id}; game directory: {game_dir}\n")
 		log_file.flush()
+
+	popen_kwargs: dict[str, object] = {
+		"cwd": game_dir,
+		"stdin": subprocess.DEVNULL,
+		"stdout": subprocess.PIPE if capture_logs else subprocess.DEVNULL,
+		"stderr": subprocess.STDOUT if capture_logs else subprocess.DEVNULL,
+		**process_options,
+	}
+	if capture_logs:
+		popen_kwargs.update({"text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1})
+
 	try:
 		process = await asyncio.to_thread(
 			subprocess.Popen,
 			command,
-			cwd=game_dir,
-			stdin=subprocess.DEVNULL,
-			stdout=subprocess.PIPE,
-			stderr=subprocess.STDOUT,
-			text=True,
-			encoding="utf-8",
-			errors="replace",
-			bufsize=1,
-			**process_options,
+			**popen_kwargs,
 		)
+		_disable_windows_ecoqos(process)
 		process.wisc_sensitive_values = tuple(value for value in sensitive_values if value)
 		process.wisc_presence_player = {
 			"username": account_username,

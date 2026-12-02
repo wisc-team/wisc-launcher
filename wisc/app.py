@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -13,8 +14,8 @@ import threading
 import time
 from typing import TYPE_CHECKING, Sequence
 
-from PyQt6.QtCore import QEvent, QPoint, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
+from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
+from PyQt6.QtGui import QColor, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QShortcut
 from PyQt6.QtWidgets import QApplication, QHBoxLayout, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
 
 from wisc.core.credentials import redact_credentials
@@ -140,6 +141,85 @@ def _prepare_startup(profiles: Sequence[HomeProfile] | None) -> _StartupData:
     return _StartupData(theme_name, loaded_profiles, raw_profiles, presence)
 
 
+class _ContentBackdrop(QWidget):
+    """Paints the bottom-to-mid frosted blur gradient on Home across pages and ProgressHost."""
+
+    def __init__(self, background: ArtworkBackground, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._background = background
+        self._home_gradient = True
+        self._home_gradient_progress = 1.0
+        self._home_gradient_anim = QVariantAnimation(self)
+        self._home_gradient_anim.setDuration(380)
+        self._home_gradient_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._home_gradient_anim.valueChanged.connect(self._on_home_gradient_step)
+        self._cache: QImage | None = None
+        self._cache_key: tuple[int, int, float, str, bool] | None = None
+
+    def _on_home_gradient_step(self, value: object) -> None:
+        self._home_gradient_progress = float(value)
+        self.update()
+
+    def set_home_gradient(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        if self._home_gradient == enabled:
+            return
+        self._home_gradient = enabled
+        target = 1.0 if enabled else 0.0
+        if not self.isVisible():
+            self._home_gradient_anim.stop()
+            self._home_gradient_progress = target
+            self.update()
+            return
+        self._home_gradient_anim.stop()
+        self._home_gradient_anim.setStartValue(self._home_gradient_progress)
+        self._home_gradient_anim.setEndValue(target)
+        self._home_gradient_anim.start()
+
+    def _ensure_cache(self) -> QImage | None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        artwork_key = str(getattr(self._background, "_artwork", "") or "")
+        has_frosted = bool(getattr(self._background, "_artwork_images", {}).get(True))
+        key = (w, h, dpr, artwork_key, has_frosted)
+        if self._cache is not None and self._cache_key == key:
+            return self._cache
+
+        img = QImage(max(1, ceil(w * dpr)), max(1, ceil(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
+        img.setDevicePixelRatio(dpr)
+        img.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(img)
+        origin = self._background.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
+        painter.save()
+        painter.translate(-origin.x(), -origin.y())
+        self._background.paint_artwork(painter, frosted=True)
+        painter.restore()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+        mask = QLinearGradient(0.0, h * 0.36, 0.0, h * 0.86)
+        mask.setColorAt(0.0, QColor(0, 0, 0, 0))
+        mask.setColorAt(0.55, QColor(0, 0, 0, 175))
+        mask.setColorAt(1.0, QColor(0, 0, 0, 255))
+        painter.fillRect(QRectF(0.0, 0.0, float(w), float(h)), mask)
+        painter.end()
+
+        self._cache = img
+        self._cache_key = key
+        return img
+
+    def paintEvent(self, event) -> None:
+        if self._home_gradient_progress > 0.005:
+            cache = self._ensure_cache()
+            if cache is not None:
+                painter = QPainter(self)
+                painter.setOpacity(self._home_gradient_progress)
+                painter.drawImage(0, 0, cache)
+                painter.end()
+        super().paintEvent(event)
+
+
 class QtLauncherWindow(FramelessWindow):
     page_requested = pyqtSignal(str)
     launch_progress = pyqtSignal(object, object)
@@ -229,7 +309,15 @@ class QtLauncherWindow(FramelessWindow):
         self.presence = data.presence
         self.presence.start()
         self.presence.set_page("home")
-        artwork = self._profiles[0].artwork if self._profiles else ASSETS_DIR / "version-art" / "java-edition.webp"
+        from wisc.core.storage import load_settings
+
+        selected_id = str(load_settings().get("last_selected_profile") or "") or None if self._raw_profiles else None
+        selected_profile = next((p for p in self._profiles if p.id == selected_id), None) if selected_id else None
+        artwork = (
+            selected_profile.artwork
+            if selected_profile is not None
+            else (self._profiles[0].artwork if self._profiles else ASSETS_DIR / "version-art" / "java-edition.webp")
+        )
         self._background_images = ContentImages(self.services, self)
         self._background_images.set_visible(True)
         self.background = ArtworkBackground(artwork, images=self._background_images)
@@ -245,7 +333,8 @@ class QtLauncherWindow(FramelessWindow):
         self.side_rail.back_requested.connect(self._go_back)
         self.pages = QStackedWidget()
         self.pages.currentChanged.connect(lambda _index: self._sync_back_button())
-        content_container = QWidget()
+        content_container = _ContentBackdrop(self.background)
+        self._content_container = content_container
         content_layout = QVBoxLayout(content_container)
         content_layout.setContentsMargins(0, 0, 0, 0)
         content_layout.setSpacing(0)
@@ -256,9 +345,6 @@ class QtLauncherWindow(FramelessWindow):
         body_layout.addWidget(self.side_rail)
         body_layout.addWidget(content_container, 1)
         layout.addLayout(body_layout, 1)
-        from wisc.core.storage import load_settings
-
-        selected_id = str(load_settings().get("last_selected_profile") or "") or None if self._raw_profiles else None
         self.home = HomePage(
             self._profiles,
             self._colors,
@@ -462,6 +548,13 @@ class QtLauncherWindow(FramelessWindow):
         self._startup_token = None
         self.services.cancel(self._external_sync_token)
         self._external_sync_token = None
+        if self._launch_cancel is not None:
+            self._launch_cancel.set()
+            from wisc.services import launcher
+            launcher.abort_cancellable_downloads()
+        if self._launch_token is not None:
+            self.services.cancel(self._launch_token)
+            self._launch_token = None
         self._external_sync_timer.stop()
         self._library_preload.stop()
         for token in self._preparations.values():
@@ -546,6 +639,45 @@ class QtLauncherWindow(FramelessWindow):
         else:
             self.progress_host.set_operation("options-java", None)
 
+    def _apply_page_backdrop(self, page: str) -> None:
+        self.background.set_frosted(page != "home")
+        if hasattr(self, "_content_container"):
+            self._content_container.set_home_gradient(page == "home")
+
+    def _capture_page_for_reveal(self, widget: QWidget | None) -> "QPixmap | None":
+        foreground = RadialPageReveal.capture_widget(self.pages, widget)
+        if foreground is None:
+            return None
+        dpr = max(1.0, float(foreground.devicePixelRatio()))
+        composed = foreground.copy()
+        composed.setDevicePixelRatio(dpr)
+        composed.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(composed)
+        origin = self.background.mapFromGlobal(self.pages.mapToGlobal(QPoint(0, 0)))
+        painter.save()
+        painter.translate(-origin.x(), -origin.y())
+        self.background.paint_artwork(painter, frosted=(widget is not self.home))
+        painter.restore()
+        if widget is self.home and hasattr(self, "_content_container"):
+            cache = self._content_container._ensure_cache()
+            if cache is not None:
+                painter.drawImage(0, 0, cache)
+        painter.drawPixmap(0, 0, foreground)
+        painter.end()
+        return composed
+
+    def _ensure_loading_page(self) -> QWidget:
+        if self._loading_page is None:
+            self._loading_page = QWidget()
+            loading_layout = QVBoxLayout(self._loading_page)
+            loading_layout.setContentsMargins(*theme.PAGE_MARGINS)
+            loading_layout.setSpacing(theme.PAGE_SPACING)
+            self._loading_label = text_label("", theme.FONT_BODY, muted=True)
+            loading_layout.addWidget(self._loading_label)
+            loading_layout.addStretch(1)
+            self.pages.addWidget(self._loading_page)
+        return self._loading_page
+
     def navigate(self, page: str) -> None:
         if self._closing or not self._home_ready:
             return
@@ -564,7 +696,6 @@ class QtLauncherWindow(FramelessWindow):
         self._current_page = page
         if self.presence is not None:
             self.presence.set_page("settings" if page == "options" else ("library" if page == "installations" else page))
-        self.background.set_frosted(page != "home")
         self.title_bar.set_current_page(page)
         self.side_rail.set_current_page(page)
         attribute = attributes[page]
@@ -575,32 +706,23 @@ class QtLauncherWindow(FramelessWindow):
             target_widget = getattr(self, attribute)
             prev_widget = self.pages.currentWidget()
             self._tab_reveal.stop()
+            self._apply_page_backdrop(page)
             prev_pixmap = (
-                RadialPageReveal.capture_widget(self.pages, prev_widget)
+                self._capture_page_for_reveal(prev_widget)
                 if prev_widget not in (None, target_widget, self._loading_page)
                 else None
             )
             self.pages.setCurrentWidget(target_widget)
+            target_pixmap = self._capture_page_for_reveal(target_widget)
             self._tab_reveal.reveal(
                 self.pages,
                 target_widget,
                 origin=self._nav_origin(page, self.pages),
                 previous_pixmap=prev_pixmap,
+                target_pixmap=target_pixmap,
             )
             return
-        if self._loading_page is None:
-            self._loading_page = QWidget()
-            loading_layout = QVBoxLayout(self._loading_page)
-            loading_layout.setContentsMargins(*theme.PAGE_MARGINS)
-            loading_layout.setSpacing(theme.PAGE_SPACING)
-            self._loading_label = text_label("", theme.FONT_BODY, muted=True)
-            loading_layout.addWidget(self._loading_label)
-            loading_layout.addStretch(1)
-            self.pages.addWidget(self._loading_page)
         title = {"library": "Library", "skins": "Skins", "mods": "Mods & Modpacks", "options": "Settings"}[attribute]
-        self._loading_label.setText("")
-        self._tab_reveal.stop()
-        self.pages.setCurrentWidget(self._loading_page)
         self.progress_host.set_operation("navigation", title, priority=10, show_text=False)
         if page in self._preparations:
             return
@@ -655,8 +777,23 @@ class QtLauncherWindow(FramelessWindow):
                         subpage = self._pending_options_subpage
                         self._pending_options_subpage = None
                         target_widget.show_subpage(subpage, animate=False)
+                    prev_widget = self.pages.currentWidget()
+                    self._tab_reveal.stop()
+                    self._apply_page_backdrop(page)
+                    prev_pixmap = (
+                        self._capture_page_for_reveal(prev_widget)
+                        if prev_widget not in (None, target_widget, self._loading_page)
+                        else None
+                    )
                     self.pages.setCurrentWidget(target_widget)
-                    self._tab_reveal.reveal(self.pages, target_widget, origin=self._nav_origin(page, self.pages))
+                    target_pixmap = self._capture_page_for_reveal(target_widget)
+                    self._tab_reveal.reveal(
+                        self.pages,
+                        target_widget,
+                        origin=self._nav_origin(page, self.pages),
+                        previous_pixmap=prev_pixmap,
+                        target_pixmap=target_pixmap,
+                    )
                 except Exception as error:
                     failed(error)
 
@@ -664,7 +801,11 @@ class QtLauncherWindow(FramelessWindow):
             self._preparations.pop(page, None)
             if not self._closing and self._current_page == page:
                 self.progress_host.set_operation("navigation", None)
+                self._apply_page_backdrop(page)
+                loading = self._ensure_loading_page()
                 self._loading_label.setText("Could not open this page. Select the tab to retry.")
+                self._tab_reveal.stop()
+                self.pages.setCurrentWidget(loading)
 
         # Imports prepare Python code on a worker; QWidget creation stays on Qt's thread.
         self._preparations[page] = self.services.submit(
@@ -734,12 +875,13 @@ class QtLauncherWindow(FramelessWindow):
     def _cancel_launch(self) -> None:
         if self._launch_cancel is not None:
             self._launch_cancel.set()
+            from wisc.services import launcher
+            launcher.abort_cancellable_downloads()
         if self._launch_token is not None or self._game_running:
             self.services.cancel(self._launch_token)
             self._launch_token = None
         self.home.set_operation(None)
         self.home.set_running(False)
-        self.home.show_notice("Launch cancelled.")
 
     def _launch_profile(self, profile_id: str) -> None:
         if self.updater is not None and self.updater.applying:
@@ -841,17 +983,26 @@ class QtLauncherWindow(FramelessWindow):
 
             def _wait_game() -> None:
                 code = 0
+                pending_flush = 0
+                last_flush = time.monotonic()
                 try:
                     if process.stdout is not None:
                         for line in process.stdout:
-                            cleaned = redact_credentials(line.rstrip("\r\n"), sensitive)
-                            if cleaned and log_file is not None:
-                                try:
-                                    log_file.write(cleaned + "\n")
-                                    log_file.flush()
-                                except Exception:
-                                    pass
-                            self.log_line_received.emit(line, sensitive)
+                            if log_file is not None:
+                                cleaned = redact_credentials(line.rstrip("\r\n"), sensitive)
+                                if cleaned:
+                                    try:
+                                        log_file.write(cleaned + "\n")
+                                        pending_flush += 1
+                                        now = time.monotonic()
+                                        if pending_flush >= 64 or (now - last_flush) >= 0.25:
+                                            log_file.flush()
+                                            pending_flush = 0
+                                            last_flush = now
+                                    except Exception:
+                                        pass
+                            if self._logs_window is not None:
+                                self.log_line_received.emit(line, sensitive)
                     code = process.wait()
                 except Exception:
                     try:
@@ -861,6 +1012,7 @@ class QtLauncherWindow(FramelessWindow):
                 finally:
                     if log_file is not None:
                         try:
+                            log_file.flush()
                             log_file.close()
                         except Exception:
                             pass
@@ -1089,18 +1241,19 @@ class QtLauncherWindow(FramelessWindow):
 
         def run_repair():
             import minecraft_launcher_lib
-            if loader.lower() == "vanilla":
-                minecraft_launcher_lib.install.install_minecraft_version(
-                    mc_ver, launcher.minecraft_directory, callback,
-                )
-            else:
-                mod_loader = launcher.get_mod_loader(loader)
-                mod_loader.install(
-                    mc_ver,
-                    launcher.minecraft_directory,
-                    loader_version=loader_ver,
-                    callback=callback,
-                )
+            with launcher.cancellable_downloads(cancel_event):
+                if loader.lower() == "vanilla":
+                    minecraft_launcher_lib.install.install_minecraft_version(
+                        mc_ver, launcher.minecraft_directory, callback,
+                    )
+                else:
+                    mod_loader = launcher.get_mod_loader(loader)
+                    mod_loader.install(
+                        mc_ver,
+                        launcher.minecraft_directory,
+                        loader_version=loader_ver,
+                        callback=callback,
+                    )
             launcher.invalidate_installed_versions_cache()
 
         def on_done(_res) -> None:

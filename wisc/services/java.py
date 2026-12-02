@@ -23,6 +23,13 @@ _RELEASE_VERSION = re.compile(r'^JAVA_VERSION="([^"]+)"', re.MULTILINE)
 _PROBE_VERSION = re.compile(r'version "([^"]+)"')
 
 _major_cache: dict[str, int | None] = {}
+_capabilities_cache: dict[str, dict[str, object]] = {}
+
+
+def _subprocess_kwargs() -> dict[str, object]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
 
 
 class RuntimeDownloadCancelled(Exception):
@@ -137,6 +144,8 @@ def ensure_runtime(
     except RuntimeDownloadCancelled:
         raise
     except Exception as error:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeDownloadCancelled("Java runtime download cancelled.") from error
         detail = str(error) or error.__class__.__name__
         raise RuntimeError(
             f"Could not download the Java runtime {component}: {detail}"
@@ -177,11 +186,26 @@ def _probe_version(java_path: str) -> str | None:
             capture_output=True,
             text=True,
             timeout=10,
+            **_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
     match = _PROBE_VERSION.search(f"{result.stdout}\n{result.stderr}")
     return match.group(1) if match else None
+
+
+def _probe_flags(java_path: str, flags: tuple[str, ...]) -> bool:
+    try:
+        result = subprocess.run(
+            [java_path, *flags, "-version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            **_subprocess_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
 
 
 def java_major(java_path: str | os.PathLike | None) -> int | None:
@@ -198,3 +222,43 @@ def java_major(java_path: str | os.PathLike | None) -> int | None:
     major = _parse_major(_release_version(key) or _probe_version(key) or "")
     _major_cache[key] = major
     return major
+
+
+def probe_jvm_capabilities(java_path: str | os.PathLike | None) -> dict[str, object]:
+    """Probe and cache GC/flag support for a Java executable."""
+    text = str(java_path or "").strip()
+    if not text:
+        return {
+            "major": None,
+            "zgc": False,
+            "z_generational": False,
+            "shenandoah": False,
+            "compact_headers": False,
+        }
+    try:
+        key = str(Path(text).resolve())
+    except OSError:
+        key = text
+    if key in _capabilities_cache:
+        return dict(_capabilities_cache[key])
+
+    major = java_major(key)
+    zgc = bool(major and major >= 17 and _probe_flags(key, ("-XX:+UseZGC",)))
+    z_generational = bool(
+        zgc and major and 21 <= major <= 23 and _probe_flags(key, ("-XX:+UseZGC", "-XX:+ZGenerational"))
+    )
+    shenandoah = bool(major and major >= 12 and _probe_flags(key, ("-XX:+UseShenandoahGC",)))
+    compact_headers = bool(
+        major
+        and major >= 24
+        and _probe_flags(key, ("-XX:+UnlockExperimentalVMOptions", "-XX:+UseCompactObjectHeaders"))
+    )
+    caps: dict[str, object] = {
+        "major": major,
+        "zgc": zgc,
+        "z_generational": z_generational,
+        "shenandoah": shenandoah,
+        "compact_headers": compact_headers,
+    }
+    _capabilities_cache[key] = caps
+    return dict(caps)

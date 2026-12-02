@@ -231,11 +231,12 @@ def stylesheet(colors: dict[str, str]) -> str:
         QPushButton:hover, QToolButton:hover {{ background: #161815; }}
         QPushButton:pressed, QToolButton:pressed {{ background: {SURFACE}; }}
         QPushButton[glass="true"], QPushButton[glass="true"]:hover,
-        QPushButton[glass="true"]:pressed {{ background: transparent; }}
+        QPushButton[glass="true"]:pressed, QPushButton[glass="true"]:disabled {{ background: transparent; }}
         QPushButton[keyboardFocus="true"]:focus, QToolButton[keyboardFocus="true"]:focus {{
             border: 0;
         }}
         QPushButton:disabled {{ color: {DISABLED_TEXT}; background: {SURFACE}; }}
+        QPushButton[glass="true"]:disabled {{ color: {DISABLED_TEXT}; background: transparent; }}
         QPushButton#launch, QPushButton[primary="true"], QPushButton[glass="true"]:checked {{
             background: {accent}; color: {colors['btn_primary_text']};
         }}

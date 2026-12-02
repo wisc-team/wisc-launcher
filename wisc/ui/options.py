@@ -698,7 +698,15 @@ class OptionsPage(QWidget):
             "options_java",
             "Java & Memory",
             lambda: self._reset_fields(
-                ("ram_mb", "java_path", "jvm_preset", "jvm_arguments"),
+                (
+                    "ram_mb",
+                    "java_path",
+                    "jvm_preset",
+                    "jvm_arguments",
+                    "process_priority",
+                    "prefer_dedicated_gpu",
+                    "allow_newer_java",
+                ),
                 self._sync_java_fields,
             ),
         )
@@ -789,13 +797,68 @@ class OptionsPage(QWidget):
         for preset_name in JVM_OPTIMIZATION_PRESETS:
             self._jvm_preset_combo.addItem(preset_name, preset_name)
         self._jvm_preset_combo.currentIndexChanged.connect(
-            lambda: self._persist("jvm_preset", str(self._jvm_preset_combo.currentData() or "Default"))
+            lambda: self._persist(
+                "jvm_preset",
+                str(self._jvm_preset_combo.currentData() or DEFAULT_SETTINGS["jvm_preset"]),
+            )
         )
         content.addWidget(
             _setting_row(
                 "Game Optimization Preset",
-                "Apply tuned garbage collector flags (G1GC / ZGC / Shenandoah) for smoother frame times.",
+                "Auto-probe your Java runtime for Generational ZGC or tuned G1GC for smoother frame times.",
                 control=self._jvm_preset_combo,
+            )
+        )
+
+        self._priority_combo = LauncherComboBox()
+        self._priority_combo.setMinimumWidth(220)
+        for priority_name, label_text in (
+            ("Normal", "Normal"),
+            ("Above Normal", "Above Normal (Recommended)"),
+            ("High", "High"),
+        ):
+            self._priority_combo.addItem(label_text, priority_name)
+        self._priority_combo.currentIndexChanged.connect(
+            lambda: self._persist(
+                "process_priority",
+                str(self._priority_combo.currentData() or DEFAULT_SETTINGS["process_priority"]),
+            )
+        )
+        content.addWidget(
+            _setting_row(
+                "Process Priority",
+                "Prioritize Minecraft CPU threads and disable Windows Efficiency Mode throttling.",
+                control=self._priority_combo,
+            )
+        )
+
+        self._gpu_switch = GlassSwitch(
+            "Prefer dedicated GPU",
+            bool(self._settings.get("prefer_dedicated_gpu", True)),
+            self._colors["btn_primary"],
+        )
+        self._gpu_switch.toggled.connect(lambda v: self._persist("prefer_dedicated_gpu", v))
+        self._switches.append(self._gpu_switch)
+        content.addWidget(
+            _setting_row(
+                "Graphics Preference",
+                "Register Java for High-Performance GPU on Windows hybrid-graphics laptops.",
+                control=self._gpu_switch,
+            )
+        )
+
+        self._newer_java_switch = GlassSwitch(
+            "Allow newer Java",
+            bool(self._settings.get("allow_newer_java", False)),
+            self._colors["btn_primary"],
+        )
+        self._newer_java_switch.toggled.connect(lambda v: self._persist("allow_newer_java", v))
+        self._switches.append(self._newer_java_switch)
+        content.addWidget(
+            _setting_row(
+                "Java Compatibility Override",
+                "Allow a manually selected newer Java (e.g. Java 21/25 or GraalVM) for older Minecraft versions.",
+                control=self._newer_java_switch,
             )
         )
 
@@ -832,6 +895,14 @@ class OptionsPage(QWidget):
         self._jvm_args_input.blockSignals(True)
         self._jvm_args_input.setText(str(self._settings.get("jvm_arguments", "")))
         self._jvm_args_input.blockSignals(False)
+        priority = str(self._settings.get("process_priority", DEFAULT_SETTINGS["process_priority"]))
+        p_idx = self._priority_combo.findData(priority)
+        if p_idx >= 0:
+            self._priority_combo.blockSignals(True)
+            self._priority_combo.setCurrentIndex(p_idx)
+            self._priority_combo.blockSignals(False)
+        self._gpu_switch.setChecked(bool(self._settings.get("prefer_dedicated_gpu", True)))
+        self._newer_java_switch.setChecked(bool(self._settings.get("allow_newer_java", False)))
         self._refresh_java_runtime()
 
     def _auto_detect_java(self) -> None:
