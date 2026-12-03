@@ -151,8 +151,13 @@ class _UpdateDialog(_DraggableGlassWindow):
             note.setWordWrap(True)
             body.addWidget(note)
         elif controller.service.scope == "allusers":
+            admin_hint = (
+                "Linux will request administrator approval to install the update."
+                if controller.service.mode == "deb"
+                else "Windows will request administrator approval for setup."
+            )
             note = text_label(
-                "Windows will request administrator approval for setup.",
+                admin_hint,
                 theme.FONT_DETAIL,
                 muted=True,
             )

@@ -56,13 +56,50 @@ def preview_profiles() -> list[HomeProfile]:
     ]
 
 
+DEFAULT_FALLBACK_VERSION = "1.21.11"
+
+
+def _create_default_latest_profile() -> list[dict[str, object]]:
+    """Seed a single Vanilla profile named after the latest release on first launch."""
+    import uuid
+    from wisc.core import storage
+    from wisc.services import launcher, profiles as profile_service
+
+    latest_version, is_online = launcher.get_latest_release_version()
+    version = latest_version or DEFAULT_FALLBACK_VERSION
+    record: dict[str, object] = {
+        "id": str(uuid.uuid4()),
+        "name": version,
+        "minecraft_version": version,
+        "loader": "Vanilla",
+        "loader_version": "",
+        "icon": "grass_block",
+        "custom_banner": "",
+        "is_instance": False,
+        "version_id": version,
+    }
+    saved = profile_service.save_new_profile(
+        record, launcher.minecraft_directory, "", storage,
+    )
+    if is_online and latest_version:
+        storage.save_installations(
+            storage.load_installations(),
+            latest_release_id=latest_version,
+        )
+    return [saved]
+
+
 def _load_saved_profiles() -> tuple[list[HomeProfile], dict[str, dict]]:
-    from wisc.core.storage import load_installations, load_profile_order
+    from wisc.core.storage import INSTALLATIONS_FILE, load_installations, load_profile_order
 
     raw_list = load_installations()
     if not raw_list:
-        sample = preview_profiles()
-        return sample, {}
+        if INSTALLATIONS_FILE.exists():
+            return [], {}
+        try:
+            raw_list = _create_default_latest_profile()
+        except Exception:
+            return [], {}
 
     order = load_profile_order()
     if order:
@@ -112,7 +149,7 @@ def _load_saved_profiles() -> tuple[list[HomeProfile], dict[str, dict]]:
             )
         )
     if not profiles:
-        return preview_profiles(), {}
+        return [], {}
     return profiles, raw_by_id
 
 
@@ -231,7 +268,7 @@ class QtLauncherWindow(FramelessWindow):
         install_focus_cues()
         self.setWindowTitle("Wisc")
         self.setWindowIcon(QIcon(str(ASSETS_DIR / "icons" / "wisc.ico")))
-        self.resize(1100, 650)
+        self.resize(theme.WINDOW_MIN_WIDTH, theme.WINDOW_MIN_HEIGHT)
         self.setMinimumSize(theme.WINDOW_MIN_WIDTH, theme.WINDOW_MIN_HEIGHT)
         self._home_ready = False
         self._startup_profiles = profiles if defer_startup else None
@@ -421,6 +458,7 @@ class QtLauncherWindow(FramelessWindow):
             self._skins = SkinsPage(self.services, self._colors)
             self._skins.progress_changed.connect(self._skin_progress_changed)
             self._skins.cosmetics_changed.connect(lambda _aid: self._refresh_home_account())
+            self._skins.accounts_requested.connect(self._open_accounts)
             self.pages.addWidget(self._skins)
         return self._skins
 

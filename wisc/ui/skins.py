@@ -5,11 +5,11 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPixmap
+from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QScrollArea, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from wisc.ui import theme as theme
@@ -138,9 +138,46 @@ def _glass_divider() -> QFrame:
     return line
 
 
+class _LockedBadgeIcon(QWidget):
+    """Large centered lock icon matching the update-prompt card style."""
+
+    def __init__(self, accent: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._accent = QColor(accent)
+        self.setFixedSize(96, 96)
+
+    def set_accent(self, accent: str) -> None:
+        self._accent = QColor(accent)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+        cx, cy = self.width() / 2.0, self.height() / 2.0
+        pen = QPen(QColor(theme.TEXT), 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        shackle = QPainterPath()
+        shackle.moveTo(cx - 12, cy - 4)
+        shackle.lineTo(cx - 12, cy - 12)
+        shackle.arcTo(QRectF(cx - 12, cy - 24, 24, 24), 180, -180)
+        shackle.lineTo(cx + 12, cy - 4)
+        painter.drawPath(shackle)
+
+        body = QRectF(cx - 18, cy - 4, 36, 26)
+        painter.drawRoundedRect(body, 6, 6)
+
+        painter.setBrush(QColor(theme.TEXT))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawEllipse(QRectF(cx - 3.2, cy + 5.5, 6.4, 6.4))
+
+
 class SkinsPage(QWidget):
     cosmetics_changed = pyqtSignal(str)
     progress_changed = pyqtSignal(str, bool)
+    accounts_requested = pyqtSignal()
 
     def __init__(self, runner: ServiceRunner, colors: dict[str, str], parent: QWidget | None = None):
         super().__init__(parent)
@@ -169,6 +206,7 @@ class SkinsPage(QWidget):
         self.scroll.setObjectName("skinsScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.scroll.viewport().setAutoFillBackground(False)
         enable_smooth_scroll(self.scroll)
 
@@ -179,8 +217,8 @@ class SkinsPage(QWidget):
         scroll_layout.setSpacing(0)
 
         workspace = QWidget()
-        workspace.setMinimumWidth(880)
         workspace.setMaximumWidth(920)
+        workspace.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         workspace_layout = QHBoxLayout(workspace)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
         workspace_layout.setSpacing(20)
@@ -335,18 +373,84 @@ class SkinsPage(QWidget):
         details_layout.addStretch(1)
         workspace_layout.addWidget(details_panel, 1)
 
+        workspace_row = QHBoxLayout()
+        workspace_row.setContentsMargins(0, 0, 0, 0)
+        workspace_row.setSpacing(0)
+        workspace_row.addStretch(0)
+        workspace_row.addWidget(workspace, 1)
+        workspace_row.addStretch(0)
+
         scroll_layout.addStretch(1)
-        scroll_layout.addWidget(workspace, 0, Qt.AlignmentFlag.AlignHCenter)
+        scroll_layout.addLayout(workspace_row)
         scroll_layout.addStretch(1)
         self.scroll.setWidget(scroll_content)
-        page_layout.addWidget(self.scroll, 1)
+
+        self._locked_view = QWidget()
+        locked_root = QVBoxLayout(self._locked_view)
+        locked_root.setContentsMargins(0, 0, 0, 0)
+        locked_root.setSpacing(0)
+        locked_root.addStretch(1)
+
+        locked_row = QHBoxLayout()
+        locked_row.addStretch(1)
+
+        locked_card = GlassPanel(radius=theme.RADIUS_PANEL)
+        locked_card.setMaximumWidth(560)
+        locked_card.setMinimumWidth(460)
+        locked_layout = QVBoxLayout(locked_card)
+        locked_layout.setContentsMargins(36, 36, 36, 34)
+        locked_layout.setSpacing(14)
+
+        self._locked_badge = _LockedBadgeIcon(colors["btn_primary"], locked_card)
+        locked_layout.addWidget(self._locked_badge, 0, Qt.AlignmentFlag.AlignHCenter)
+        locked_layout.addSpacing(4)
+
+        self._locked_heading = text_label("Skins Are Locked", theme.FONT_PAGE_TITLE, bold=True)
+        self._locked_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        locked_layout.addWidget(self._locked_heading)
+
+        self._locked_description = text_label(
+            "Character customization is unavailable for offline accounts. "
+            "Sign in with an Ely.by account to view and manage your skin.",
+            theme.FONT_BODY,
+            muted=True,
+        )
+        self._locked_description.setWordWrap(True)
+        self._locked_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._locked_description.setFont(QFont("Segoe UI", 10))
+        locked_layout.addWidget(self._locked_description)
+
+        locked_layout.addSpacing(10)
+
+        locked_buttons = QHBoxLayout()
+        locked_buttons.addStretch(1)
+        self._accounts_btn = GlassButton("Go to Accounts", accented=True)
+        self._accounts_btn.setFixedHeight(theme.BUTTON_HEIGHT)
+        self._accounts_btn.setMinimumWidth(180)
+        self._accounts_btn.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
+        self._accounts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._accounts_btn.clicked.connect(self.accounts_requested.emit)
+        locked_buttons.addWidget(self._accounts_btn)
+        locked_buttons.addStretch(1)
+        locked_layout.addLayout(locked_buttons)
+
+        locked_row.addWidget(locked_card)
+        locked_row.addStretch(1)
+        locked_root.addLayout(locked_row)
+        locked_root.addStretch(1)
+
+        self._body_stack = QStackedWidget()
+        self._body_stack.addWidget(self.scroll)
+        self._body_stack.addWidget(self._locked_view)
+        page_layout.addWidget(self._body_stack, 1)
 
         self.apply_theme(colors)
         self._set_busy(False)
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._colors = colors
-        for button in (*self._view_buttons.values(), self.manage, self.refresh):
+        self._locked_badge.set_accent(colors["btn_primary"])
+        for button in (*self._view_buttons.values(), self.manage, self.refresh, self._accounts_btn):
             button.update()
         if self._state is not None:
             self._update_status_indicator(self._state)
@@ -370,7 +474,8 @@ class SkinsPage(QWidget):
             self._upload_skin_btn, self._clear_skin_btn,
             self._upload_cape_btn, self._clear_cape_btn,
         ):
-            btn.setEnabled(not busy and self._state is not None and self._state.offline)
+            btn.setEnabled(False)
+        self._offline_panel.setEnabled(False)
         if not busy:
             self.progress_changed.emit("", False)
 
@@ -424,6 +529,12 @@ class SkinsPage(QWidget):
 
     def _display(self, state: _SkinState) -> None:
         self._state = state
+        if state.offline:
+            self.preview.suspend()
+            self._body_stack.setCurrentWidget(self._locked_view)
+            return
+
+        self._body_stack.setCurrentWidget(self.scroll)
         self.player.setText(str(state.account.get("username", "Player")))
         self._update_status_indicator(state)
         avatar = QPixmap()
@@ -433,61 +544,21 @@ class SkinsPage(QWidget):
             ))
         else:
             self.avatar.clear()
-        self.skin_hint.setText(
-            "Customize your local offline skin, model, and cape." if state.offline else
-            "Change your skin on Ely.by, then refresh here."
-        )
-        self.manage.setVisible(not state.offline)
-        self.refresh.setVisible(not state.offline)
-        self._offline_panel.setVisible(state.offline)
-        if state.offline:
-            model = state.choice.get("model", "classic")
-            self._classic_btn.setChecked(model != "slim")
-            self._slim_btn.setChecked(model == "slim")
-            self._clear_skin_btn.setEnabled(bool(state.choice.get("custom_path")))
-            self._clear_cape_btn.setEnabled(bool(state.choice.get("cape_path")))
+        self.skin_hint.setText("Change your skin on Ely.by, then refresh here.")
+        self.manage.setVisible(True)
+        self.refresh.setVisible(True)
+        self._offline_panel.setVisible(False)
         self.manage.setToolTip("Open the Ely.by skin manager")
         self.preview.set_renderer(state.renderer)
 
     def _set_offline_model(self, model: str) -> None:
-        if self._state is None or not self._state.offline or self._busy:
-            return
-        account_id = str(self._state.account["id"])
-        from wisc.services import skins
-
-        def op():
-            skins.save_offline_skin_model(account_id, model)
-            return _load_skin_state(self._state.account)
-
-        self._run(op, "Updating character model\u2026", changed=True)
+        return
 
     def _pick_offline_cosmetic(self, kind: str) -> None:
-        if self._state is None or not self._state.offline or self._busy:
-            return
-        title = "Select Skin PNG" if kind == "skin" else "Select Cape PNG"
-        path, _ = QFileDialog.getOpenFileName(self, title, "", "PNG Images (*.png)")
-        if not path:
-            return
-        account_id = str(self._state.account["id"])
-        from wisc.services import skins
-
-        def op():
-            skins.save_offline_cosmetic(account_id, kind, path)
-            return _load_skin_state(self._state.account)
-
-        self._run(op, f"Applying {kind}\u2026", changed=True)
+        return
 
     def _clear_offline_cosmetic(self, kind: str) -> None:
-        if self._state is None or not self._state.offline or self._busy:
-            return
-        account_id = str(self._state.account["id"])
-        from wisc.services import skins
-
-        def op():
-            skins.clear_offline_cosmetic(account_id, kind)
-            return _load_skin_state(self._state.account)
-
-        self._run(op, f"Clearing {kind}\u2026", changed=True)
+        return
 
     def _sync(self, force: bool) -> None:
         state = self._state

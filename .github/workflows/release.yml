@@ -151,7 +151,7 @@ jobs:
           chmod +x "$tool_path"
           echo "APPIMAGETOOL_PATH=$tool_path" >> "$GITHUB_ENV"
 
-      - name: Build Linux portable archive and AppImage
+      - name: Build Linux portable archive, AppImage, and deb
         env:
           BUILD_VERSION: ${{ needs.build.outputs.version }}
         run: python tools/build_linux.py --version "$BUILD_VERSION"
@@ -163,6 +163,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.AppImage
+            dist/*.deb
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -238,9 +239,9 @@ jobs:
         run: |
           set -euo pipefail
           mv dist/windows/* dist/
-          mv dist/linux/*.tar.gz dist/linux/*.AppImage dist/
+          mv dist/linux/*.tar.gz dist/linux/*.AppImage dist/linux/*.deb dist/
           # Recompute combined SHA256SUMS.txt from all release archives.
-          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage > SHA256SUMS.txt)
+          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage *.deb > SHA256SUMS.txt)
           rm -rf dist/windows dist/linux
 
       - name: Verify remote release tag
@@ -262,7 +263,7 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check SHA256SUMS.txt
-          assets=( *.zip *-setup.exe *.tar.gz *.AppImage SHA256SUMS.txt )
+          assets=( *.zip *-setup.exe *.tar.gz *.AppImage *.deb SHA256SUMS.txt )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             update_options=( --draft=false --target "$RELEASE_SHA" )

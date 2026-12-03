@@ -420,6 +420,8 @@ def parse_release(document: dict, mode: str) -> Release:
                      for name in BUNDLE_NAMES]
     elif mode == "appimage":
         filenames = [f"{name}-{version}-linux-x86_64.AppImage" for name in BUNDLE_NAMES]
+    elif mode == "deb":
+        filenames = [f"{name}-{version}-linux-amd64.deb" for name in BUNDLE_NAMES]
     else:
         filenames = [f"{name}-{version}-linux-x64.tar.gz" for name in BUNDLE_NAMES]
     # Prefer the Wisc asset; older cached releases retain their exact filenames.
@@ -486,6 +488,8 @@ def installation_mode(root: Path) -> tuple[str, str]:
             return "readonly", ""
         if os.access(root, os.W_OK) and os.access(root.parent, os.W_OK):
             return "portable", ""
+        if str(root) == "/opt/wisc" and shutil.which("dpkg") and shutil.which("pkexec"):
+            return "deb", "allusers"
         return "readonly", ""
     import winreg
     subkey = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{449A7BDC-D374-4AAB-8D31-D699214AC088}_is1"
@@ -607,7 +611,7 @@ class UpdateService:
                     pass
 
     def can_apply(self) -> bool:
-        return self.packaged and self.mode in ("installed", "portable", "appimage") and (self.root / updater_filename()).is_file()
+        return self.packaged and self.mode in ("installed", "portable", "appimage", "deb") and (self.root / updater_filename()).is_file()
 
     def _response(self, url: str, *, etag: str = "", api: bool = False):
         trusted_url(url, api=api)

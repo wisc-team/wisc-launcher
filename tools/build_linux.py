@@ -35,6 +35,16 @@ APPRUN_SCRIPT = """#!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
 exec "$HERE/usr/bin/Wisc" "$@"
 """
+DEB_DESKTOP_ENTRY = """[Desktop Entry]
+Type=Application
+Name=Wisc
+Comment=Modern Minecraft Java Edition launcher
+Exec=/opt/wisc/Wisc %U
+Icon=wisc
+Categories=Game;
+StartupWMClass=Wisc
+Terminal=false
+"""
 
 
 def parse_version(value: str) -> str:
@@ -134,6 +144,62 @@ def prepare_appdir(app_dir: Path, appdir: Path, icon_path: Path) -> Path:
     return appdir
 
 
+def deb_version_string(version: str) -> str:
+    """Convert SemVer prerelease '-' to Debian '~' so upgrades sort properly."""
+    return version.replace("-", "~", 1)
+
+
+def build_deb(app_dir: Path, version: str, icon_path: Path, work_dir: Path, output_dir: Path) -> Path:
+    """Build a Debian/Ubuntu/Mint .deb package installing into /opt/wisc."""
+    dpkg_deb = shutil.which("dpkg-deb")
+    if not dpkg_deb:
+        raise RuntimeError("Install dpkg-deb (dpkg) to build .deb packages, or use --portable-only.")
+
+    stage = work_dir / "deb-stage"
+    if stage.exists():
+        shutil.rmtree(stage)
+
+    debian_dir = stage / "DEBIAN"
+    opt_dir = stage / "opt" / "wisc"
+    usr_bin = stage / "usr" / "bin"
+    apps_dir = stage / "usr" / "share" / "applications"
+    icons_dir = stage / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    for folder in (debian_dir, opt_dir.parent, usr_bin, apps_dir, icons_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+    os.chmod(debian_dir, 0o755)
+
+    shutil.copytree(app_dir, opt_dir, symlinks=False)
+    os.chmod(opt_dir / APP_NAME, 0o755)
+    os.chmod(opt_dir / "updater", 0o755)
+    os.symlink("/opt/wisc/Wisc", usr_bin / "wisc")
+
+    (apps_dir / "wisc.desktop").write_text(DEB_DESKTOP_ENTRY, encoding="utf-8", newline="\n")
+    shutil.copy2(icon_path, icons_dir / "wisc.png")
+
+    installed_kb = max(1, sum(p.stat().st_size for p in stage.rglob("*") if p.is_file() and not p.is_symlink()) // 1024)
+    control = (
+        f"Package: wisc-launcher\n"
+        f"Version: {deb_version_string(version)}\n"
+        f"Section: games\n"
+        f"Priority: optional\n"
+        f"Architecture: amd64\n"
+        f"Installed-Size: {installed_kb}\n"
+        f"Maintainer: Wisc Team <https://github.com/wisc-team/wisc-launcher>\n"
+        f"Depends: libxcb-cursor0, libxcb-icccm4, libxcb-keysyms1, libxcb-shape0, libxkbcommon-x11-0, libegl1, libgl1\n"
+        f"Description: Modern Minecraft Java Edition launcher\n"
+        f" Wisc is a PyQt6 Minecraft Java Edition launcher with profile management,\n"
+        f" Modrinth/CurseForge mod and modpack discovery, and offline/Microsoft accounts.\n"
+    )
+    (debian_dir / "control").write_text(control, encoding="utf-8", newline="\n")
+
+    deb_path = output_dir / f"{APP_NAME}-{version}-linux-amd64.deb"
+    deb_path.unlink(missing_ok=True)
+    subprocess.run([dpkg_deb, "--build", "--root-owner-group", str(stage), str(deb_path)], check=True)
+    if not deb_path.is_file():
+        raise RuntimeError("dpkg-deb did not produce the expected .deb package.")
+    return deb_path
+
+
 def build(version: str, appimagetool: Path | None) -> list[Path]:
     version = parse_version(version)
     if not sys.platform.startswith("linux") or struct.calcsize("P") != 8 or platform.machine() not in ("x86_64", "AMD64"):
@@ -213,6 +279,8 @@ def build(version: str, appimagetool: Path | None) -> list[Path]:
             raise RuntimeError("appimagetool did not produce the expected AppImage.")
         os.chmod(appimage_path, 0o755)
         packages.append(appimage_path)
+
+        packages.append(build_deb(app_dir, version, icon, work_dir, output_dir))
 
     checksum_lines = []
     for package in packages:

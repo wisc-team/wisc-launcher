@@ -529,9 +529,50 @@ func (e *engine) applyAppImage() error {
 	return nil
 }
 
+func (e *engine) applyDeb() error {
+	if err := waitForExit(e.h.Launcher, 30*time.Second); err != nil {
+		return err
+	}
+	sum, _, err := sha256File(e.h.Package)
+	if err != nil || !strings.EqualFold(sum, e.h.PackageHash) {
+		return errors.New("downloaded .deb package failed integrity check")
+	}
+	cmd := exec.Command("pkexec", "dpkg", "-i", e.h.Package)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("package installation was cancelled or failed: %s", msg)
+	}
+	newInv, err := loadManifest(e.h.AppDir, e.h.NewVersion)
+	if err != nil {
+		return err
+	}
+	if err := verifyManifest(e.h.AppDir, newInv); err != nil {
+		return err
+	}
+	launched, launchedID, err := e.launch(true)
+	if err != nil {
+		return err
+	}
+	if err := e.awaitAck(launched, launchedID); err != nil {
+		if launched.Process != nil {
+			_ = launched.Process.Kill()
+			_, _ = launched.Process.Wait()
+		}
+		return err
+	}
+	e.writeResult("succeeded", "Wisc was updated to v"+e.h.NewVersion+".")
+	return nil
+}
+
 func (e *engine) apply() error {
 	if e.h.Mode == "appimage" {
 		return e.applyAppImage()
+	}
+	if e.h.Mode == "deb" {
+		return e.applyDeb()
 	}
 	if e.h.Mode != "portable" {
 		return errors.New("unsupported Linux update mode")
