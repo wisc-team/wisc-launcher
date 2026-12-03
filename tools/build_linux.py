@@ -56,6 +56,28 @@ def create_tar_gz(app_dir: Path, output_archive: Path) -> Path:
     return output_archive
 
 
+def dereference_symlinks(app_dir: Path) -> None:
+    """Replace internal PyInstaller symlinks with regular files for updater safety."""
+    root = app_dir.resolve()
+    for current_root, dirs, files in os.walk(app_dir, topdown=True, followlinks=False):
+        current = Path(current_root)
+        for name in list(dirs) + list(files):
+            entry = current / name
+            if not entry.is_symlink():
+                continue
+            target = entry.resolve(strict=True)
+            if not target.is_relative_to(root):
+                raise RuntimeError(f"Packaged symlink escapes bundle directory: {entry}")
+            if target.is_dir():
+                entry.unlink()
+                shutil.copytree(target, entry, symlinks=False)
+                if name in dirs:
+                    dirs.remove(name)
+            else:
+                entry.unlink()
+                shutil.copy2(target, entry)
+
+
 def build(version: str) -> list[Path]:
     version = parse_version(version)
     if not sys.platform.startswith("linux") or struct.calcsize("P") != 8 or platform.machine() not in ("x86_64", "AMD64"):
@@ -68,10 +90,8 @@ def build(version: str) -> list[Path]:
 
     assets = PROJECT_ROOT / ".assets"
     bridge = PROJECT_ROOT / "tools" / "wisc-skin-bridge" / "wisc-skin-bridge.jar"
-    icon = assets / "icons" / "wisc_mark.png"
-    for required in (icon, bridge):
-        if not required.is_file():
-            raise RuntimeError(f"Required release asset is missing: {required}")
+    if not bridge.is_file():
+        raise RuntimeError(f"Required release asset is missing: {bridge}")
 
     work_dir = PROJECT_ROOT / "build" / "linux"
     output_dir = PROJECT_ROOT / "dist"
@@ -84,7 +104,6 @@ def build(version: str) -> list[Path]:
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--onedir", "--windowed",
         "--name", APP_NAME,
-        "--icon", str(icon),
         "--add-data", f"{assets}{os.pathsep}.assets",
         "--add-data", f"{bridge}{os.pathsep}tools/wisc-skin-bridge",
         "--distpath", str(work_dir / "dist"),
@@ -103,6 +122,7 @@ def build(version: str) -> list[Path]:
     launcher_bin = app_dir / APP_NAME
     if not launcher_bin.is_file():
         raise RuntimeError("The pack command did not produce the launcher executable.")
+    dereference_symlinks(app_dir)
     os.chmod(launcher_bin, 0o755)
     for filename in ("LICENSE", "README.md"):
         shutil.copy2(PROJECT_ROOT / filename, app_dir / filename)
