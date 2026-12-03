@@ -139,12 +139,19 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0 libegl1 libgl1 binutils
+          sudo apt-get install -y libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0 libegl1 libgl1 binutils desktop-file-utils
           python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
           python -m pip check
 
-      - name: Build Linux portable archive
+      - name: Install appimagetool
+        run: |
+          tool_path="$RUNNER_TEMP/appimagetool-x86_64.AppImage"
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$tool_path"
+          chmod +x "$tool_path"
+          echo "APPIMAGETOOL_PATH=$tool_path" >> "$GITHUB_ENV"
+
+      - name: Build Linux portable archive and AppImage
         env:
           BUILD_VERSION: ${{ needs.build.outputs.version }}
         run: python tools/build_linux.py --version "$BUILD_VERSION"
@@ -155,6 +162,7 @@ jobs:
           name: linux-x64
           path: |
             dist/*.tar.gz
+            dist/*.AppImage
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -230,9 +238,9 @@ jobs:
         run: |
           set -euo pipefail
           mv dist/windows/* dist/
-          mv dist/linux/*.tar.gz dist/
+          mv dist/linux/*.tar.gz dist/linux/*.AppImage dist/
           # Recompute combined SHA256SUMS.txt from all release archives.
-          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz > SHA256SUMS.txt)
+          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage > SHA256SUMS.txt)
           rm -rf dist/windows dist/linux
 
       - name: Verify remote release tag
@@ -254,7 +262,7 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check SHA256SUMS.txt
-          assets=( *.zip *-setup.exe *.tar.gz SHA256SUMS.txt )
+          assets=( *.zip *-setup.exe *.tar.gz *.AppImage SHA256SUMS.txt )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             update_options=( --draft=false --target "$RELEASE_SHA" )

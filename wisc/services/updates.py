@@ -418,6 +418,8 @@ def parse_release(document: dict, mode: str) -> Release:
     if os.name == "nt":
         filenames = [f"{name}-{version}-windows-x64" + ("-setup.exe" if mode == "installed" else ".zip")
                      for name in BUNDLE_NAMES]
+    elif mode == "appimage":
+        filenames = [f"{name}-{version}-linux-x86_64.AppImage" for name in BUNDLE_NAMES]
     else:
         filenames = [f"{name}-{version}-linux-x64.tar.gz" for name in BUNDLE_NAMES]
     # Prefer the Wisc asset; older cached releases retain their exact filenames.
@@ -463,10 +465,25 @@ def checksum_for(text: str, filename: str) -> str:
     return matches[0]
 
 
+def current_appimage() -> Path | None:
+    if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False):
+        return None
+    raw = os.environ.get("APPIMAGE", "")
+    if not raw:
+        return None
+    candidate = Path(raw)
+    return candidate.resolve() if candidate.is_file() else None
+
+
 def installation_mode(root: Path) -> tuple[str, str]:
     if os.name != "nt":
         if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False):
             return "source", ""
+        appimage = current_appimage()
+        if appimage is not None:
+            if os.access(appimage, os.W_OK) and os.access(appimage.parent, os.W_OK):
+                return "appimage", ""
+            return "readonly", ""
         if os.access(root, os.W_OK) and os.access(root.parent, os.W_OK):
             return "portable", ""
         return "readonly", ""
@@ -561,10 +578,12 @@ class UpdateService:
         self.mock = update_environment("MOCK") == "1"
         supported_os = os.name == "nt" or sys.platform.startswith("linux")
         self.packaged = bool(getattr(sys, "frozen", False)) and supported_os and not self.mock
+        self.appimage = current_appimage() if self.packaged else None
+        self.target = self.appimage if self.appimage is not None else self.root
         self.mode, self.scope = installation_mode(self.root) if self.packaged else ("source", "")
         base = cache or default_update_cache()
         self.cache = base / "mock" if self.mock else base
-        self.installation_id = hashlib.sha256(os.path.normcase(str(self.root)).encode()).hexdigest()
+        self.installation_id = hashlib.sha256(os.path.normcase(str(self.target)).encode()).hexdigest()
         self.state_path = self.cache / "installations" / self.installation_id / "state.json"
         self.discovery_path = self.cache / "discovery.json"
         self.cancel = threading.Event()
@@ -579,7 +598,7 @@ class UpdateService:
                 try:
                     release = Release(**handoff.get("release", {}))
                     trusted_url(release.page_url)
-                    if (handoff.get("app_dir") == str(self.root) and handoff.get("old_version") == read_version(self.root)
+                    if (handoff.get("app_dir") == str(self.target) and handoff.get("old_version") == read_version(self.root)
                             and compare_versions(release.version, read_version(self.root)) > 0
                             and not read_json(candidate.parent / "result.json")
                             and Path(handoff.get("package", "")).is_file()):
@@ -588,7 +607,7 @@ class UpdateService:
                     pass
 
     def can_apply(self) -> bool:
-        return self.packaged and self.mode in ("installed", "portable") and (self.root / updater_filename()).is_file()
+        return self.packaged and self.mode in ("installed", "portable", "appimage") and (self.root / updater_filename()).is_file()
 
     def _response(self, url: str, *, etag: str = "", api: bool = False):
         trusted_url(url, api=api)
@@ -742,7 +761,8 @@ class UpdateService:
                     shutil.copy2(mark, operation / "wisc_mark.png")
                     break
             handoff = {"schema": 1, "operation_id": operation.name, "nonce": uuid.uuid4().hex,
-                       "app_dir": str(self.root), "mode": self.mode, "scope": self.scope,
+                       "app_dir": str(self.target), "appimage": str(self.appimage or ""),
+                       "mode": self.mode, "scope": self.scope,
                        "old_version": read_version(self.root), "new_version": release.version,
                        "package": str(package), "package_hash": expected,
                        "staging": str(staging) if staging else "", "bundle_root": bundle_root,
@@ -790,7 +810,7 @@ class UpdateService:
         if self.pending_live():
             raise UpdateError("Another update is already being applied.")
         handoff = read_json(self.prepared)
-        if handoff.get("app_dir") != str(self.root):
+        if handoff.get("app_dir") != str(self.target):
             raise UpdateError("The update target is invalid.")
         handoff["launcher"] = process_identity()
         atomic_json(self.prepared, handoff)
@@ -829,7 +849,7 @@ def startup_guard() -> None:
     if handoff_path.resolve().parent.parent != (service.cache / "operations").resolve():
         raise UpdateError("The pending update state is invalid.")
     handoff = read_json(handoff_path)
-    if handoff.get("app_dir") != str(service.root):
+    if handoff.get("app_dir") != str(service.target):
         raise UpdateError("The pending update target is invalid.")
     session = update_environment("HANDOFF")
     if session == pending and update_environment("NONCE") == handoff.get("nonce"):
@@ -857,7 +877,8 @@ def acknowledge_startup() -> None:
         return
     handoff_path = Path(path)
     handoff = read_json(handoff_path)
-    if handoff.get("app_dir") != str(application_root()) or nonce != handoff.get("nonce"):
+    target = str(current_appimage() or application_root())
+    if handoff.get("app_dir") != target or nonce != handoff.get("nonce"):
         raise UpdateError("The update startup acknowledgement is invalid.")
     atomic_json(handoff_path.parent / "ack.json", {"operation_id": handoff["operation_id"],
                 "nonce": nonce, "version": read_version(), "process": process_identity()})

@@ -30,6 +30,7 @@ type Handoff struct {
 	OperationID string   `json:"operation_id"`
 	Nonce       string   `json:"nonce"`
 	AppDir      string   `json:"app_dir"`
+	AppImage    string   `json:"appimage"`
 	Mode        string   `json:"mode"`
 	Scope       string   `json:"scope"`
 	OldVersion  string   `json:"old_version"`
@@ -451,7 +452,87 @@ func (e *engine) rollback() error {
 	return e.saveJournal("rolled_back")
 }
 
+func (e *engine) launchAppImage(withUpdateEnv bool) (*exec.Cmd, Identity, error) {
+	if e.h.AppImage == "" {
+		return nil, Identity{}, errors.New("missing AppImage path")
+	}
+	_ = os.Chmod(e.h.AppImage, 0o755)
+	cmd := exec.Command(e.h.AppImage)
+	cmd.Dir = filepath.Dir(e.h.AppImage)
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, item := range os.Environ() {
+		if strings.HasPrefix(item, "WISC_UPDATE_HANDOFF=") ||
+			strings.HasPrefix(item, "WISC_UPDATE_NONCE=") ||
+			strings.HasPrefix(item, "GR8_UPDATE_HANDOFF=") ||
+			strings.HasPrefix(item, "GR8_UPDATE_NONCE=") ||
+			strings.HasPrefix(item, "APPIMAGE=") ||
+			strings.HasPrefix(item, "APPDIR=") ||
+			strings.HasPrefix(item, "ARGV0=") {
+			continue
+		}
+		env = append(env, item)
+	}
+	if withUpdateEnv {
+		env = append(env,
+			"WISC_UPDATE_HANDOFF="+e.handoffPath,
+			"WISC_UPDATE_NONCE="+e.h.Nonce,
+			"GR8_UPDATE_HANDOFF="+e.handoffPath,
+			"GR8_UPDATE_NONCE="+e.h.Nonce,
+		)
+	}
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		return nil, Identity{}, err
+	}
+	id, err := processIdentity(cmd.Process.Pid)
+	if err != nil {
+		id = Identity{PID: cmd.Process.Pid}
+	}
+	return cmd, id, nil
+}
+
+func (e *engine) applyAppImage() error {
+	if e.h.AppImage == "" {
+		return errors.New("missing AppImage path")
+	}
+	if err := waitForExit(e.h.Launcher, 30*time.Second); err != nil {
+		return err
+	}
+	sum, _, err := sha256File(e.h.Package)
+	if err != nil || !strings.EqualFold(sum, e.h.PackageHash) {
+		return errors.New("downloaded AppImage failed integrity check")
+	}
+	backupPath := e.h.AppImage + ".bak"
+	_ = os.Remove(backupPath)
+	if err := moveFile(e.h.AppImage, backupPath, 0o755); err != nil {
+		return err
+	}
+	if err := moveFile(e.h.Package, e.h.AppImage, 0o755); err != nil {
+		_ = moveFile(backupPath, e.h.AppImage, 0o755)
+		return err
+	}
+	cmd, launchedID, err := e.launchAppImage(true)
+	if err != nil {
+		_ = moveFile(backupPath, e.h.AppImage, 0o755)
+		return err
+	}
+	if err := e.awaitAck(cmd, launchedID); err != nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_, _ = cmd.Process.Wait()
+		}
+		_ = moveFile(backupPath, e.h.AppImage, 0o755)
+		return err
+	}
+	_ = os.Remove(backupPath)
+	e.writeResult("succeeded", "Wisc was updated to v"+e.h.NewVersion+".")
+	return nil
+}
+
 func (e *engine) apply() error {
+	if e.h.Mode == "appimage" {
+		return e.applyAppImage()
+	}
 	if e.h.Mode != "portable" {
 		return errors.New("unsupported Linux update mode")
 	}
@@ -592,6 +673,20 @@ func (e *engine) apply() error {
 }
 
 func (e *engine) recover() error {
+	if e.h.Mode == "appimage" && e.h.AppImage != "" {
+		backupPath := e.h.AppImage + ".bak"
+		if _, err := os.Stat(backupPath); err == nil {
+			if err := moveFile(backupPath, e.h.AppImage, 0o755); err != nil {
+				return err
+			}
+			e.writeResult("rolled_back", "Your previous launcher was restored after an interrupted update.")
+			_, _, err := e.launchAppImage(false)
+			return err
+		}
+		e.writeResult("recovered", "The launcher is ready. Check for updates again when convenient.")
+		_, _, err := e.launchAppImage(false)
+		return err
+	}
 	journalPath := filepath.Join(e.operation, "journal.json")
 	if e.h.Mode == "portable" {
 		if _, err := os.Stat(journalPath); err == nil {

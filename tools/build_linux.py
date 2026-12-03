@@ -1,4 +1,4 @@
-"""Build a Linux x64 portable .tar.gz bundle."""
+"""Build a Linux x64 portable .tar.gz bundle and AppImage."""
 
 from __future__ import annotations
 
@@ -21,6 +21,20 @@ VERSION_PATTERN = re.compile(
     r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
 )
+DESKTOP_ENTRY = """[Desktop Entry]
+Type=Application
+Name=Wisc
+Comment=Modern Minecraft Java Edition launcher
+Exec=Wisc %U
+Icon=wisc
+Categories=Game;
+StartupWMClass=Wisc
+Terminal=false
+"""
+APPRUN_SCRIPT = """#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/Wisc" "$@"
+"""
 
 
 def parse_version(value: str) -> str:
@@ -42,6 +56,22 @@ def read_project_version(path: Path | None = None) -> str:
     """Read the version selected for the next release, including UTF-8 BOM files."""
     path = path if path is not None else PROJECT_ROOT / "VERSION"
     return parse_version(path.read_text(encoding="utf-8-sig").strip())
+
+
+def find_appimagetool(explicit_path: str | None) -> Path:
+    candidates = [
+        explicit_path,
+        os.environ.get("APPIMAGETOOL_PATH"),
+        shutil.which("appimagetool"),
+        shutil.which("appimagetool-x86_64.AppImage"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return Path(candidate).resolve()
+    raise RuntimeError(
+        "Install appimagetool and pass --appimagetool PATH, set APPIMAGETOOL_PATH, "
+        "or use --portable-only to build just the .tar.gz."
+    )
 
 
 def check_build_directory(path: Path) -> None:
@@ -78,7 +108,33 @@ def dereference_symlinks(app_dir: Path) -> None:
                 shutil.copy2(target, entry)
 
 
-def build(version: str) -> list[Path]:
+def prepare_appdir(app_dir: Path, appdir: Path, icon_path: Path) -> Path:
+    """Populate a standard AppDir layout from the PyInstaller onedir bundle."""
+    if appdir.exists():
+        shutil.rmtree(appdir)
+    usr_bin = appdir / "usr" / "bin"
+    apps_dir = appdir / "usr" / "share" / "applications"
+    icons_dir = appdir / "usr" / "share" / "icons" / "hicolor" / "256x256" / "apps"
+    usr_bin.parent.mkdir(parents=True, exist_ok=True)
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    icons_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copytree(app_dir, usr_bin, symlinks=False)
+
+    apprun = appdir / "AppRun"
+    apprun.write_text(APPRUN_SCRIPT, encoding="utf-8", newline="\n")
+    os.chmod(apprun, 0o755)
+
+    for desktop_target in (appdir / "wisc.desktop", apps_dir / "wisc.desktop"):
+        desktop_target.write_text(DESKTOP_ENTRY, encoding="utf-8", newline="\n")
+
+    for icon_target in (appdir / "wisc.png", appdir / ".DirIcon", icons_dir / "wisc.png"):
+        shutil.copy2(icon_path, icon_target)
+
+    return appdir
+
+
+def build(version: str, appimagetool: Path | None) -> list[Path]:
     version = parse_version(version)
     if not sys.platform.startswith("linux") or struct.calcsize("P") != 8 or platform.machine() not in ("x86_64", "AMD64"):
         raise RuntimeError("Build Linux x64 packages with a Linux x64 Python installation.")
@@ -90,8 +146,10 @@ def build(version: str) -> list[Path]:
 
     assets = PROJECT_ROOT / ".assets"
     bridge = PROJECT_ROOT / "tools" / "wisc-skin-bridge" / "wisc-skin-bridge.jar"
-    if not bridge.is_file():
-        raise RuntimeError(f"Required release asset is missing: {bridge}")
+    icon = assets / "icons" / "wisc.png"
+    for required in (icon, bridge):
+        if not required.is_file():
+            raise RuntimeError(f"Required release asset is missing: {required}")
 
     work_dir = PROJECT_ROOT / "build" / "linux"
     output_dir = PROJECT_ROOT / "dist"
@@ -138,6 +196,24 @@ def build(version: str) -> list[Path]:
     archive = create_tar_gz(app_dir, output_dir / archive_name)
     packages = [archive]
 
+    if appimagetool is not None:
+        appdir = prepare_appdir(app_dir, work_dir / f"{APP_NAME}.AppDir", icon)
+        appimage_path = output_dir / f"{APP_NAME}-{version}-linux-x86_64.AppImage"
+        appimage_path.unlink(missing_ok=True)
+        env = os.environ.copy()
+        env["ARCH"] = "x86_64"
+        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        subprocess.run(
+            [str(appimagetool), str(appdir), str(appimage_path)],
+            cwd=work_dir,
+            env=env,
+            check=True,
+        )
+        if not appimage_path.is_file():
+            raise RuntimeError("appimagetool did not produce the expected AppImage.")
+        os.chmod(appimage_path, 0o755)
+        packages.append(appimage_path)
+
     checksum_lines = []
     for package in packages:
         with package.open("rb") as stream:
@@ -150,11 +226,14 @@ def build(version: str) -> list[Path]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Package version (defaults to the VERSION file)")
+    parser.add_argument("--appimagetool", help="Path to appimagetool")
+    parser.add_argument("--portable-only", action="store_true")
     args = parser.parse_args()
     try:
         version = args.version if args.version is not None else read_project_version()
         parse_version(version)
-        packages = build(version)
+        appimagetool = None if args.portable_only else find_appimagetool(args.appimagetool)
+        packages = build(version, appimagetool)
     except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Build failed: {error}\n")
     for package in packages:
