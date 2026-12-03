@@ -1,4 +1,4 @@
-name: Build and release Windows packages
+name: Build and release desktop packages
 
 on:
   push:
@@ -111,6 +111,55 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  build-linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    needs: build
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb-cursor0 libxkbcommon-x11-0 libegl1 libgl1 binutils
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+          python -m pip check
+
+      - name: Build Linux portable archive
+        env:
+          BUILD_VERSION: ${{ needs.build.outputs.version }}
+        run: python tools/build_linux.py --version "$BUILD_VERSION"
+
+      - name: Upload Linux build downloads
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x64
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   preview:
     if: >-
       needs.build.result == 'success' && github.event_name == 'push' &&
@@ -146,10 +195,11 @@ jobs:
 
   release:
     if: >-
-      needs.build.result == 'success' && needs.build.outputs.publish == 'true' &&
+      needs.build.result == 'success' && needs.build-linux.result == 'success' &&
+      needs.build.outputs.publish == 'true' &&
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: build
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -163,11 +213,27 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Download built packages
+      - name: Download Windows packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-x64
-          path: dist
+          path: dist/windows
+
+      - name: Download Linux packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64
+          path: dist/linux
+
+      - name: Combine release packages and checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mv dist/windows/* dist/
+          mv dist/linux/*.tar.gz dist/
+          # Recompute combined SHA256SUMS.txt from all release archives.
+          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz > SHA256SUMS.txt)
+          rm -rf dist/windows dist/linux
 
       - name: Verify remote release tag
         id: release_tag
@@ -188,7 +254,7 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check SHA256SUMS.txt
-          assets=( *.zip *-setup.exe SHA256SUMS.txt )
+          assets=( *.zip *-setup.exe *.tar.gz SHA256SUMS.txt )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             update_options=( --draft=false --target "$RELEASE_SHA" )

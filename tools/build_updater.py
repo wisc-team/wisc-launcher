@@ -1,36 +1,58 @@
-"""Compile the small Windows GUI updater using the system .NET Framework compiler."""
+"""Compile the standalone update helper for Windows (.NET) or Linux (Go)."""
 
 from __future__ import annotations
 
 import argparse
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def build_updater(output: Path | None = None) -> Path:
-    if os.name != "nt":
-        raise RuntimeError("The updater must be built on Windows.")
-    output = (output or ROOT / "build" / "updater" / "updater.exe").absolute()
-    if output.resolve() != output or not output.is_relative_to(ROOT):
-        raise RuntimeError("Updater build output must stay inside the workspace.")
-    compiler = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
-    if not compiler.is_file():
-        raise RuntimeError("The Windows .NET Framework C# compiler is unavailable.")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([
-        str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
-        "/warnaserror+", f"/out:{output}",
-        f"/win32icon:{ROOT / '.assets' / 'icons' / 'wisc.ico'}",
-        f"/win32manifest:{ROOT / 'tools' / 'updater' / 'app.manifest'}",
-        "/reference:System.dll", "/reference:System.Core.dll", "/reference:System.Drawing.dll",
-        "/reference:System.Windows.Forms.dll", "/reference:System.Web.Extensions.dll",
-        str(ROOT / "tools" / "updater" / "Program.cs"),
-    ], cwd=ROOT, check=True)
-    return output
+    if os.name == "nt":
+        output = (output or ROOT / "build" / "updater" / "updater.exe").absolute()
+        if output.resolve() != output or not output.is_relative_to(ROOT):
+            raise RuntimeError("Updater build output must stay inside the workspace.")
+        compiler = Path(os.environ.get("WINDIR", "C:/Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+        if not compiler.is_file():
+            raise RuntimeError("The Windows .NET Framework C# compiler is unavailable.")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([
+            str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
+            "/warnaserror+", f"/out:{output}",
+            f"/win32icon:{ROOT / '.assets' / 'icons' / 'wisc.ico'}",
+            f"/win32manifest:{ROOT / 'tools' / 'updater' / 'app.manifest'}",
+            "/reference:System.dll", "/reference:System.Core.dll", "/reference:System.Drawing.dll",
+            "/reference:System.Windows.Forms.dll", "/reference:System.Web.Extensions.dll",
+            str(ROOT / "tools" / "updater" / "Program.cs"),
+        ], cwd=ROOT, check=True)
+        return output
+
+    if sys.platform.startswith("linux"):
+        output = (output or ROOT / "build" / "updater" / "updater").absolute()
+        if output.resolve() != output or not output.is_relative_to(ROOT):
+            raise RuntimeError("Updater build output must stay inside the workspace.")
+        go_bin = shutil.which("go")
+        if not go_bin:
+            raise RuntimeError("Install Go to compile the Linux updater helper.")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        env = os.environ.copy()
+        env["CGO_ENABLED"] = "0"
+        subprocess.run(
+            [go_bin, "build", "-trimpath", "-ldflags=-s -w", "-o", str(output), "."],
+            cwd=ROOT / "tools" / "updater" / "linux",
+            env=env,
+            check=True,
+        )
+        os.chmod(output, 0o755)
+        return output
+
+    raise RuntimeError(f"Unsupported updater build platform: {sys.platform}")
 
 
 if __name__ == "__main__":

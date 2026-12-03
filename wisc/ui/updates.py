@@ -138,8 +138,13 @@ class _UpdateDialog(_DraggableGlassWindow):
         body.addWidget(status_lbl)
 
         if not can_apply:
+            hint_text = (
+                "This installation is read-only. Download the update from GitHub or use your package manager."
+                if controller.service.mode == "readonly"
+                else "Running from source. Install a writable packaged release to use automatic updates."
+            )
             note = text_label(
-                "Running from source. Install the packaged Windows release to use automatic updates.",
+                hint_text,
                 theme.FONT_DETAIL,
                 muted=True,
             )
@@ -373,7 +378,7 @@ class UpdateController(QObject):
         if self._closed or not self.release or self.phase in ("downloading", "ready", "handing_off"):
             return
         if not (self.service.can_apply() or self.service.mock):
-            self.notify("Automatic updates are only available in packaged Windows builds.", "info", "Updates")
+            self.notify("Automatic updates are only available in writable packaged builds.", "info", "Updates")
             return
         release = self.release
         self._set_state("downloading", f"Downloading v{release.version}...")

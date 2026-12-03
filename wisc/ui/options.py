@@ -942,11 +942,16 @@ class OptionsPage(QWidget):
         self._persist("ram_mb", clamped)
 
     def _browse_java(self) -> None:
+        name_filter = (
+            "Java Executable (java.exe javaw.exe);;All Files (*)"
+            if os.name == "nt"
+            else "Java Executable (java);;All Files (*)"
+        )
         path, _ = QFileDialog.getOpenFileName(
             self,
             "Select Java Executable",
             str(Path(self._java_input.text()).parent) if self._java_input.text() else "",
-            "Java Executable (java.exe javaw.exe);;All Files (*)",
+            name_filter,
         )
         if path:
             self._java_input.setText(path)

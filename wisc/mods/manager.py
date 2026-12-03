@@ -72,12 +72,15 @@ def validate_mod_download_url(file: dict) -> str:
 
 
 class _DirectoryLock:
-    """Reentrant folder lock; Windows also serializes separate launcher processes."""
+    """Reentrant folder lock; also serializes separate launcher processes."""
 
     def __init__(self, key: str):
         self._thread_lock = threading.RLock()
         self._depth = 0
         self._handle = None
+        self._posix_lock_path = None
+        self._posix_fd = None
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
         if os.name == "nt":
             import ctypes
             from ctypes import wintypes
@@ -92,30 +95,61 @@ class _DirectoryLock:
             self._kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
             self._kernel.CloseHandle.restype = wintypes.BOOL
             # Coordinate access with older launcher copies using the same files.
-            name = "Local\\Gr8Launcher-Mods-" + hashlib.sha256(key.encode("utf-8")).hexdigest()
+            name = "Local\\Gr8Launcher-Mods-" + digest
             self._handle = self._kernel.CreateMutexW(None, False, name)
             if not self._handle:
                 raise ctypes.WinError(ctypes.get_last_error())
+        else:
+            import tempfile
+
+            self._posix_lock_path = Path(tempfile.gettempdir()) / f"wisc-mods-{digest}.lock"
 
     def __enter__(self):
         self._thread_lock.acquire()
-        if self._depth == 0 and self._handle:
-            status = self._kernel.WaitForSingleObject(self._handle, 0xFFFFFFFF)
-            if status not in (0, 0x80):  # acquired, or abandoned by an exited process
-                self._thread_lock.release()
-                raise OSError("Could not lock the instance's mods folder.")
+        if self._depth == 0:
+            if self._handle:
+                status = self._kernel.WaitForSingleObject(self._handle, 0xFFFFFFFF)
+                if status not in (0, 0x80):  # acquired, or abandoned by an exited process
+                    self._thread_lock.release()
+                    raise OSError("Could not lock the instance's mods folder.")
+            elif self._posix_lock_path is not None:
+                import fcntl
+
+                fd = os.open(str(self._posix_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                except OSError:
+                    os.close(fd)
+                    self._thread_lock.release()
+                    raise
+                self._posix_fd = fd
         self._depth += 1
         return self
 
     def __exit__(self, *_):
         self._depth -= 1
-        if self._depth == 0 and self._handle:
-            self._kernel.ReleaseMutex(self._handle)
+        if self._depth == 0:
+            if self._handle:
+                self._kernel.ReleaseMutex(self._handle)
+            elif self._posix_fd is not None:
+                import fcntl
+
+                try:
+                    fcntl.flock(self._posix_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(self._posix_fd)
+                    self._posix_fd = None
         self._thread_lock.release()
 
     def __del__(self):
         if self._handle:
             self._kernel.CloseHandle(self._handle)
+        elif getattr(self, "_posix_fd", None) is not None:
+            try:
+                os.close(self._posix_fd)
+            except OSError:
+                pass
+            self._posix_fd = None
 
 
 def jar_base_name(filename: str) -> str:

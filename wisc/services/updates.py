@@ -1,4 +1,4 @@
-"""GitHub release discovery and the compiled Windows updater handoff.
+"""GitHub release discovery and the compiled updater handoff.
 
 This module deliberately has no UI or account-storage dependencies. Source and
 mock runs never download executables or modify an application installation.
@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from urllib.error import HTTPError
@@ -162,6 +163,20 @@ def managed_path(root: Path, relative: str) -> Path:
     return path
 
 
+def updater_filename() -> str:
+    return "updater.exe" if os.name == "nt" else "updater"
+
+
+def executable_filename(bundle_name: str) -> str:
+    return f"{bundle_name}.exe" if os.name == "nt" else bundle_name
+
+
+def _subprocess_kwargs() -> dict:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {"start_new_session": True}
+
+
 def load_manifest(root: Path) -> dict:
     manifest = read_json(root / "bundle-manifest.json")
     if manifest.get("schema") != 1 or not isinstance(manifest.get("files"), dict):
@@ -177,7 +192,7 @@ def load_manifest(root: Path) -> dict:
         if (not isinstance(entry.get("size"), int) or isinstance(entry["size"], bool)
                 or entry["size"] < 0 or not HASH_RE.fullmatch(str(entry.get("sha256", "")))):
             raise UpdateError("The update bundle inventory is invalid.")
-    if not {"VERSION", "updater.exe"} <= manifest["files"].keys():
+    if not {"VERSION", updater_filename()} <= manifest["files"].keys():
         raise UpdateError("The update bundle is missing required application files.")
     manifest_executable(manifest)
     return manifest
@@ -185,7 +200,11 @@ def load_manifest(root: Path) -> dict:
 
 def manifest_executable(manifest: dict) -> str:
     """Accept one known entry point, including inventories from older installs."""
-    matches = [f"{name}.exe" for name in BUNDLE_NAMES if f"{name}.exe" in manifest["files"]]
+    matches = [
+        executable_filename(name)
+        for name in BUNDLE_NAMES
+        if executable_filename(name) in manifest["files"]
+    ]
     if len(matches) != 1:
         raise UpdateError("The update bundle has no unique launcher executable.")
     return matches[0]
@@ -209,9 +228,7 @@ def generate_manifest(root: Path, version: str) -> None:
     atomic_json(root / "bundle-manifest.json", {"schema": 1, "version": normalize_version(version), "files": files})
 
 
-def extract_bundle(package: Path, destination: Path, version: str, cancel: threading.Event) -> dict:
-    if destination.exists():
-        raise UpdateError("Update staging already exists.")
+def _extract_zip_bundle(package: Path, destination: Path, cancel: threading.Event) -> str:
     with zipfile.ZipFile(package) as archive:
         entries = archive.infolist()
         if len(entries) > 30000 or sum(entry.file_size for entry in entries) > MAX_EXPANDED_SIZE:
@@ -253,9 +270,74 @@ def extract_bundle(package: Path, destination: Path, version: str, cancel: threa
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(entry) as source, path.open("xb") as target:
                     shutil.copyfileobj(source, target, 1024 * 1024)
+    return bundle_name
+
+
+def _extract_tar_bundle(package: Path, destination: Path, cancel: threading.Event) -> str:
+    with tarfile.open(package, "r:gz") as archive:
+        entries = archive.getmembers()
+        if len(entries) > 30000 or sum(max(0, entry.size) for entry in entries) > MAX_EXPANDED_SIZE:
+            raise UpdateError("The update archive is too large.")
+        names = set()
+        files = set()
+        directories = set()
+        bundle_name = None
+        for entry in entries:
+            name = entry.name.lstrip("./").rstrip("/")
+            if not name:
+                continue
+            safe_relative(name)
+            if not (entry.isdir() or entry.isfile()):
+                raise UpdateError("The update archive contains unsupported links or special files.")
+            top = PurePosixPath(name).parts[0]
+            if top not in BUNDLE_NAMES or (bundle_name is not None and top != bundle_name):
+                raise UpdateError("The archive is not a single Wisc application bundle.")
+            bundle_name = top
+            key = name.casefold()
+            if key in names:
+                raise UpdateError("The update archive contains duplicate files or links.")
+            names.add(key)
+            (directories if entry.isdir() else files).add(key)
+        for name in files:
+            if name in directories or any(parent.as_posix().casefold() in files for parent in PurePosixPath(name).parents):
+                raise UpdateError("The update archive has conflicting file paths.")
+        if bundle_name is None:
+            raise UpdateError("The update archive is empty.")
+        needed = sum(max(0, entry.size) for entry in entries)
+        if shutil.disk_usage(destination.parent).free < needed + 32 * 1024 * 1024:
+            raise UpdateError("There is not enough space to stage the update.")
+        destination.mkdir()
+        for entry in entries:
+            if cancel.is_set():
+                raise UpdateCancelled("Update download cancelled.")
+            name = entry.name.lstrip("./").rstrip("/")
+            if not name:
+                continue
+            path = managed_path(destination, name)
+            if entry.isdir():
+                path.mkdir(parents=True, exist_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(entry)
+                if source is None:
+                    raise UpdateError("The update archive contains an unreadable file.")
+                with source, path.open("xb") as target:
+                    shutil.copyfileobj(source, target, 1024 * 1024)
+                if os.name != "nt":
+                    os.chmod(path, 0o755 if (entry.mode & 0o111) else 0o644)
+    return bundle_name
+
+
+def extract_bundle(package: Path, destination: Path, version: str, cancel: threading.Event) -> dict:
+    if destination.exists():
+        raise UpdateError("Update staging already exists.")
+    if package.name.lower().endswith((".tar.gz", ".tgz")):
+        bundle_name = _extract_tar_bundle(package, destination, cancel)
+    else:
+        bundle_name = _extract_zip_bundle(package, destination, cancel)
     root = destination / bundle_name
     manifest = load_manifest(root)
-    if manifest_executable(manifest) != f"{bundle_name}.exe":
+    if manifest_executable(manifest) != executable_filename(bundle_name):
         raise UpdateError("The bundle folder does not match its launcher executable.")
     if manifest["version"] != normalize_version(version) or read_version(root) != normalize_version(version):
         raise UpdateError("The downloaded bundle does not match the selected release.")
@@ -333,8 +415,11 @@ def parse_release(document: dict, mode: str) -> Release:
     assets = document.get("assets", [])
     if not isinstance(assets, list):
         raise UpdateError("The release assets are invalid.")
-    filenames = [f"{name}-{version}-windows-x64" + ("-setup.exe" if mode == "installed" else ".zip")
-                 for name in BUNDLE_NAMES]
+    if os.name == "nt":
+        filenames = [f"{name}-{version}-windows-x64" + ("-setup.exe" if mode == "installed" else ".zip")
+                     for name in BUNDLE_NAMES]
+    else:
+        filenames = [f"{name}-{version}-linux-x64.tar.gz" for name in BUNDLE_NAMES]
     # Prefer the Wisc asset; older cached releases retain their exact filenames.
     filename = next((name for name in filenames if any(
         isinstance(item, dict) and item.get("name") == name for item in assets
@@ -380,7 +465,11 @@ def checksum_for(text: str, filename: str) -> str:
 
 def installation_mode(root: Path) -> tuple[str, str]:
     if os.name != "nt":
-        return "source", ""
+        if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False):
+            return "source", ""
+        if os.access(root, os.W_OK) and os.access(root.parent, os.W_OK):
+            return "portable", ""
+        return "readonly", ""
     import winreg
     subkey = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{449A7BDC-D374-4AAB-8D31-D699214AC088}_is1"
     matches = []
@@ -406,6 +495,19 @@ def installation_mode(root: Path) -> tuple[str, str]:
 
 
 def process_identity(pid: int | None = None) -> dict:
+    pid = pid or os.getpid()
+    if os.name != "nt":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat.rfind(")")
+            if rparen == -1:
+                raise UpdateError("Could not identify the launcher process.")
+            fields = stat[rparen + 2:].split()
+            if len(fields) < 20:
+                raise UpdateError("Could not identify the launcher process.")
+            return {"pid": pid, "started": fields[19]}
+        except OSError:
+            raise UpdateError("Could not identify the launcher process.") from None
     import ctypes
     from ctypes import wintypes
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -413,7 +515,6 @@ def process_identity(pid: int | None = None) -> dict:
     kernel.OpenProcess.restype = wintypes.HANDLE
     kernel.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    pid = pid or os.getpid()
     handle = kernel.OpenProcess(0x1000, False, pid)
     if not handle:
         raise UpdateError("Could not identify the launcher process.")
@@ -446,16 +547,20 @@ def pop_update_environment(name: str) -> str:
 
 
 def default_update_cache() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-    current, legacy = (base / name / "updates" for name in BUNDLE_NAMES)
-    return legacy if not current.is_dir() and legacy.is_dir() else current
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
+        current, legacy = (base / name / "updates" for name in BUNDLE_NAMES)
+        return legacy if not current.is_dir() and legacy.is_dir() else current
+    base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+    return base / "wisc" / "updates"
 
 
 class UpdateService:
     def __init__(self, *, root: Path | None = None, cache: Path | None = None):
         self.root = (root or application_root()).resolve()
         self.mock = update_environment("MOCK") == "1"
-        self.packaged = bool(getattr(sys, "frozen", False)) and os.name == "nt" and not self.mock
+        supported_os = os.name == "nt" or sys.platform.startswith("linux")
+        self.packaged = bool(getattr(sys, "frozen", False)) and supported_os and not self.mock
         self.mode, self.scope = installation_mode(self.root) if self.packaged else ("source", "")
         base = cache or default_update_cache()
         self.cache = base / "mock" if self.mock else base
@@ -483,7 +588,7 @@ class UpdateService:
                     pass
 
     def can_apply(self) -> bool:
-        return self.packaged and self.mode in ("installed", "portable") and (self.root / "updater.exe").is_file()
+        return self.packaged and self.mode in ("installed", "portable") and (self.root / updater_filename()).is_file()
 
     def _response(self, url: str, *, etag: str = "", api: bool = False):
         trusted_url(url, api=api)
@@ -571,7 +676,7 @@ class UpdateService:
                 progress(completed, 100)
             return None
         if not self.can_apply():
-            raise UpdateError("Automatic installation is available only in packaged Windows copies.")
+            raise UpdateError("Automatic installation is available only in writable packaged builds.")
         if not self._lock.acquire(blocking=False):
             raise UpdateError("An update download is already in progress.")
         operation = self.cache / "operations" / uuid.uuid4().hex
@@ -621,7 +726,10 @@ class UpdateService:
                 staging.mkdir()
                 new_manifest = extract_bundle(package, staging / "payload", release.version, self.cancel)
                 bundle_root = Path(manifest_executable(new_manifest)).stem
-            shutil.copy2(self.root / "updater.exe", operation / "updater.exe")
+            helper_name = updater_filename()
+            shutil.copy2(self.root / helper_name, operation / helper_name)
+            if os.name != "nt":
+                os.chmod(operation / helper_name, 0o755)
             for font_name in ("ClashDisplay-Variable.ttf", "Outfit-Variable.ttf"):
                 for font in (self.root / "_internal" / ".assets" / "fonts" / font_name,
                              self.root / ".assets" / "fonts" / font_name):
@@ -640,7 +748,12 @@ class UpdateService:
                        "staging": str(staging) if staging else "", "bundle_root": bundle_root,
                        "state_path": str(self.state_path), "release": asdict(release)}
             atomic_json(operation / "handoff.json", handoff)
-            (operation / "Recover.cmd").write_text('@echo off\n"%~dp0updater.exe" --recover "%~dp0handoff.json"\n', encoding="utf-8")
+            if os.name == "nt":
+                (operation / "Recover.cmd").write_text('@echo off\n"%~dp0updater.exe" --recover "%~dp0handoff.json"\n', encoding="utf-8")
+            else:
+                recover = operation / "recover.sh"
+                recover.write_text('#!/usr/bin/env sh\nDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"\nexec "$DIR/updater" --recover "$DIR/handoff.json"\n', encoding="utf-8")
+                os.chmod(recover, 0o755)
             self.prepared = operation / "handoff.json"
             self.prepared_release = release
             state = read_json(self.state_path)
@@ -685,8 +798,8 @@ class UpdateService:
         state["pending"] = str(self.prepared)
         atomic_json(self.state_path, state)
         try:
-            return subprocess.Popen([str(self.prepared.parent / "updater.exe"), "--apply", str(self.prepared)],
-                                    cwd=self.prepared.parent, creationflags=subprocess.CREATE_NO_WINDOW)
+            return subprocess.Popen([str(self.prepared.parent / updater_filename()), "--apply", str(self.prepared)],
+                                    cwd=self.prepared.parent, **_subprocess_kwargs())
         except OSError:
             state.pop("pending", None)
             atomic_json(self.state_path, state)
@@ -704,7 +817,8 @@ class UpdateService:
 
 def startup_guard() -> None:
     """Run before importing persistence or initializing the normal UI."""
-    if not getattr(sys, "frozen", False) or os.name != "nt" or update_environment("MOCK") == "1":
+    supported_os = os.name == "nt" or sys.platform.startswith("linux")
+    if not getattr(sys, "frozen", False) or not supported_os or update_environment("MOCK") == "1":
         return
     service = UpdateService()
     state = read_json(service.state_path)
@@ -725,17 +839,21 @@ def startup_guard() -> None:
         return
     ready = read_json(handoff_path.parent / "ready.json")
     if process_alive(ready.get("process", {})):
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(None, "An update is already in progress. Please wait for the launcher to reopen.", "Wisc", 0x40)
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, "An update is already in progress. Please wait for the launcher to reopen.", "Wisc", 0x40)
+        else:
+            print("An update is already in progress. Please wait for the launcher to reopen.", file=sys.stderr)
     else:
-        subprocess.Popen([str(handoff_path.parent / "updater.exe"), "--recover", str(handoff_path)], creationflags=subprocess.CREATE_NO_WINDOW)
+        subprocess.Popen([str(handoff_path.parent / updater_filename()), "--recover", str(handoff_path)], **_subprocess_kwargs())
     raise SystemExit(0)
 
 
 def acknowledge_startup() -> None:
     path = pop_update_environment("HANDOFF")
     nonce = pop_update_environment("NONCE")
-    if not path or not getattr(sys, "frozen", False) or os.name != "nt" or update_environment("MOCK") == "1":
+    supported_os = os.name == "nt" or sys.platform.startswith("linux")
+    if not path or not getattr(sys, "frozen", False) or not supported_os or update_environment("MOCK") == "1":
         return
     handoff_path = Path(path)
     handoff = read_json(handoff_path)
