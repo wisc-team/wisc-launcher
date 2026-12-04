@@ -1341,7 +1341,14 @@ class OptionsPage(QWidget):
             "options_launcher",
             "Launcher",
             lambda: self._reset_fields(
-                ("launch_action", "capture_logs", "discord_rpc"),
+                (
+                    "launch_action",
+                    "capture_logs",
+                    "discord_rpc",
+                    "discord_rpc_show_skin",
+                    "discord_rpc_show_details",
+                    "discord_rpc_show_buttons",
+                ),
                 self._sync_launcher_fields,
             ),
         )
@@ -1358,6 +1365,51 @@ class OptionsPage(QWidget):
                 "Discord Presence",
                 "Show your launcher and Minecraft activity in Discord.",
                 control=self._discord_switch,
+            )
+        )
+
+        self._discord_skin_switch = GlassSwitch(
+            "Show player face",
+            bool(self._settings.get("discord_rpc_show_skin", True)),
+            self._colors["btn_primary"],
+        )
+        self._discord_skin_switch.toggled.connect(lambda v: self._persist("discord_rpc_show_skin", v))
+        self._switches.append(self._discord_skin_switch)
+        content.addWidget(
+            _setting_row(
+                "Discord Skin Portrait",
+                "Display your active player's skin head beside the Wisc icon.",
+                control=self._discord_skin_switch,
+            )
+        )
+
+        self._discord_details_switch = GlassSwitch(
+            "Show version & mods",
+            bool(self._settings.get("discord_rpc_show_details", True)),
+            self._colors["btn_primary"],
+        )
+        self._discord_details_switch.toggled.connect(lambda v: self._persist("discord_rpc_show_details", v))
+        self._switches.append(self._discord_details_switch)
+        content.addWidget(
+            _setting_row(
+                "Discord Game Details",
+                "Include Minecraft version, mod loader, and mod count in Discord.",
+                control=self._discord_details_switch,
+            )
+        )
+
+        self._discord_buttons_switch = GlassSwitch(
+            "Show launcher link",
+            bool(self._settings.get("discord_rpc_show_buttons", True)),
+            self._colors["btn_primary"],
+        )
+        self._discord_buttons_switch.toggled.connect(lambda v: self._persist("discord_rpc_show_buttons", v))
+        self._switches.append(self._discord_buttons_switch)
+        content.addWidget(
+            _setting_row(
+                "Discord Profile Button",
+                "Show a Get Wisc Launcher button on your Discord activity.",
+                control=self._discord_buttons_switch,
             )
         )
 
@@ -1399,6 +1451,9 @@ class OptionsPage(QWidget):
 
     def _sync_launcher_fields(self) -> None:
         self._discord_switch.setChecked(bool(self._settings.get("discord_rpc", True)))
+        self._discord_skin_switch.setChecked(bool(self._settings.get("discord_rpc_show_skin", True)))
+        self._discord_details_switch.setChecked(bool(self._settings.get("discord_rpc_show_details", True)))
+        self._discord_buttons_switch.setChecked(bool(self._settings.get("discord_rpc_show_buttons", True)))
         self._logs_switch.setChecked(bool(self._settings.get("capture_logs", True)))
         action = str(self._settings.get("launch_action", DEFAULT_SETTINGS["launch_action"]))
         idx = self._launch_combo.findData(action)

@@ -31,6 +31,7 @@ from wisc.core.storage import (
 	load_latest_release_id,
 )
 from wisc.services.skins import (
+	get_account_presence_avatar_bytes,
 	prepare_skin_launch,
 	render_head_avatar_bytes,
 	sync_playerdata_uuids,
@@ -1448,6 +1449,7 @@ def detect_java_installations(minecraft_dir: str | Path | None = None) -> list[s
 
 	mc_root = Path(minecraft_dir) if minecraft_dir else Path(minecraft_directory)
 	roots.append(mc_root / "runtime")
+	roots.append(java_runtimes.adoptium_runtimes_dir())
 
 	for root in roots:
 		if not root.is_dir():
@@ -1563,40 +1565,55 @@ def resolve_java_executable(
 					f"Choose Use Automatic in Options > Java, or select a Java {major} installation."
 				)
 		return manual
-	if not component:
-		candidates = detect_java_installations(minecraft_dir)
-		if major:
-			for candidate in candidates:
-				if java_runtimes.java_major(candidate) == major:
-					return candidate
-		elif candidates:
-			return candidates[0]
-		needed = f"Java {major}" if major else "Java"
-		raise RuntimeError(
-			f"{needed} is required for this version and was not found. "
-			f"Install {needed} and select it in Options > Java."
+	if not major:
+		major = java_runtimes.required_java_major(
+			str(target.get("minecraft_version") or target.get("version_id") or "")
 		)
-	existing = java_runtimes.runtime_executable(component, minecraft_dir)
-	if existing:
-		return existing
+	if component:
+		existing = java_runtimes.runtime_executable(component, minecraft_dir)
+		if existing:
+			return existing
+
+	adoptium_existing = java_runtimes.managed_adoptium_executable(major) if major else None
+	if adoptium_existing and java_runtimes.java_major(adoptium_existing) == major:
+		return adoptium_existing
+
 	status = (callback or {}).get("setStatus", lambda *_: None)
 	if online_available:
-		status(f"Downloading Java {major}...")
+		if component:
+			status(f"Downloading Java {major}...")
+			try:
+				installed = java_runtimes.ensure_runtime(
+					component,
+					minecraft_dir,
+					callback=callback,
+					cancel_event=cancel_event,
+				)
+				if installed:
+					return installed
+			except java_runtimes.RuntimeDownloadCancelled as error:
+				raise DownloadCancelled(str(error)) from error
+			except Exception as error:
+				append_launcher_log(
+					f"[Java] Managed runtime {component} failed ({error}); falling back to system/Adoptium Java {major}"
+				)
+		for candidate in detect_java_installations(minecraft_dir):
+			if java_runtimes.java_major(candidate) == major:
+				return candidate
 		try:
-			installed = java_runtimes.ensure_runtime(
-				component,
-				minecraft_dir,
+			return java_runtimes.ensure_adoptium_runtime(
+				major,
 				callback=callback,
 				cancel_event=cancel_event,
 			)
 		except java_runtimes.RuntimeDownloadCancelled as error:
 			raise DownloadCancelled(str(error)) from error
-		if not installed:
+		except Exception as error:
 			raise RuntimeError(
-				f"Java {major} could not be installed for this version. "
+				f"Java {major} could not be installed for this version ({error}). "
 				f"Install Java {major} and select it in Options > Java."
-			)
-		return installed
+			) from error
+
 	for candidate in detect_java_installations(minecraft_dir):
 		if java_runtimes.java_major(candidate) == major:
 			return candidate
@@ -1923,12 +1940,24 @@ async def start_game(
 			"type": account_type if (settings or {}).get("enable_custom_skins", True) else "offline",
 		}
 		process.wisc_presence_face = None
-		cached_skin_bytes = getattr(skin_server_instance, "cached_bytes", None)
-		if account_type != "offline" and cached_skin_bytes and (settings or {}).get("discord_rpc", True):
+		if (settings or {}).get("discord_rpc", True) and (settings or {}).get("discord_rpc_show_skin", True):
+			cached_skin_bytes = getattr(skin_server_instance, "cached_bytes", None)
 			try:
-				process.wisc_presence_face = render_head_avatar_bytes(cached_skin_bytes, scale=1)
+				if account_type != "offline" and cached_skin_bytes:
+					process.wisc_presence_face = render_head_avatar_bytes(cached_skin_bytes, scale=1)
+				else:
+					process.wisc_presence_face = get_account_presence_avatar_bytes(active_account)
 			except (OSError, ValueError):
 				pass
+		mod_count = 0
+		try:
+			mods_dir = Path(game_dir) / "mods"
+			if mods_dir.is_dir():
+				with os.scandir(mods_dir) as entries:
+					mod_count = sum(1 for entry in entries if entry.is_file() and entry.name.lower().endswith(".jar"))
+		except OSError:
+			mod_count = 0
+		process.wisc_presence_mod_count = mod_count
 	except Exception:
 		if log_file is not None:
 			log_file.close()

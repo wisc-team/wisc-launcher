@@ -1,3 +1,7 @@
+### Added
+
+- Added automatic Eclipse Temurin JRE download, SHA-256 verification, and runtime probing fallback when a Minecraft version has no Mojang runtime metadata or Mojang's runtime download fails.
+
 ### Fixed
 
 - Fixed `[WinError 2] The system cannot find the file specified` for new users installing modded versions (such as Fabric, Forge, NeoForge, and Quilt) or launching versions without Java on the system `PATH` by resolving and passing a concrete Java executable to mod loader installers and launch commands.

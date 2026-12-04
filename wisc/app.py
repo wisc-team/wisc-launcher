@@ -173,6 +173,9 @@ def _prepare_startup(profiles: Sequence[HomeProfile] | None) -> _StartupData:
         loaded_profiles, raw_profiles = list(profiles), {}
     presence = DiscordPresence(
         enabled=bool(settings.get("discord_rpc", True)),
+        show_skin=bool(settings.get("discord_rpc_show_skin", True)),
+        show_details=bool(settings.get("discord_rpc_show_details", True)),
+        show_buttons=bool(settings.get("discord_rpc_show_buttons", True)),
         portrait_cache=SkinPortraitCache(DATA_DIR / "discord_portraits.json"),
     )
     return _StartupData(theme_name, loaded_profiles, raw_profiles, presence)
@@ -354,6 +357,10 @@ class QtLauncherWindow(FramelessWindow):
 
         selected_id = str(load_settings().get("last_selected_profile") or "") or None if self._raw_profiles else None
         selected_profile = next((p for p in self._profiles if p.id == selected_id), None) if selected_id else None
+        if selected_profile is not None:
+            self.presence.set_selected_profile(self._raw_profiles.get(selected_profile.id))
+        elif self._profiles:
+            self.presence.set_selected_profile(self._raw_profiles.get(self._profiles[0].id))
         artwork = (
             selected_profile.artwork
             if selected_profile is not None
@@ -648,6 +655,11 @@ class QtLauncherWindow(FramelessWindow):
     def _on_settings_changed(self, settings: dict) -> None:
         if self.presence is not None:
             self.presence.set_enabled(bool(settings.get("discord_rpc", True)))
+            self.presence.set_options(
+                show_skin=bool(settings.get("discord_rpc_show_skin", True)),
+                show_details=bool(settings.get("discord_rpc_show_details", True)),
+                show_buttons=bool(settings.get("discord_rpc_show_buttons", True)),
+            )
 
     def _install_shortcuts(self) -> None:
         """Bind the launcher's global keyboard shortcuts once Home exists."""
@@ -879,26 +891,63 @@ class QtLauncherWindow(FramelessWindow):
         acc_type = str(account.get("type") or "offline")
         skin_path: Path | None = None
         try:
-            from wisc.services.skins import fetch_ely_skin, get_skins_dir, load_active_skin_choice
+            from wisc.services.skins import (
+                fetch_ely_skin,
+                fetch_microsoft_skin,
+                get_account_presence_avatar_bytes,
+                get_skins_dir,
+                load_active_skin_choice,
+            )
+
+            def _sync_presence(acc: dict = account, name: str = username) -> None:
+                if self._closing or self.presence is None:
+                    return
+                self.services.submit(
+                    lambda a=acc: get_account_presence_avatar_bytes(a),
+                    lambda face, n=name: self.presence.set_player(n, face) if (not self._closing and self.presence is not None) else None,
+                    lambda _err: None,
+                )
+
             if acc_type == "ely":
                 clean = username.strip().lower()
                 ely_cache = get_skins_dir() / f"ely_{clean}.png"
                 if ely_cache.is_file():
                     skin_path = ely_cache
                 elif clean:
+                    def _on_ely_fetched(_res, u=username, p=ely_cache, a=account):
+                        if not self._closing and p.is_file():
+                            self.home.set_account(u, p)
+                            _sync_presence(a, u)
+
                     self.services.submit(
                         lambda u=username: fetch_ely_skin(u),
-                        lambda _res, u=username, p=ely_cache: self.home.set_account(u, p) if (not self._closing and p.is_file()) else None,
+                        _on_ely_fetched,
                     )
             else:
                 choice = load_active_skin_choice()
                 custom = str(choice.get("custom_path") or "").strip()
                 if custom and Path(custom).is_file():
                     skin_path = Path(custom)
+                elif acc_type == "microsoft":
+                    clean = username.strip().lower()
+                    ms_cache = get_skins_dir() / f"ms_{clean}.png"
+                    if ms_cache.is_file():
+                        skin_path = ms_cache
+                    elif clean:
+                        def _on_ms_fetched(_res, u=username, p=ms_cache, a=account):
+                            if not self._closing and p.is_file():
+                                self.home.set_account(u, p)
+                                _sync_presence(a, u)
+
+                        self.services.submit(
+                            lambda u=username: fetch_microsoft_skin(u),
+                            _on_ms_fetched,
+                        )
                 elif choice.get("model") == "slim":
                     slim = ASSETS_DIR / "skins" / "default_alex.png"
                     if slim.is_file():
                         skin_path = slim
+            _sync_presence(account, username)
         except Exception:
             pass
         self.home.set_account(username, skin_path)
@@ -1027,6 +1076,7 @@ class QtLauncherWindow(FramelessWindow):
                     raw,
                     player_name=player_info.get("username", username),
                     face_png=getattr(process, "wisc_presence_face", None),
+                    mod_count=getattr(process, "wisc_presence_mod_count", None),
                 )
             action = str(settings.get("launch_action", "Hide launcher"))
             if action == "Close launcher":
@@ -1098,6 +1148,8 @@ class QtLauncherWindow(FramelessWindow):
         self.background.set_artwork(profile.artwork)
         if self._library is not None:
             self._library.set_selected(profile.id)
+        if self.presence is not None:
+            self.presence.set_selected_profile(self._raw_profiles.get(profile.id))
         if self._raw_profiles:
             from wisc.core.storage import load_settings, save_settings
             settings = load_settings()

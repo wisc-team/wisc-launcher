@@ -792,6 +792,8 @@ def get_account_head_avatar_bytes(account: dict | None = None, *, scale: int = 4
         candidates.append(Path(choice["custom_path"]))
     username = str(account.get("username") or "").strip()
     if username:
+        if account.get("type") == "microsoft":
+            candidates.append(get_skins_dir() / f"ms_{username.lower()}.png")
         candidates.append(get_skins_dir() / f"ely_{username.lower()}.png")
 
     skin_image = None
@@ -810,10 +812,48 @@ def get_account_head_avatar_bytes(account: dict | None = None, *, scale: int = 4
         return render_head_avatar_bytes(get_default_skin("classic"), scale=scale)
 
 
+def fetch_microsoft_skin(
+    username: str,
+    force_refresh: bool = False,
+    timeout: float = 5.0,
+) -> bytes | None:
+    """Fetch and cache a Microsoft/Mojang player's skin PNG for launcher & RPC portraits."""
+    clean_name = username.strip()
+    if not clean_name:
+        return None
+    cache_file = get_skins_dir() / f"ms_{clean_name.lower()}.png"
+    if not force_refresh and cache_file.is_file():
+        try:
+            if time.time() - cache_file.stat().st_mtime < 3600:
+                return cache_file.read_bytes()
+        except OSError:
+            pass
+    try:
+        resp = requests.get(
+            f"https://minotar.net/skin/{urllib.parse.quote(clean_name)}",
+            timeout=timeout,
+        )
+        if resp.status_code == 200 and resp.content:
+            with Image.open(io.BytesIO(resp.content)) as im:
+                im.verify()
+            cache_file.write_bytes(resp.content)
+            return resp.content
+    except Exception:
+        pass
+    if cache_file.is_file():
+        try:
+            return cache_file.read_bytes()
+        except OSError:
+            return None
+    return None
+
+
 def get_account_presence_avatar_bytes(account: dict | None) -> bytes | None:
     """Never pass private offline cosmetics to a public portrait uploader."""
-    if not account or account.get("type") == "offline":
+    if not account:
         return None
+    if account.get("type") == "offline":
+        return render_head_avatar_bytes(get_default_skin("classic"), scale=1)
     return get_account_head_avatar_bytes(account, scale=1)
 
 
