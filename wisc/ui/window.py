@@ -95,6 +95,7 @@ class _NavTabButton(QPushButton):
         self._accent = theme.DEFAULT_ACCENT
         self._hover_progress = 0.0
         self._active_progress = 0.0
+        self._badge = False
         self._pixmaps: dict[tuple[str, float], QPixmap] = {}
 
         self.setObjectName("nav")
@@ -127,6 +128,12 @@ class _NavTabButton(QPushButton):
         if self._accent != accent:
             self._accent = accent
             self._pixmaps.clear()
+            self.update()
+
+    def set_badge(self, active: bool) -> None:
+        active = bool(active)
+        if self._badge != active:
+            self._badge = active
             self.update()
 
     def set_active(self, active: bool, *, animate: bool = True) -> None:
@@ -196,6 +203,14 @@ class _NavTabButton(QPushButton):
         if self._active_progress > 0.005:
             painter.setOpacity(self._active_progress)
             painter.drawPixmap(target_rect, accent_px, QRectF(accent_px.rect()))
+        if self._badge:
+            painter.setOpacity(1.0)
+            dot_r = 4.0
+            cx = target_rect.right() - 1.0
+            cy = target_rect.top() + 1.0
+            painter.setPen(QPen(QColor(18, 20, 26, 220), 1.5))
+            painter.setBrush(QColor(self._accent))
+            painter.drawEllipse(QPointF(cx, cy), dot_r, dot_r)
 
 
 class _SideRailBackButton(QPushButton):
@@ -328,6 +343,11 @@ class SideRail(GlassPanel):
 
     def set_back_visible(self, visible: bool) -> None:
         self.back_button.setVisible(bool(visible))
+
+    def set_update_badge(self, active: bool) -> None:
+        btn = self.buttons.get("options")
+        if btn is not None:
+            btn.set_badge(active)
 
     # ------------------------------------------------------------------ #
     # Sliding highlight pill animation                                     #

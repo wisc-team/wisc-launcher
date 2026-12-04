@@ -63,6 +63,7 @@ class HomePage(QWidget):
         self._action_icons: dict[str, QIcon] = {}
         self._selected: HomeProfile | None = None
         self._busy = False
+        self._content_busy = False
         self._running = False
         self._shadow_cache: QImage | None = None
         self._shadow_key: tuple | None = None
@@ -311,6 +312,14 @@ class HomePage(QWidget):
         self._running = running
         self._refresh_actions()
 
+    def set_content_busy(self, busy: bool) -> None:
+        """Disable profile editing/creation while mods or modpacks are installing."""
+        busy = bool(busy)
+        if busy == self._content_busy:
+            return
+        self._content_busy = busy
+        self._refresh_actions()
+
     def _details_text(self, profile: HomeProfile) -> str:
         text = f"{profile.version}  \u00b7  {profile.loader}"
         played = played_ago(profile.last_played)
@@ -409,6 +418,18 @@ class HomePage(QWidget):
             self._selected = updated
             self.details.setText(self._details_text(updated))
 
+    def set_installed(self, profile_id: str, installed: bool = True) -> None:
+        """Update a profile's installed state and refresh the launch button."""
+        profile = self._profiles_by_id.get(profile_id)
+        if profile is None or profile.installed == installed:
+            return
+        updated = replace(profile, installed=bool(installed))
+        self._profiles_by_id[profile_id] = updated
+        self._profiles = [updated if item.id == profile_id else item for item in self._profiles]
+        if self._selected is not None and self._selected.id == profile_id:
+            self._selected = updated
+            self._refresh_actions()
+
     def _refresh_actions(self) -> None:
         selected = self._selected is not None
         has_profiles = bool(self._profiles)
@@ -424,12 +445,13 @@ class HomePage(QWidget):
             text = "Install && Play"
         self.play_button.setText(text)
         self.play_button.setIcon(self._action_icon("stop" if self._busy else "play"))
-        self.play_button.setEnabled(not self._running and (self._busy or not has_profiles or selected))
+        can_play = self._busy or (not has_profiles and not self._content_busy) or selected
+        self.play_button.setEnabled(not self._running and can_play)
         self.edit_button.setIcon(self._action_icon("edit", theme.TEXT))
         self.folder_button.setIcon(self._action_icon("folder", theme.TEXT))
         self.logs_button.setIcon(self._action_icon("logs", theme.TEXT))
         self.switch_profile_button.setIcon(self._action_icon("switch", theme.TEXT))
-        self.edit_button.setEnabled(selected and not self._busy)
+        self.edit_button.setEnabled(selected and not self._busy and not self._content_busy)
         self.folder_button.setEnabled(selected and not self._busy)
 
     def _request(self, signal) -> None:

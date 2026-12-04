@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import random
 import subprocess
 import sys
 import uuid
@@ -211,6 +212,8 @@ class OptionCard(QAbstractButton):
                  accent: str, parent: QWidget | None = None):
         super().__init__(parent)
         self.category_id = category_id
+        self._accent = accent
+        self._badge_text = ""
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumSize(196, 146)
 
@@ -227,7 +230,16 @@ class OptionCard(QAbstractButton):
         layout.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
     def apply_accent(self, accent: str) -> None:
+        self._accent = accent
         self.art.set_accent(accent)
+        if self._badge_text:
+            self.update()
+
+    def set_badge_text(self, text: str) -> None:
+        clean = str(text or "").strip()
+        if self._badge_text != clean:
+            self._badge_text = clean
+            self.update()
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -243,6 +255,23 @@ class OptionCard(QAbstractButton):
             radius=theme.RADIUS_CARD,
             opacity=min(1.0, theme.GLASS_OPACITY + interaction),
         )
+        if self._badge_text:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            font = theme.ui_font(10, bold=True)
+            painter.setFont(font)
+            metrics = painter.fontMetrics()
+            pill_w = metrics.horizontalAdvance(self._badge_text) + 16
+            pill_h = 20
+            pill_rect = QRectF(self.width() - pill_w - 12, 12, pill_w, pill_h)
+            bg = QColor(self._accent)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(bg)
+            painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
+            luminance = (0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()) / 255.0
+            painter.setPen(QColor("#111318" if luminance > 0.62 else "#ffffff"))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self._badge_text)
+            painter.restore()
 
 
 class _GlassInputDialog(QDialog):
@@ -476,6 +505,18 @@ def _make_scroll_area() -> tuple[QScrollArea, QVBoxLayout]:
     return scroll, layout
 
 
+_DASHBOARD_THOUGHTS: tuple[str, ...] = (
+    '"Keep a water bucket for the fall, and keep trusted people close when life gets steep."',
+    '"Digging straight down is fast until the floor disappears; pack a torch and check your footing."',
+    '"A wooden pickaxe is enough to start—everything else is built one block at a time."',
+    '"Even the longest Nether highway starts with a single obsidian frame."',
+    '"Back up your world before testing that one extra mod."',
+    '"Sleep when phantoms circle, or carry a spare bed for the road."',
+    '"Redstone looks like magic only until you trace where the signal goes."',
+    '"Leave breadcrumbs of torches on the right wall so the way home is always on the left."',
+)
+
+
 class OptionsPage(QWidget):
     """Settings dashboard and subpages for the PyQt6 launcher."""
 
@@ -522,9 +563,30 @@ class OptionsPage(QWidget):
         root = self._subpages.get("options")
         return root is None or self.stack.currentWidget() is root
 
+    def reshuffle_thought(self) -> str:
+        candidates = [thought for thought in _DASHBOARD_THOUGHTS if thought != getattr(self, "_current_thought", "")]
+        choice = random.choice(candidates or list(_DASHBOARD_THOUGHTS))
+        self._current_thought = choice
+        if hasattr(self, "_quote_label"):
+            self._quote_label.setText(choice)
+        return choice
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self.is_root_page():
+            self.reshuffle_thought()
+
+    def set_update_badge(self, text: str) -> None:
+        for card in self._cards:
+            if card.category_id == "options_about":
+                card.set_badge_text(text)
+                break
+
     def show_subpage(self, key: str, *, animate: bool = True) -> None:
         if key == "options_updates":
             key = "options_about"
+        if key == "options" and hasattr(self, "_quote_label"):
+            self.reshuffle_thought()
         if key not in self._subpages:
             build_page = {
                 "options_ui": self._build_appearance_page,
@@ -620,8 +682,9 @@ class OptionsPage(QWidget):
             grid.setColumnStretch(col, 1)
         center_col.addLayout(grid)
 
+        self._current_thought = random.choice(_DASHBOARD_THOUGHTS)
         quote = text_label(
-            '"Keep a water bucket for the fall, and keep trusted people close when life gets steep."',
+            self._current_thought,
             theme.FONT_DETAIL,
             muted=True,
         )
@@ -630,6 +693,7 @@ class OptionsPage(QWidget):
         quote.setFont(quote_font)
         quote.setAlignment(Qt.AlignmentFlag.AlignCenter)
         quote.setWordWrap(True)
+        self._quote_label = quote
         center_col.addWidget(quote)
 
         center_row.addWidget(center_box, 1)

@@ -143,7 +143,7 @@ def _load_saved_profiles() -> tuple[list[HomeProfile], dict[str, dict]]:
                 loader=loader_name,
                 artwork=art_path,
                 icon=icon_path,
-                installed=(not installed_ids) or (vid in installed_ids),
+                installed=(vid in installed_ids),
                 last_played=(
                     float(item["last_played"])
                     if isinstance(item.get("last_played"), (int, float))
@@ -419,6 +419,7 @@ class QtLauncherWindow(FramelessWindow):
             close_window=self.close,
             accent=self._colors["btn_primary"],
         )
+        self.updater.state_changed.connect(self._on_updater_state_changed)
         self.updater.progress_changed.connect(self._update_progress_changed)
         self.updater.ready_to_restart.connect(self._open_update_ready_page)
         self.launch_progress.connect(self.home.set_operation)
@@ -464,6 +465,7 @@ class QtLauncherWindow(FramelessWindow):
             self._library.create_requested.connect(self.home.create_requested.emit)
             if self.home.selected_profile is not None:
                 self._library.set_selected(self.home.selected_profile.id)
+            self._library.set_profile_actions_enabled(self._profile_mutation_blocked_reason() is None)
             self.pages.addWidget(self._library)
         return self._library
 
@@ -700,6 +702,8 @@ class QtLauncherWindow(FramelessWindow):
             self._options.accounts_changed.connect(self._refresh_home_account)
             self._options.settings_changed.connect(self._on_settings_changed)
             self._options.stack.currentChanged.connect(lambda _index: self._sync_back_button())
+            if self.updater is not None:
+                self._sync_update_badges(self.updater.phase)
             self.pages.addWidget(self._options)
         return self._options
 
@@ -1111,6 +1115,7 @@ class QtLauncherWindow(FramelessWindow):
             profile_name = str(raw.get("name") or "Minecraft")
             self.home.show_notice(f"Started {profile_name}.")
             profile_id = str(raw.get("id", ""))
+            self.home.set_installed(profile_id, True)
             self.home.update_played(profile_id, time.time())
 
             def _mark_played() -> bool:
@@ -1227,6 +1232,10 @@ class QtLauncherWindow(FramelessWindow):
                 self._requested_mod_profile = profile_id
             self.navigate("mods")
             return
+        if action in ("edit", "duplicate", "repair", "delete"):
+            if blocked := self._profile_mutation_blocked_reason():
+                self.notify(blocked, "info", "Busy")
+                return
         if action == "edit":
             self._open_edit_profile(profile_id)
             return
@@ -1261,7 +1270,23 @@ class QtLauncherWindow(FramelessWindow):
         if self._library is not None:
             self._library.set_profiles(loaded_profiles, selected_id=select_id)
 
+    def _profile_mutation_blocked_reason(self) -> str | None:
+        if self._launch_token is not None:
+            return "Wait for the current version installation or launch to finish."
+        if self._mods is not None and self._mods._busy:
+            return "Wait for the current mod installation to finish."
+        return None
+
+    def _sync_profile_mutation_controls(self) -> None:
+        mods_busy = bool(self._mods is not None and self._mods._busy)
+        self.home.set_content_busy(mods_busy)
+        if self._library is not None:
+            self._library.set_profile_actions_enabled(self._profile_mutation_blocked_reason() is None)
+
     def _open_create_profile(self) -> None:
+        if blocked := self._profile_mutation_blocked_reason():
+            self.notify(blocked, "info", "Busy")
+            return
         self._profile_return_page = self._current_page
         self.background.set_frosted(True)
         self.profile_editor.open_profile(
@@ -1273,6 +1298,9 @@ class QtLauncherWindow(FramelessWindow):
         self._reveal.reveal(self.profile_editor)
 
     def _open_edit_profile(self, profile_id: str) -> None:
+        if blocked := self._profile_mutation_blocked_reason():
+            self.notify(blocked, "info", "Busy")
+            return
         raw = self._raw_profiles.get(profile_id)
         if raw is None:
             self.home.show_notice("Preview profiles cannot be edited. Create a new profile instead.")
@@ -1511,6 +1539,21 @@ class QtLauncherWindow(FramelessWindow):
 
         self._launch_token = self.services.submit(run_repair, on_done, on_fail)
 
+    def _sync_update_badges(self, phase: str) -> None:
+        has_update = (
+            phase in ("available", "downloading", "ready")
+            and self.updater is not None
+            and self.updater.release is not None
+        )
+        if hasattr(self, "side_rail"):
+            self.side_rail.set_update_badge(has_update)
+        if self._options is not None:
+            badge = ("Ready" if phase == "ready" else "Update") if has_update else ""
+            self._options.set_update_badge(badge)
+
+    def _on_updater_state_changed(self, phase: str, _message: str) -> None:
+        self._sync_update_badges(phase)
+
     def _update_progress_changed(self, label, value, detail) -> None:
         self.progress_host.set_operation(
             "update", label, value, detail=detail or "", cancelable=True, priority=90,
@@ -1526,11 +1569,13 @@ class QtLauncherWindow(FramelessWindow):
             "content", message if busy else None, value, detail=detail,
             cancelable=self._mods is not None and self._mods.can_cancel_operation, priority=100,
         )
+        self._sync_profile_mutation_controls()
 
     def _home_progress_changed(self, label: str | None, progress: int | None) -> None:
         self.progress_host.set_operation(
             "home", label, None if progress is None else progress * 10, cancelable=True, priority=100,
         )
+        self._sync_profile_mutation_controls()
 
     def _skin_progress_changed(self, message: str, busy: bool) -> None:
         self.progress_host.set_operation("skins", message if busy else None)

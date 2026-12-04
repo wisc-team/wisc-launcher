@@ -44,6 +44,7 @@ class LibraryPage(QWidget):
         create.setFixedHeight(theme.BUTTON_HEIGHT)
         create.clicked.connect(self.create_requested.emit)
         heading.addWidget(create)
+        self.create_button = create
         layout.addWidget(header_bar)
 
         filters = QHBoxLayout()
@@ -122,6 +123,11 @@ class LibraryPage(QWidget):
         self._selected_id = profile_id
         self.scroll.selected_id = profile_id
         self.scroll.viewport().update()
+
+    def set_profile_actions_enabled(self, enabled: bool) -> None:
+        enabled = bool(enabled)
+        self.create_button.setEnabled(enabled)
+        self.empty_create.setEnabled(enabled)
 
     def set_profiles(self, profiles: Sequence[HomeProfile], selected_id: str | None = None) -> None:
         self._profiles = list(profiles)
