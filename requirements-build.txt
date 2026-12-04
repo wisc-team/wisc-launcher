@@ -1,6 +1,6 @@
 # Release builds use the dependency versions verified with this launcher.
 -r requirements.txt
-PyQt6==6.11.0
+PyQt6==6.12.1
 minecraft-launcher-lib==8.0
 pillow==12.3.0
 requests==2.34.2

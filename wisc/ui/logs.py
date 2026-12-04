@@ -46,10 +46,12 @@ class GameLogsWindow(QWidget):
         *,
         accent: str = theme.DEFAULT_ACCENT,
         on_notify: Callable[[str, str, str | None], None] | None = None,
+        on_export_bundle: Callable[[], None] | None = None,
     ):
         super().__init__(None)
         self._accent = accent
         self._on_notify = on_notify
+        self._on_export_bundle = on_export_bundle
         self._buffer: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._error_blocks: list[int] = []
         self._running = False
@@ -88,11 +90,29 @@ class GameLogsWindow(QWidget):
         copy_btn.clicked.connect(self.copy_logs)
         header.addWidget(copy_btn)
 
+        if self._on_export_bundle is not None:
+            export_btn = GlassButton("Export Zip")
+            export_btn.setToolTip("Export a redacted diagnostic bundle for troubleshooting")
+            export_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+            export_btn.clicked.connect(self._on_export_bundle)
+            header.addWidget(export_btn)
+
         clear_btn = GlassButton("Clear")
         clear_btn.setFixedHeight(theme.COMPACT_HEIGHT)
         clear_btn.clicked.connect(self.clear_logs)
         header.addWidget(clear_btn)
         panel_layout.addWidget(self._header)
+
+        self._crash_banner = text_label("", theme.FONT_DETAIL)
+        self._crash_banner.setWordWrap(True)
+        self._crash_banner.setStyleSheet(
+            f"background-color: rgba(239, 83, 80, 32);"
+            f" color: #ffcdd2;"
+            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" padding: 10px 12px;"
+        )
+        self._crash_banner.hide()
+        panel_layout.addWidget(self._crash_banner)
 
         filters = QHBoxLayout()
         filters.setContentsMargins(0, 0, 0, 0)
@@ -232,6 +252,18 @@ class GameLogsWindow(QWidget):
         self._running = bool(running)
         self._status_dot.set_color(self._accent if running else MUTED)
         self._status_label.setText("Running" if running else "Idle")
+        if running:
+            self.clear_crash_summary()
+
+    def set_crash_summary(self, title: str, detail: str) -> None:
+        text = f"{title}: {detail}" if title else detail
+        if text.strip():
+            self._crash_banner.setText(text)
+            self._crash_banner.show()
+
+    def clear_crash_summary(self) -> None:
+        self._crash_banner.clear()
+        self._crash_banner.hide()
 
     # ── Filtering ───────────────────────────────────────────────────────────
 
@@ -320,6 +352,7 @@ class GameLogsWindow(QWidget):
         self._buffer.clear()
         self._error_blocks.clear()
         self._editor.clear()
+        self.clear_crash_summary()
         self._update_count()
         if self._on_notify:
             self._on_notify("The log view has been cleared.", "info", "Logs cleared")

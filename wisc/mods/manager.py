@@ -33,6 +33,7 @@ except ImportError:  # Python 3.10
 
 import requests
 from PIL import Image, UnidentifiedImageError
+from wisc.core import net as core_net
 from wisc.core.paths import launcher_data_dir
 
 from wisc.mods.compatibility import (fabric_loader_satisfies, mod_version_satisfies,
@@ -1273,7 +1274,15 @@ class ModrinthClient:
         size = 0
         digest = hashlib.new(algorithm)
         try:
-            with requests.get(url, headers=self.HEADERS, timeout=(5, 30), stream=True, allow_redirects=False) as response:
+            with core_net.get_with_retry(
+                url,
+                requester=requests.get,
+                gated=True,
+                headers=self.HEADERS,
+                timeout=(5, 30),
+                stream=True,
+                allow_redirects=False,
+            ) as response:
                 response.raise_for_status()
                 if response.status_code != 200:
                     raise ValueError("Modrinth returned an unexpected download response.")

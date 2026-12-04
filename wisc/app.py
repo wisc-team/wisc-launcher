@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import importlib
 from math import ceil
@@ -16,7 +17,9 @@ from typing import TYPE_CHECKING, Sequence
 
 from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QShortcut
-from PyQt6.QtWidgets import QApplication, QHBoxLayout, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import (
+    QApplication, QFileDialog, QHBoxLayout, QMessageBox, QStackedWidget, QVBoxLayout, QWidget,
+)
 
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
@@ -303,6 +306,8 @@ class QtLauncherWindow(FramelessWindow):
         self._game_running = False
         self._focus_search_attempts = 0
         self._launch_cancel: threading.Event | None = None
+        self._last_launch_context: dict[str, object] = {}
+        self._pending_crash_summary: tuple[str, str] | None = None
         self._closing = False
         self._explicit_preview = (not defer_startup) and (profiles is not None)
         self.services = ServiceRunner(self)
@@ -502,23 +507,56 @@ class QtLauncherWindow(FramelessWindow):
         elif self._home_ready:
             self.home.show_notice(message)
 
-    def _show_logs(self) -> None:
+    def _ensure_logs_window(self) -> GameLogsWindow:
         if self._logs_window is None:
             self._logs_window = GameLogsWindow(
                 accent=self._colors["btn_primary"],
                 on_notify=self.notify,
+                on_export_bundle=self._export_diagnostic_bundle,
             )
-        self._logs_window.show()
-        self._logs_window.raise_()
-        self._logs_window.activateWindow()
+            if self._pending_crash_summary is not None:
+                self._logs_window.set_crash_summary(*self._pending_crash_summary)
+        return self._logs_window
+
+    def _export_diagnostic_bundle(self) -> None:
+        from wisc.services import crash, launcher
+
+        ctx = dict(self._last_launch_context)
+        game_dir = ctx.get("game_dir") or launcher.minecraft_directory
+        default_name = f"wisc-diagnostics-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+        parent = self._logs_window if self._logs_window is not None else self
+        selected, _ = QFileDialog.getSaveFileName(
+            parent,
+            "Export Diagnostic Bundle",
+            str(Path.home() / default_name),
+            "ZIP Archives (*.zip)",
+        )
+        if not selected:
+            return
+        try:
+            bundle_path = crash.build_diagnostic_bundle(
+                selected,
+                game_dir=game_dir,
+                minecraft_dir=launcher.minecraft_directory,
+                session_log_path=ctx.get("session_log_path"),
+                profile=ctx.get("profile") if isinstance(ctx.get("profile"), dict) else None,
+                settings=ctx.get("settings") if isinstance(ctx.get("settings"), dict) else None,
+                return_code=ctx.get("return_code") if isinstance(ctx.get("return_code"), int) else None,
+                sensitive_values=tuple(ctx.get("sensitive_values") or ()),
+            )
+        except Exception as error:
+            self.notify(f"Could not export diagnostic bundle: {error}", "error", "Export Failed")
+            return
+        self.notify(f"Saved redacted diagnostic bundle to {bundle_path.name}.", "success", "Diagnostics Exported")
+
+    def _show_logs(self) -> None:
+        win = self._ensure_logs_window()
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _append_log_line(self, line: str, sensitive_values: tuple) -> None:
-        if self._logs_window is None:
-            self._logs_window = GameLogsWindow(
-                accent=self._colors["btn_primary"],
-                on_notify=self.notify,
-            )
-        self._logs_window.append_line(line, sensitive_values)
+        self._ensure_logs_window().append_line(line, sensitive_values)
 
     def _on_game_exited(self, return_code: int, profile_name: str) -> None:
         self._game_running = False
@@ -534,11 +572,24 @@ class QtLauncherWindow(FramelessWindow):
                 self.raise_()
                 self.activateWindow()
             if return_code != 0:
-                self.notify(
-                    f"{profile_name} exited with code {return_code}. Open Logs for details.",
-                    "error",
-                    "Game Crashed",
+                from wisc.services import crash, launcher
+
+                self._last_launch_context["return_code"] = return_code
+                ctx = self._last_launch_context
+                diagnosis = crash.analyze_crash(
+                    ctx.get("game_dir") or launcher.minecraft_directory,
+                    minecraft_dir=launcher.minecraft_directory,
+                    session_log_path=ctx.get("session_log_path"),
+                    log_tail=ctx.get("log_tail"),
+                    return_code=return_code,
+                    sensitive_values=tuple(ctx.get("sensitive_values") or ()),
                 )
+                title, message = crash.format_crash_notice(diagnosis, profile_name, return_code)
+                self._pending_crash_summary = (title, message)
+                if self._logs_window is not None:
+                    self._logs_window.set_crash_summary(title, message)
+                self.home.show_notice(message)
+                self.notify(message, "error", title)
 
     def _start_background_maintenance(self) -> None:
         from wisc.services import instances, launcher, skins
@@ -1085,6 +1136,16 @@ class QtLauncherWindow(FramelessWindow):
                 self.showMinimized()
 
             sensitive = tuple(getattr(process, "wisc_sensitive_values", ()) or ())
+            log_tail: deque[str] = deque(maxlen=250)
+            self._pending_crash_summary = None
+            self._last_launch_context = {
+                "game_dir": getattr(process, "wisc_game_dir", None) or launcher.get_profile_game_directory(raw),
+                "session_log_path": getattr(process, "wisc_session_log_path", None),
+                "profile": dict(raw),
+                "settings": dict(settings),
+                "sensitive_values": sensitive,
+                "log_tail": log_tail,
+            }
 
             def _wait_game() -> None:
                 code = 0
@@ -1093,19 +1154,20 @@ class QtLauncherWindow(FramelessWindow):
                 try:
                     if process.stdout is not None:
                         for line in process.stdout:
-                            if log_file is not None:
-                                cleaned = redact_credentials(line.rstrip("\r\n"), sensitive)
-                                if cleaned:
-                                    try:
-                                        log_file.write(cleaned + "\n")
-                                        pending_flush += 1
-                                        now = time.monotonic()
-                                        if pending_flush >= 64 or (now - last_flush) >= 0.25:
-                                            log_file.flush()
-                                            pending_flush = 0
-                                            last_flush = now
-                                    except Exception:
-                                        pass
+                            cleaned_tail = redact_credentials(line.rstrip("\r\n"), sensitive)
+                            if cleaned_tail:
+                                log_tail.append(cleaned_tail)
+                            if log_file is not None and cleaned_tail:
+                                try:
+                                    log_file.write(cleaned_tail + "\n")
+                                    pending_flush += 1
+                                    now = time.monotonic()
+                                    if pending_flush >= 64 or (now - last_flush) >= 0.25:
+                                        log_file.flush()
+                                        pending_flush = 0
+                                        last_flush = now
+                                except Exception:
+                                    pass
                             if self._logs_window is not None:
                                 self.log_line_received.emit(line, sensitive)
                     code = process.wait()

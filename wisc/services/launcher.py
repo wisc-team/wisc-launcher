@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -22,6 +23,7 @@ from minecraft_launcher_lib import _helper as _mcl_helper
 from wisc.services import auth as ely_auth
 from wisc.services import java as java_runtimes
 from wisc.services.profiles import has_pending_pack
+from wisc.core import net as core_net
 from wisc.core.storage import (
 	load_pending_installations,
 	save_pending_installations,
@@ -179,9 +181,36 @@ def _cancellable_download_file(
 		raise DownloadCancelled("Download cancelled.")
 
 	base_headers = {"user-agent": _mcl_helper.get_user_agent()}
-	client = requests if session is None else session
+	use_pooled = session is None and requests.get is core_net._ORIGINAL_REQUESTS_GET
+	client = core_net.get_session() if use_pooled else (requests if session is None else session)
 	part_path = f"{path}.part"
 	clean_name = os.path.basename(path)
+	last_error: Exception | None = None
+
+	while not core_net.DOWNLOAD_GATE.acquire(timeout=0.1):
+		if _any_download_cancelled():
+			raise DownloadCancelled("Download cancelled.")
+	try:
+		return _run_cancellable_download_attempts(
+			url, path, part_path, clean_name, base_headers, client,
+			sha1=sha1, overwrite=overwrite, lzma_compressed=lzma_compressed,
+		)
+	finally:
+		core_net.DOWNLOAD_GATE.release()
+
+
+def _run_cancellable_download_attempts(
+	url: str,
+	path: str,
+	part_path: str,
+	clean_name: str,
+	base_headers: dict[str, str],
+	client,
+	*,
+	sha1: str | None,
+	overwrite: bool,
+	lzma_compressed: bool,
+) -> bool:
 	last_error: Exception | None = None
 
 	for attempt in range(_DOWNLOAD_ATTEMPTS):
@@ -274,11 +303,8 @@ def _cancellable_download_file(
 								handle.write(data)
 						else:
 							handle.write(chunk)
-				if decompressor is not None:
-					tail = decompressor.flush()
-					if tail:
-						with open(part_path, "ab") as handle:
-							handle.write(tail)
+				if decompressor is not None and not decompressor.eof:
+					raise lzma.LZMAError(f"Truncated LZMA stream while downloading {clean_name}")
 			except DownloadCancelled:
 				for cleanup in (part_path, path):
 					try:
@@ -1243,6 +1269,15 @@ def clamp_ram_mb(requested_mb: int, system_ram_mb: int | None = None) -> int:
 	return min(ram, safe_ceiling)
 
 
+_JVM_VALUE_OPTIONS = frozenset({
+	"-cp", "-classpath", "--class-path",
+	"-p", "--module-path", "--upgrade-module-path",
+	"--add-opens", "--add-exports", "--add-reads", "--patch-module",
+	"--limit-modules", "--enable-native-access",
+	"-javaagent", "-agentlib", "-agentpath",
+})
+
+
 def _split_jvm_args(raw: str) -> list[str]:
 	text = str(raw or "").strip()
 	if not text:
@@ -1251,6 +1286,26 @@ def _split_jvm_args(raw: str) -> list[str]:
 		return shlex.split(text)
 	except Exception:
 		return text.split()
+
+
+def _filter_jvm_tokens(tokens: list[str]) -> tuple[list[str], list[str]]:
+	"""Return (usable_flags, dropped_tokens) so bare tokens aren't read as the main class."""
+	kept: list[str] = []
+	dropped: list[str] = []
+	expect_value = False
+	for token in tokens:
+		if expect_value:
+			kept.append(token)
+			expect_value = False
+			continue
+		if token.startswith("-") and len(token) >= 2:
+			kept.append(token)
+			expect_value = token in _JVM_VALUE_OPTIONS
+		else:
+			dropped.append(token)
+	if expect_value and kept:
+		dropped.append(kept.pop())
+	return kept, dropped
 
 
 def _is_gc_selector(flag: str) -> bool:
@@ -1375,6 +1430,49 @@ def register_windows_gpu_preference(java_executable: str | os.PathLike | None) -
 		return True
 	except OSError:
 		return False
+
+
+_STRIPPED_GAME_ENV_KEYS = (
+	"LIBGL_ALWAYS_SOFTWARE",
+	"GALLIUM_DRIVER",
+	"LIBGL_DRM_DEVICE",
+)
+
+
+def clean_game_environment(
+	env: dict[str, str] | None = None,
+	*,
+	frozen: bool | None = None,
+	platform: str | None = None,
+) -> dict[str, str]:
+	"""Isolate the spawned game process from frozen-launcher library paths and software-GL overrides."""
+	out = dict(os.environ if env is None else env)
+	for key in _STRIPPED_GAME_ENV_KEYS:
+		out.pop(key, None)
+	is_frozen = getattr(sys, "frozen", False) if frozen is None else frozen
+	plat = sys.platform if platform is None else platform
+	if is_frozen and plat.startswith("linux"):
+		if "LD_LIBRARY_PATH_ORIG" in out:
+			out["LD_LIBRARY_PATH"] = out["LD_LIBRARY_PATH_ORIG"]
+		else:
+			out.pop("LD_LIBRARY_PATH", None)
+	return out
+
+
+def _prune_session_logs(logs_dir: Path, keep: int = 8) -> None:
+	try:
+		entries = sorted(
+			(p for p in logs_dir.glob("game-*.log") if p.is_file()),
+			key=lambda p: p.stat().st_mtime,
+			reverse=True,
+		)
+		for stale in entries[keep:]:
+			try:
+				stale.unlink()
+			except OSError:
+				pass
+	except OSError:
+		pass
 
 
 def _disable_windows_ecoqos(process: subprocess.Popen) -> None:
@@ -1641,6 +1739,27 @@ async def start_game(
 	target = prepare_launch_profile(target, installed_versions)
 	version_id = target["version_id"]
 	installed_ids = {item["version_id"] for item in installed_versions}
+
+	from wisc.services import doctor as launch_doctor
+
+	doctor_report = await asyncio.to_thread(
+		launch_doctor.run_prelaunch_doctor,
+		target,
+		game_dir=game_folder,
+		installed_ids=installed_ids,
+		verify_version_fn=verify_installed_version,
+	)
+	for fix in doctor_report.fixes:
+		append_launcher_log(f"[Doctor] Fixed: {fix}")
+	for warning in doctor_report.warnings:
+		append_launcher_log(f"[Doctor] Warning: {warning}")
+	if doctor_report.needs_version_repair:
+		if not online_available:
+			raise RuntimeError(
+				f"Installed version {version_id} is damaged or incomplete. Reconnect to repair it."
+			)
+		installed_ids.discard(version_id)
+		callback["setStatus"](f"Repairing {version_id}...")
 	if version_id not in installed_ids:
 		if not online_available:
 			raise RuntimeError(
@@ -1844,8 +1963,12 @@ async def start_game(
 		)
 		probe_java_path = java_runtimes.runtime_executable(component, minecraft_directory)
 
-	global_args = _split_jvm_args(str((settings or {}).get("jvm_arguments") or ""))
-	profile_args = _split_jvm_args(str((target or {}).get("jvm_arguments") or ""))
+	global_args, dropped_global = _filter_jvm_tokens(_split_jvm_args(str((settings or {}).get("jvm_arguments") or "")))
+	profile_args, dropped_profile = _filter_jvm_tokens(_split_jvm_args(str((target or {}).get("jvm_arguments") or "")))
+	if dropped_global or dropped_profile:
+		append_launcher_log(
+			f"[JVM] Ignored invalid custom JVM tokens: {', '.join([*dropped_global, *dropped_profile])}"
+		)
 	preset_name = str((settings or {}).get("jvm_preset") or "Auto (Max FPS)").strip()
 	java_caps = await asyncio.to_thread(java_runtimes.probe_jvm_capabilities, probe_java_path)
 	optimized_args = build_optimized_jvm_args(
@@ -1893,10 +2016,12 @@ async def start_game(
 
 	callback["setStatus"]("Starting Minecraft...")
 	capture_logs = bool((settings or {}).get("capture_logs", True))
+	close_after_launch = str((settings or {}).get("launch_action") or "") == "Close launcher"
 	log_file = None
+	session_log_path: Path | None = None
 	process_options: dict[str, object] = {}
 	if os.name == "nt":
-		creation_flags = 0
+		creation_flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 		# Only use CREATE_NO_WINDOW if the executable is console java.exe (javaw.exe does not need it)
 		# Do NOT use STARTUPINFO with SW_HIDE, because Windows forces SW_HIDE on Minecraft's first game window!
 		if command and Path(command[0]).name.lower() == "java.exe":
@@ -1908,23 +2033,35 @@ async def start_game(
 			creation_flags |= getattr(subprocess, "HIGH_PRIORITY_CLASS", 0x00000080)
 		if creation_flags:
 			process_options["creationflags"] = creation_flags
+	else:
+		process_options["close_fds"] = True
+		if hasattr(os, "setsid"):
+			process_options["start_new_session"] = True
 
 	if capture_logs:
-		log_path = Path(minecraft_directory) / "logs" / "wisc.log"
-		log_path.parent.mkdir(parents=True, exist_ok=True)
-		log_file = log_path.open("a", encoding="utf-8", errors="replace")
-		log_file.write(f"\n[Wisc] Profile: {target.get('id', '')}; version: {version_id}; game directory: {game_dir}\n")
-		log_file.write(f"[Wisc] Launch executable: {command[0] if command else '<none>'}\n")
+		logs_dir = Path(minecraft_directory) / "logs"
+		logs_dir.mkdir(parents=True, exist_ok=True)
+		_prune_session_logs(logs_dir)
+		session_log_path = logs_dir / f"game-{uuid.uuid4().hex[:12]}.log"
+		log_file = session_log_path.open("a", encoding="utf-8", errors="replace")
+		header = (
+			f"[Wisc] Profile: {target.get('id', '')}; version: {version_id}; game directory: {game_dir}\n"
+			f"[Wisc] Launch executable: {command[0] if command else '<none>'}\n"
+		)
+		log_file.write(header)
 		log_file.flush()
+		append_launcher_log(f"Started {version_id} (session log: {session_log_path.name})")
 
+	use_pipe = capture_logs and not close_after_launch
 	popen_kwargs: dict[str, object] = {
 		"cwd": game_dir,
+		"env": clean_game_environment(),
 		"stdin": subprocess.DEVNULL,
-		"stdout": subprocess.PIPE if capture_logs else subprocess.DEVNULL,
-		"stderr": subprocess.STDOUT if capture_logs else subprocess.DEVNULL,
+		"stdout": subprocess.PIPE if use_pipe else (log_file if log_file is not None else subprocess.DEVNULL),
+		"stderr": subprocess.STDOUT if (use_pipe or log_file is not None) else subprocess.DEVNULL,
 		**process_options,
 	}
-	if capture_logs:
+	if use_pipe:
 		popen_kwargs.update({"text": True, "encoding": "utf-8", "errors": "replace", "bufsize": 1})
 
 	try:
@@ -1935,6 +2072,8 @@ async def start_game(
 		)
 		_disable_windows_ecoqos(process)
 		process.wisc_sensitive_values = tuple(value for value in sensitive_values if value)
+		process.wisc_game_dir = game_dir
+		process.wisc_session_log_path = str(session_log_path) if session_log_path is not None else None
 		process.wisc_presence_player = {
 			"username": account_username,
 			"type": account_type if (settings or {}).get("enable_custom_skins", True) else "offline",

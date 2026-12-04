@@ -27,6 +27,7 @@ import minecraft_launcher_lib
 import requests
 from minecraft_launcher_lib import runtime as mc_runtime
 
+from wisc.core import net as core_net
 from wisc.core.storage import get_data_dir
 
 # Loader profiles inherit their Java requirement from the parent version JSON.
@@ -364,8 +365,9 @@ def _fetch_adoptium_asset(major: int) -> dict[str, object]:
         "vendor": "eclipse",
         **_adoptium_platform(),
     }
-    response = requests.get(
+    response = core_net.get_with_retry(
         f"{_ADOPTIUM_API}/assets/latest/{int(major)}/hotspot",
+        requester=requests.get,
         params=params,
         timeout=(5, 15),
     )
@@ -454,7 +456,15 @@ def ensure_adoptium_runtime(
             if total_size > 0:
                 set_max(total_size)
                 set_progress(0)
-            resp = requests.get(str(asset["link"]), stream=True, timeout=(10, 30))
+            resp = core_net.get_with_retry(
+                str(asset["link"]),
+                requester=requests.get,
+                gated=True,
+                cancel_event=cancel_event,
+                on_cancel=lambda: RuntimeDownloadCancelled("Java runtime download cancelled."),
+                stream=True,
+                timeout=(10, 30),
+            )
             try:
                 resp.raise_for_status()
                 digest = hashlib.sha256()
