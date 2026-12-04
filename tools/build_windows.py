@@ -121,6 +121,7 @@ def build(version: str, compiler: Path | None) -> list[Path]:
     # Import the UI-independent inventory writer from the project source.
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
+    from wisc.services.update_blocks import write_blockmap
     from wisc.services.updates import generate_manifest
     generate_manifest(app_dir, version)
 
@@ -145,6 +146,9 @@ def build(version: str, compiler: Path | None) -> list[Path]:
         if not installer.is_file():
             raise RuntimeError("Inno Setup did not produce the expected installer.")
         packages.append(installer)
+
+    blockmaps = [write_blockmap(package) for package in packages]
+    packages.extend(blockmaps)
 
     checksum_lines = []
     for package in packages:

@@ -48,7 +48,12 @@ _DOWNLOAD_LOCK = threading.Lock()
 _ACTIVE_CANCEL_EVENTS: list[threading.Event] = []
 _ACTIVE_RESPONSES: set[requests.Response] = set()
 _ORIGINAL_DOWNLOAD_FILE = None
+_ORIGINAL_GET_REQUESTS_RESPONSE_CACHE = None
 _DOWNLOAD_PATCHED = False
+_DOWNLOAD_ATTEMPTS = 3
+_DOWNLOAD_BACKOFF = 1.0
+_DOWNLOAD_RETRY_AFTER_CAP = 30.0
+_DOWNLOAD_TIMEOUT = (10, 30)
 _PATCHED_MCL_MODULES = (
 	"minecraft_launcher_lib._helper",
 	"minecraft_launcher_lib.install",
@@ -58,6 +63,7 @@ _PATCHED_MCL_MODULES = (
 	"minecraft_launcher_lib.forge",
 	"minecraft_launcher_lib.quilt",
 	"minecraft_launcher_lib.mod_loader._fabric",
+	"minecraft_launcher_lib.mod_loader._fabric_quilt_base",
 	"minecraft_launcher_lib.mod_loader._forge",
 	"minecraft_launcher_lib.mod_loader._neoforge",
 	"minecraft_launcher_lib.mod_loader._quilt",
@@ -67,6 +73,22 @@ _PATCHED_MCL_MODULES = (
 def _any_download_cancelled() -> bool:
 	with _DOWNLOAD_LOCK:
 		return any(event.is_set() for event in _ACTIVE_CANCEL_EVENTS)
+
+
+def _wait_download_retry(attempt: int, retry_after: str | None = None) -> None:
+	if attempt >= _DOWNLOAD_ATTEMPTS - 1:
+		return
+	delay = _DOWNLOAD_BACKOFF * (2 ** attempt)
+	if retry_after:
+		try:
+			delay = max(delay, min(float(retry_after), _DOWNLOAD_RETRY_AFTER_CAP))
+		except (TypeError, ValueError):
+			pass
+	deadline = time.monotonic() + delay
+	while time.monotonic() < deadline:
+		if _any_download_cancelled():
+			raise DownloadCancelled("Download cancelled.")
+		time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
 
 def abort_cancellable_downloads() -> None:
@@ -80,6 +102,49 @@ def abort_cancellable_downloads() -> None:
 			pass
 
 
+def _resilient_get_requests_response_cache(url: str) -> requests.Response:
+	cache = getattr(_mcl_helper, "_requests_response_cache", None)
+	if isinstance(cache, dict) and url in cache:
+		entry = cache[url]
+		cached_at = entry.get("datetime") if isinstance(entry, dict) else None
+		if cached_at is not None:
+			import datetime
+
+			if (datetime.datetime.now() - cached_at).total_seconds() / 3600.0 < 1.0:
+				return entry["response"]
+
+	headers = {"user-agent": _mcl_helper.get_user_agent()}
+	last_error: Exception | None = None
+	for attempt in range(_DOWNLOAD_ATTEMPTS):
+		if _any_download_cancelled():
+			raise DownloadCancelled("Download cancelled.")
+		try:
+			response = requests.get(url, headers=headers, timeout=_DOWNLOAD_TIMEOUT)
+		except requests.RequestException as error:
+			last_error = error
+			_wait_download_retry(attempt)
+			continue
+		status_code = response.status_code
+		if status_code == 200:
+			if isinstance(cache, dict):
+				import datetime
+
+				cache[url] = {"response": response, "datetime": datetime.datetime.now()}
+			return response
+		if status_code == 429 or 500 <= status_code < 600:
+			retry_after = (getattr(response, "headers", None) or {}).get("Retry-After")
+			last_error = requests.HTTPError(f"HTTP {status_code} for {url}", response=response)
+			response.close()
+			_wait_download_retry(attempt, retry_after)
+			continue
+		response.raise_for_status()
+		return response
+
+	if last_error is not None:
+		raise last_error
+	raise requests.RequestException(f"Failed to fetch {url}")
+
+
 def _cancellable_download_file(
 	url: str,
 	path: str,
@@ -90,20 +155,6 @@ def _cancellable_download_file(
 	minecraft_directory: str | os.PathLike | None = None,
 	overwrite: bool | None = False,
 ) -> bool:
-	with _DOWNLOAD_LOCK:
-		has_active = bool(_ACTIVE_CANCEL_EVENTS)
-	if not has_active and _ORIGINAL_DOWNLOAD_FILE is not None:
-		return _ORIGINAL_DOWNLOAD_FILE(
-			url,
-			path,
-			{} if callback is None else callback,
-			sha1=sha1,
-			lzma_compressed=lzma_compressed,
-			session=session,
-			minecraft_directory=minecraft_directory,
-			overwrite=overwrite,
-		)
-
 	if _any_download_cancelled():
 		raise DownloadCancelled("Download cancelled.")
 
@@ -126,66 +177,172 @@ def _cancellable_download_file(
 	if _any_download_cancelled():
 		raise DownloadCancelled("Download cancelled.")
 
-	headers = {"user-agent": _mcl_helper.get_user_agent()}
+	base_headers = {"user-agent": _mcl_helper.get_user_agent()}
 	client = requests if session is None else session
-	response = client.get(url, stream=True, headers=headers, timeout=(10, 30))
-	with _DOWNLOAD_LOCK:
-		_ACTIVE_RESPONSES.add(response)
-	try:
-		if response.status_code != 200:
-			return False
-		decompressor = lzma.LZMADecompressor() if lzma_compressed else None
-		try:
-			with open(path, "wb") as handle:
-				response.raw.decode_content = True
-				while True:
-					if _any_download_cancelled():
-						raise DownloadCancelled("Download cancelled.")
-					try:
-						chunk = response.raw.read(65536)
-					except (OSError, ValueError, AttributeError, requests.RequestException) as error:
-						if _any_download_cancelled():
-							raise DownloadCancelled("Download cancelled.") from error
-						raise
-					if _any_download_cancelled():
-						raise DownloadCancelled("Download cancelled.")
-					if not chunk:
-						break
-					if decompressor is not None:
-						data = decompressor.decompress(chunk)
-						if data:
-							handle.write(data)
-					else:
-						handle.write(chunk)
-		except Exception:
+	part_path = f"{path}.part"
+	clean_name = os.path.basename(path)
+	last_error: Exception | None = None
+
+	for attempt in range(_DOWNLOAD_ATTEMPTS):
+		if _any_download_cancelled():
+			raise DownloadCancelled("Download cancelled.")
+
+		offset = 0
+		if not lzma_compressed and not overwrite and os.path.isfile(part_path):
 			try:
-				if os.path.isfile(path):
-					os.remove(path)
+				offset = os.path.getsize(part_path)
 			except OSError:
-				pass
-			raise
-	finally:
-		with _DOWNLOAD_LOCK:
-			_ACTIVE_RESPONSES.discard(response)
+				offset = 0
+
+		req_headers = dict(base_headers)
+		if offset > 0:
+			req_headers["Range"] = f"bytes={offset}-"
+
 		try:
-			response.close()
-		except Exception:
-			pass
+			response = client.get(url, stream=True, headers=req_headers, timeout=_DOWNLOAD_TIMEOUT)
+		except requests.RequestException as error:
+			if _any_download_cancelled():
+				raise DownloadCancelled("Download cancelled.") from error
+			last_error = error
+			_wait_download_retry(attempt)
+			continue
 
-	if sha1 is not None:
-		checksum = _mcl_helper.get_sha1_hash(path)
-		if checksum != sha1:
-			raise _mcl_helper.InvalidChecksum(url, path, sha1, checksum)
+		with _DOWNLOAD_LOCK:
+			_ACTIVE_RESPONSES.add(response)
+		try:
+			status_code = response.status_code
+			resp_headers = getattr(response, "headers", None) or {}
+			if status_code == 429 or 500 <= status_code < 600:
+				last_error = requests.HTTPError(
+					f"HTTP {status_code} while downloading {clean_name}",
+					response=response,
+				)
+				_wait_download_retry(attempt, resp_headers.get("Retry-After"))
+				continue
+			if status_code == 416 and offset > 0:
+				try:
+					if os.path.isfile(part_path):
+						os.remove(part_path)
+				except OSError:
+					pass
+				last_error = requests.HTTPError(
+					f"HTTP 416 while resuming {clean_name}",
+					response=response,
+				)
+				_wait_download_retry(attempt)
+				continue
+			if status_code not in (200, 206):
+				raise requests.HTTPError(
+					f"HTTP {status_code} while downloading {clean_name}",
+					response=response,
+				)
 
-	return True
+			if status_code == 206:
+				match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+|\*)", resp_headers.get("Content-Range", ""))
+				if not match or int(match[1]) != offset:
+					try:
+						if os.path.isfile(part_path):
+							os.remove(part_path)
+					except OSError:
+						pass
+					last_error = ValueError(f"Invalid download range for {clean_name}")
+					_wait_download_retry(attempt)
+					continue
+
+			decompressor = lzma.LZMADecompressor() if lzma_compressed else None
+			mode = "ab" if status_code == 206 else "wb"
+			try:
+				with open(part_path, mode) as handle:
+					response.raw.decode_content = True
+					while True:
+						if _any_download_cancelled():
+							raise DownloadCancelled("Download cancelled.")
+						try:
+							chunk = response.raw.read(65536)
+						except (OSError, ValueError, AttributeError, requests.RequestException) as error:
+							if _any_download_cancelled():
+								raise DownloadCancelled("Download cancelled.") from error
+							raise
+						if _any_download_cancelled():
+							raise DownloadCancelled("Download cancelled.")
+						if not chunk:
+							break
+						if decompressor is not None:
+							data = decompressor.decompress(chunk)
+							if data:
+								handle.write(data)
+						else:
+							handle.write(chunk)
+				if decompressor is not None:
+					tail = decompressor.flush()
+					if tail:
+						with open(part_path, "ab") as handle:
+							handle.write(tail)
+			except DownloadCancelled:
+				for cleanup in (part_path, path):
+					try:
+						if os.path.isfile(cleanup):
+							os.remove(cleanup)
+					except OSError:
+						pass
+				raise
+			except (OSError, ValueError, lzma.LZMAError, requests.RequestException) as error:
+				if _any_download_cancelled():
+					for cleanup in (part_path, path):
+						try:
+							if os.path.isfile(cleanup):
+								os.remove(cleanup)
+						except OSError:
+							pass
+					raise DownloadCancelled("Download cancelled.") from error
+				if lzma_compressed:
+					try:
+						if os.path.isfile(part_path):
+							os.remove(part_path)
+					except OSError:
+						pass
+				last_error = error
+				_wait_download_retry(attempt)
+				continue
+		finally:
+			with _DOWNLOAD_LOCK:
+				_ACTIVE_RESPONSES.discard(response)
+			try:
+				response.close()
+			except Exception:
+				pass
+
+		if sha1 is not None:
+			checksum = _mcl_helper.get_sha1_hash(part_path)
+			if checksum != sha1:
+				try:
+					os.remove(part_path)
+				except OSError:
+					pass
+				last_error = _mcl_helper.InvalidChecksum(url, path, sha1, checksum)
+				_wait_download_retry(attempt)
+				continue
+
+		os.replace(part_path, path)
+		return True
+
+	try:
+		if os.path.isfile(part_path):
+			os.remove(part_path)
+	except OSError:
+		pass
+	if last_error is not None:
+		raise last_error
+	raise requests.RequestException(f"Failed to download {clean_name}")
 
 
 def _ensure_cancellable_download_patch() -> None:
-	global _ORIGINAL_DOWNLOAD_FILE, _DOWNLOAD_PATCHED
+	global _ORIGINAL_DOWNLOAD_FILE, _ORIGINAL_GET_REQUESTS_RESPONSE_CACHE, _DOWNLOAD_PATCHED
 	with _DOWNLOAD_LOCK:
 		if _DOWNLOAD_PATCHED:
 			return
 		_ORIGINAL_DOWNLOAD_FILE = _mcl_helper.download_file
+		_ORIGINAL_GET_REQUESTS_RESPONSE_CACHE = getattr(_mcl_helper, "get_requests_response_cache", None)
 		for module_name in _PATCHED_MCL_MODULES:
 			try:
 				module = importlib.import_module(module_name)
@@ -193,16 +350,18 @@ def _ensure_cancellable_download_patch() -> None:
 				continue
 			if hasattr(module, "download_file"):
 				setattr(module, "download_file", _cancellable_download_file)
+			if hasattr(module, "get_requests_response_cache"):
+				setattr(module, "get_requests_response_cache", _resilient_get_requests_response_cache)
 		_DOWNLOAD_PATCHED = True
 
 
 @contextlib.contextmanager
 def cancellable_downloads(cancel_event: threading.Event | None):
 	"""Track a cancellation event so in-flight minecraft_launcher_lib downloads abort promptly."""
+	_ensure_cancellable_download_patch()
 	if cancel_event is None:
 		yield
 		return
-	_ensure_cancellable_download_patch()
 	with _DOWNLOAD_LOCK:
 		_ACTIVE_CANCEL_EVENTS.append(cancel_event)
 	try:
@@ -1378,8 +1537,9 @@ def resolve_java_executable(
 ) -> str | None:
 	"""Pick or install the Java runtime for this profile.
 
-	Returns an executable to force, or None so the launcher library uses the
-	managed runtime it resolves from the version's Java component.
+	Always returns a concrete executable path when a compatible runtime is
+	available so launch and installer steps never fall back to a bare ``java``
+	command that fails with WinError 2 on systems without Java on PATH.
 	"""
 	manual = str((settings or {}).get("java_path", "")).strip()
 	component, major = java_runtimes.runtime_for_version(str(target.get("version_id") or ""), minecraft_dir)
@@ -1388,6 +1548,11 @@ def resolve_java_executable(
 		if minecraft_version:
 			component, major = java_runtimes.runtime_for_version(minecraft_version, minecraft_dir)
 	if manual:
+		if not Path(manual).is_file():
+			raise FileNotFoundError(
+				f"The selected Java executable does not exist: {manual}. "
+				"Choose Use Automatic in Options > Java, or select a valid Java installation."
+			)
 		selected_major = java_runtimes.java_major(manual)
 		allow_newer = bool((settings or {}).get("allow_newer_java", False))
 		if major and selected_major:
@@ -1399,9 +1564,21 @@ def resolve_java_executable(
 				)
 		return manual
 	if not component:
-		return None
-	if java_runtimes.runtime_executable(component, minecraft_dir):
-		return None
+		candidates = detect_java_installations(minecraft_dir)
+		if major:
+			for candidate in candidates:
+				if java_runtimes.java_major(candidate) == major:
+					return candidate
+		elif candidates:
+			return candidates[0]
+		needed = f"Java {major}" if major else "Java"
+		raise RuntimeError(
+			f"{needed} is required for this version and was not found. "
+			f"Install {needed} and select it in Options > Java."
+		)
+	existing = java_runtimes.runtime_executable(component, minecraft_dir)
+	if existing:
+		return existing
 	status = (callback or {}).get("setStatus", lambda *_: None)
 	if online_available:
 		status(f"Downloading Java {major}...")
@@ -1419,7 +1596,7 @@ def resolve_java_executable(
 				f"Java {major} could not be installed for this version. "
 				f"Install Java {major} and select it in Options > Java."
 			)
-		return None
+		return installed
 	for candidate in detect_java_installations(minecraft_dir):
 		if java_runtimes.java_major(candidate) == major:
 			return candidate
@@ -1491,6 +1668,26 @@ async def start_game(
 
 			await asyncio.to_thread(_install_vanilla)
 		else:
+			with cancellable_downloads(cancel_event):
+				installer_java = await asyncio.to_thread(
+					resolve_java_executable,
+					{
+						"version_id": target["minecraft_version"],
+						"minecraft_version": target["minecraft_version"],
+					},
+					minecraft_directory,
+					settings,
+					install_callback,
+					cancel_event,
+					online_available,
+				)
+			if os.name == "nt" and installer_java:
+				java_exe = Path(installer_java)
+				if java_exe.name.lower() == "javaw.exe":
+					console_java = java_exe.with_name("java.exe")
+					if console_java.is_file():
+						installer_java = str(console_java)
+
 			def _install_modded():
 				with cancellable_downloads(cancel_event):
 					return get_mod_loader(target["loader"]).install(
@@ -1498,6 +1695,7 @@ async def start_game(
 						minecraft_directory,
 						loader_version=target["loader_version"],
 						callback=install_callback,
+						java=installer_java,
 					)
 
 			installed_version_id = await asyncio.to_thread(_install_modded)

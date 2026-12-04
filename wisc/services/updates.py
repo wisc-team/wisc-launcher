@@ -26,6 +26,7 @@ import uuid
 import zipfile
 
 from wisc.core.paths import application_root
+from wisc.services import update_blocks
 
 
 REPOSITORY = "wisc-team/wisc-launcher"
@@ -404,6 +405,10 @@ class Release:
     package_size: int
     checksum_id: int
     checksum_url: str
+    blockmap_name: str = ""
+    blockmap_id: int = 0
+    blockmap_url: str = ""
+    blockmap_size: int = 0
 
 
 def parse_release(document: dict, mode: str) -> Release:
@@ -440,9 +445,27 @@ def parse_release(document: dict, mode: str) -> Release:
     package, checksums = asset(filename), asset("SHA256SUMS.txt")
     if not isinstance(document.get("id"), int):
         raise UpdateError("The release identity is invalid.")
+    blockmap_kwargs = {}
+    bm_name = f"{filename}.blockmap.json"
+    bm_matches = [item for item in assets if isinstance(item, dict) and item.get("name") == bm_name]
+    if len(bm_matches) == 1 and bm_matches[0].get("state", "uploaded") == "uploaded":
+        bm = bm_matches[0]
+        if (isinstance(bm.get("id"), int) and isinstance(bm.get("size"), int)
+                and 0 < bm["size"] <= update_blocks.MAX_MAP):
+            try:
+                trusted_url(bm.get("browser_download_url", ""))
+                blockmap_kwargs = {
+                    "blockmap_name": bm_name,
+                    "blockmap_id": bm["id"],
+                    "blockmap_url": bm["browser_download_url"],
+                    "blockmap_size": bm["size"],
+                }
+            except UpdateError:
+                pass
     return Release(version, document["id"], trusted_url(document.get("html_url", "")),
                    clean_release_notes(str(document.get("body") or ""))[:100000], filename, package["id"],
-                   package["browser_download_url"], package["size"], checksums["id"], checksums["browser_download_url"])
+                   package["browser_download_url"], package["size"], checksums["id"], checksums["browser_download_url"],
+                   **blockmap_kwargs)
 
 
 def clean_release_notes(text: str) -> str:
@@ -613,11 +636,13 @@ class UpdateService:
     def can_apply(self) -> bool:
         return self.packaged and self.mode in ("installed", "portable", "appimage", "deb") and (self.root / updater_filename()).is_file()
 
-    def _response(self, url: str, *, etag: str = "", api: bool = False):
+    def _response(self, url: str, *, etag: str = "", api: bool = False, extra_headers: dict[str, str] | None = None):
         trusted_url(url, api=api)
         headers = {"User-Agent": f"Wisc-Updater/{version_label()}", "Accept": "application/vnd.github+json" if api else "application/octet-stream"}
         if etag:
             headers["If-None-Match"] = etag
+        if extra_headers:
+            headers.update(extra_headers)
         response = build_opener(_ReleaseRedirect(api=api)).open(Request(url, headers=headers), timeout=10)
         trusted_url(response.geturl(), api=api)
         return response
@@ -681,14 +706,139 @@ class UpdateService:
         if not isinstance(document, dict):
             raise UpdateError("The release response is invalid.")
         current = parse_release(document, self.mode)
-        if (current.release_id, current.version, current.package_id, current.package_size, current.checksum_id) != (
-                release.release_id, release.version, release.package_id, release.package_size, release.checksum_id):
+        if (current.release_id, current.version, current.package_id, current.package_size, current.checksum_id,
+                current.blockmap_id) != (
+                release.release_id, release.version, release.package_id, release.package_size, release.checksum_id,
+                release.blockmap_id):
             raise UpdateError("The release changed while downloading. Check for updates and try again.")
 
     def snooze(self, version: str) -> None:
         state = read_json(self.state_path)
         state.update(snoozed_version=version, snoozed_until=time.time() + 24 * 60 * 60)
         atomic_json(self.state_path, state)
+
+    def _baseline_path(self) -> Path:
+        return self.cache / "installations" / self.installation_id / f"baseline-{self.mode}.pkg"
+
+    def _baseline_candidates(self) -> list[Path]:
+        if self.mode == "appimage" and self.appimage is not None:
+            return [self.appimage]
+        candidates = [self._baseline_path()]
+        ops_dir = self.cache / "operations"
+        if ops_dir.is_dir():
+            for op in sorted(ops_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)[:4]:
+                handoff = read_json(op / "handoff.json")
+                pkg = handoff.get("package")
+                if isinstance(pkg, str) and pkg and handoff.get("mode") == self.mode:
+                    candidates.append(Path(pkg))
+        return candidates
+
+    def _save_baseline(self, package: Path) -> None:
+        if self.mode == "appimage":
+            return
+        target = self._baseline_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            try:
+                os.link(package, temp)
+            except OSError:
+                shutil.copy2(package, temp)
+            os.replace(temp, target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _download_blockmap(
+        self,
+        release: Release,
+        sums_text: str,
+        expected_package_hash: str,
+        partial: Path,
+        deadline: float,
+        progress,
+    ) -> bool:
+        if not release.blockmap_url or not release.blockmap_name:
+            return False
+        baseline = next(
+            (p for p in self._baseline_candidates()
+             if p.is_file() and not p.is_symlink() and 1024 <= p.stat().st_size <= MAX_PACKAGE_SIZE),
+            None,
+        )
+        if baseline is None:
+            return False
+        expected_map_hash = checksum_for(sums_text, release.blockmap_name)
+        with self._response(release.blockmap_url) as response:
+            body = response.read(update_blocks.MAX_MAP + 1)
+        if len(body) != release.blockmap_size or len(body) > update_blocks.MAX_MAP:
+            return False
+        if hashlib.sha256(body).hexdigest() != expected_map_hash:
+            raise UpdateError("The block map failed its integrity check. Download it again.")
+        blocks = update_blocks.parse(body, release.package_size, expected_package_hash)
+
+        def check_cancel():
+            if self.cancel.is_set():
+                raise UpdateCancelled("Update download cancelled.")
+            if time.monotonic() > deadline:
+                raise UpdateError("The download took too long. Try again.")
+
+        path_info = baseline.lstat()
+        with baseline.open("rb") as source:
+            fd_info = os.fstat(source.fileno())
+            if (path_info.st_size, path_info.st_mtime_ns) != (fd_info.st_size, fd_info.st_mtime_ns):
+                return False
+            local = update_blocks.index(source, check=check_cancel)
+            if (update_blocks.file_identity(fd_info) != update_blocks.file_identity(os.fstat(source.fileno()))
+                    or update_blocks.file_identity(path_info) != update_blocks.file_identity(baseline.lstat())):
+                return False
+            missing = update_blocks.ranges(blocks, local)
+            needed = sum(end - start + 1 for start, end in missing)
+            if len(missing) > 64 or needed + release.blockmap_size >= release.package_size * 0.9:
+                return False
+            with partial.open("xb") as output:
+                output.truncate(release.package_size)
+                for block in blocks:
+                    check_cancel()
+                    offset = local.get((block.size, block.sha256))
+                    if offset is None:
+                        continue
+                    source.seek(offset)
+                    data = source.read(block.size)
+                    if len(data) != block.size or hashlib.sha256(data).hexdigest() != block.sha256:
+                        return False
+                    output.seek(block.offset)
+                    output.write(data)
+                received = 0
+                total_needed = max(1, needed)
+                if not missing:
+                    progress(1, 1)
+                for start, end in missing:
+                    check_cancel()
+                    length = end - start + 1
+                    with self._response(
+                        release.package_url,
+                        extra_headers={"Range": f"bytes={start}-{end}"},
+                    ) as response:
+                        if (getattr(response, "status", None) != 206
+                                or response.headers.get("Content-Range") != f"bytes {start}-{end}/{release.package_size}"):
+                            return False
+                        output.seek(start)
+                        count = 0
+                        while count < length:
+                            check_cancel()
+                            chunk = response.read(min(128 * 1024, length - count))
+                            if not chunk:
+                                break
+                            output.write(chunk)
+                            count += len(chunk)
+                            received += len(chunk)
+                            progress(min(received, total_needed), total_needed)
+                        if count != length:
+                            return False
+                output.flush()
+                os.fsync(output.fileno())
+        if partial.stat().st_size != release.package_size or file_hash(partial) != expected_package_hash:
+            return False
+        return True
 
     def download(self, release: Release, progress) -> Path | None:
         if self.mock:
@@ -718,27 +868,41 @@ class UpdateService:
             if shutil.disk_usage(operation).free < release.package_size + 32 * 1024 * 1024:
                 raise UpdateError("There is not enough space to download the update.")
             partial = operation / "package.part"
-            completed = 0
             deadline = time.monotonic() + 30 * 60
-            with self._response(release.package_url) as response, partial.open("xb") as stream:
-                while True:
-                    if self.cancel.is_set():
-                        raise UpdateCancelled("Update download cancelled.")
-                    if time.monotonic() > deadline:
-                        raise UpdateError("The download took too long. Try again.")
-                    block = response.read(128 * 1024)
-                    if not block:
-                        break
-                    completed += len(block)
-                    if completed > release.package_size:
-                        raise UpdateError("The downloaded package size is invalid.")
-                    stream.write(block)
-                    progress(completed, release.package_size)
-            if completed != release.package_size or file_hash(partial) != expected:
-                raise UpdateError("The update failed its integrity check. Download it again.")
+            used_blockmap = False
+            if release.blockmap_url:
+                try:
+                    used_blockmap = self._download_blockmap(
+                        release, content.decode("utf-8-sig"), expected, partial, deadline, progress,
+                    )
+                except (UpdateCancelled, UpdateError):
+                    raise
+                except (OSError, ValueError):
+                    used_blockmap = False
+                if not used_blockmap:
+                    partial.unlink(missing_ok=True)
+            if not used_blockmap:
+                completed = 0
+                with self._response(release.package_url) as response, partial.open("xb") as stream:
+                    while True:
+                        if self.cancel.is_set():
+                            raise UpdateCancelled("Update download cancelled.")
+                        if time.monotonic() > deadline:
+                            raise UpdateError("The download took too long. Try again.")
+                        block = response.read(128 * 1024)
+                        if not block:
+                            break
+                        completed += len(block)
+                        if completed > release.package_size:
+                            raise UpdateError("The downloaded package size is invalid.")
+                        stream.write(block)
+                        progress(completed, release.package_size)
+                if completed != release.package_size or file_hash(partial) != expected:
+                    raise UpdateError("The update failed its integrity check. Download it again.")
             self._verify_release_identity(release)
             package = operation / release.package_name
             partial.rename(package)
+            self._save_baseline(package)
             old_manifest = load_manifest(self.root)
             if old_manifest["version"] != read_version(self.root):
                 raise UpdateError("The installed bundle inventory does not match VERSION.")

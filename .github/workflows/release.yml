@@ -103,6 +103,7 @@ jobs:
           path: |
             dist/*.zip
             dist/*-setup.exe
+            dist/*.blockmap.json
             dist/SHA256SUMS.txt
             dist/wisc-home.png
             dist/release-notes.md
@@ -164,6 +165,7 @@ jobs:
             dist/*.tar.gz
             dist/*.AppImage
             dist/*.deb
+            dist/*.blockmap.json
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 14
@@ -239,9 +241,9 @@ jobs:
         run: |
           set -euo pipefail
           mv dist/windows/* dist/
-          mv dist/linux/*.tar.gz dist/linux/*.AppImage dist/linux/*.deb dist/
+          mv dist/linux/*.tar.gz dist/linux/*.AppImage dist/linux/*.deb dist/linux/*.blockmap.json dist/
           # Recompute combined SHA256SUMS.txt from all release archives.
-          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage *.deb > SHA256SUMS.txt)
+          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage *.deb *.blockmap.json > SHA256SUMS.txt)
           rm -rf dist/windows dist/linux
 
       - name: Verify remote release tag

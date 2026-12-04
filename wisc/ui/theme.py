@@ -178,14 +178,18 @@ def _font_template(base: str, size: int, bold: bool, pixel: bool, family: str | 
     if not target_family:
         font.fromString(base)
     font.setPixelSize(size)
-    font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    if target_family == DISPLAY_FONT_FAMILY:
+        font.setWeight(QFont.Weight.Normal)
+        font.setVariableAxis(font.Tag(b"wght"), 600.0 if bold else 400.0)
+    else:
+        font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
     return font
 
 
 def display_brand_font(size: int = 18) -> QFont:
     """Clash Display Medium font used for Wisc branding and Play CTA."""
     font = ui_font(size, family=DISPLAY_FONT_FAMILY)
-    font.setWeight(QFont.Weight.Medium)
+    font.setWeight(QFont.Weight.Normal)
     font.setVariableAxis(font.Tag(b"wght"), 500.0)
     font.setLetterSpacing(font.SpacingType.PercentageSpacing, 97.5)
     return font

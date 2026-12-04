@@ -255,6 +255,7 @@ def build(version: str, appimagetool: Path | None) -> list[Path]:
     shutil.copy2(updater, updater_dst)
     os.chmod(updater_dst, 0o755)
 
+    from wisc.services.update_blocks import write_blockmap
     from wisc.services.updates import generate_manifest
     generate_manifest(app_dir, version)
 
@@ -281,6 +282,9 @@ def build(version: str, appimagetool: Path | None) -> list[Path]:
         packages.append(appimage_path)
 
         packages.append(build_deb(app_dir, version, icon, work_dir, output_dir))
+
+    blockmaps = [write_blockmap(package) for package in packages]
+    packages.extend(blockmaps)
 
     checksum_lines = []
     for package in packages:
