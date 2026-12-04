@@ -553,6 +553,43 @@ class PackInstaller:
             raise ValueError("The pack's exact Minecraft and loader versions could not be resolved.")
         return record
 
+    def _cache_pack_icon(self, icon_url: str, profile_id: str) -> str:
+        """Download a modpack icon locally so it works as a profile logo."""
+        if not isinstance(icon_url, str) or not icon_url.startswith(("http://", "https://")):
+            return ""
+        try:
+            with self.client._session().get(
+                icon_url,
+                headers={"User-Agent": "Wisc (Minecraft Java content manager)"},
+                stream=True,
+                timeout=(4, 10),
+            ) as response:
+                response.raise_for_status()
+                chunks = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    if not chunk:
+                        continue
+                    chunks.extend(chunk)
+                    if len(chunks) > 5 * 1024 * 1024:
+                        return ""
+            data = bytes(chunks)
+            if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                ext = ".png"
+            elif data.startswith(b"\xff\xd8\xff"):
+                ext = ".jpg"
+            elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                ext = ".webp"
+            else:
+                return ""
+            icons_dir = launcher_data_dir(self.minecraft_directory) / "pack-icons"
+            icons_dir.mkdir(parents=True, exist_ok=True)
+            safe_id = re.sub(r"[^a-zA-Z0-9_.-]+", "_", profile_id)
+            dest = icons_dir / f"{safe_id}{ext}"
+            dest.write_bytes(data)
+            return str(dest)
+        except Exception:
+            return ""
+
     def install(self, plan: PackPlan, *, name: str = "", folder_name: str = "", optional_paths: tuple[str, ...] = (),
                 progress: Callable = lambda message: None, cancel_event: threading.Event | None = None,
                 can_commit: Callable[[], bool] = lambda: True) -> dict:
@@ -566,6 +603,9 @@ class PackInstaller:
             f"{len(files)} file(s))"
         )
         profile = self._profile(plan, name)
+        icon_url = profile.get("icon", "")
+        if isinstance(icon_url, str) and icon_url.startswith(("http://", "https://")):
+            profile["icon"] = self._cache_pack_icon(icon_url, profile["id"])
         profile_creation.new_instance_directory(self.minecraft_directory, folder_name, name, self.storage.load_installations())
         if (plan.archive.is_symlink() or not plan.archive.is_file()
                 or _sha512(plan.archive, cancel_event) != plan.archive_sha512):

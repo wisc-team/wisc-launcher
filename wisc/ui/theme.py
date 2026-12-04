@@ -26,6 +26,7 @@ SWITCH_TRACK = "#454C40"
 SURFACE_COLORREF = int.from_bytes(bytes.fromhex(SURFACE[1:]), "little")  # Windows 0x00BBGGRR.
 
 PIXEL_FONT_FAMILY = "Pixelify Sans"
+DISPLAY_FONT_FAMILY = "Clash Display Variable"
 WINDOWS_FONT_FAMILY = "Segoe UI"
 FONT_SMALL = 11
 FONT_DETAIL = 12
@@ -166,17 +167,27 @@ def install_focus_cues() -> FocusCues:
     return cues
 
 
-def ui_font(size: int, *, bold: bool = False, pixel: bool = False) -> QFont:
-    return QFont(_font_template(QApplication.font().toString(), size, bold, pixel))
+def ui_font(size: int, *, bold: bool = False, pixel: bool = False, family: str | None = None) -> QFont:
+    return QFont(_font_template(QApplication.font().toString(), size, bold, pixel, family))
 
 
 @lru_cache(maxsize=64)
-def _font_template(base: str, size: int, bold: bool, pixel: bool) -> QFont:
-    font = QFont(PIXEL_FONT_FAMILY) if pixel else QFont()
-    if not pixel:
+def _font_template(base: str, size: int, bold: bool, pixel: bool, family: str | None) -> QFont:
+    target_family = PIXEL_FONT_FAMILY if pixel else family
+    font = QFont(target_family) if target_family else QFont()
+    if not target_family:
         font.fromString(base)
     font.setPixelSize(size)
     font.setWeight(QFont.Weight.DemiBold if bold else QFont.Weight.Normal)
+    return font
+
+
+def display_brand_font(size: int = 18) -> QFont:
+    """Clash Display Medium font used for Wisc branding and Play CTA."""
+    font = ui_font(size, family=DISPLAY_FONT_FAMILY)
+    font.setWeight(QFont.Weight.Medium)
+    font.setVariableAxis(font.Tag(b"wght"), 500.0)
+    font.setLetterSpacing(font.SpacingType.PercentageSpacing, 97.5)
     return font
 
 

@@ -108,7 +108,7 @@ class HomePage(QWidget):
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(10)
         self.title = ElidedLabel()
-        self.title.setFont(ui_font(theme.FONT_HERO, bold=True))
+        self.title.setFont(ui_font(theme.FONT_HERO, bold=True, family=theme.DISPLAY_FONT_FAMILY))
         self.title.setFixedHeight(52)
         self._apply_text_glow(self.title, blur=14.0, alpha=120)
         title_row.addWidget(self.title, 100)
@@ -139,6 +139,7 @@ class HomePage(QWidget):
         pill_h = theme.PRIMARY_BUTTON_HEIGHT + 6
         self.play_button = QPushButton()
         self.play_button.setObjectName("launch")
+        self.play_button.setFont(theme.display_brand_font(15))
         self.play_button.setFixedWidth(theme.LAUNCH_BUTTON_WIDTH + 20)
         self.play_button.setFixedHeight(pill_h)
         self.play_button.setIconSize(QSize(18, 18))
