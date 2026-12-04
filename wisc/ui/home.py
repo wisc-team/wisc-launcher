@@ -18,7 +18,7 @@ from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
 from wisc.ui.components import (
     ElidedLabel, GlassButton,
-    artwork_image, asset_icon, played_ago,
+    artwork_image, asset_icon, draw_edge_glow, played_ago,
 )
 from wisc.ui.images import ContentImages
 from wisc.ui.theme import ui_font
@@ -71,7 +71,7 @@ class HomePage(QWidget):
         self._notice.timeout.connect(self._restore_status)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(32, 24, 32, 32)
+        layout.setContentsMargins(32, 24, 32, 50)
         layout.setSpacing(0)
 
         account_row = QHBoxLayout()
@@ -493,35 +493,6 @@ class HomePage(QWidget):
         effect.setColor(QColor(0, 0, 0, alpha))
         widget.setGraphicsEffect(effect)
 
-    @staticmethod
-    def _draw_edge_glow(
-        painter: QPainter,
-        rect: QRectF,
-        *,
-        radius: float = 10.0,
-        spread: float = 10.0,
-        y_offset: float = 0.0,
-        max_alpha: int = 44,
-        steps: int = 7,
-    ) -> None:
-        """Draw a tight dark outer glow that hugs the element's rounded edges and corners."""
-        painter.setPen(Qt.PenStyle.NoPen)
-        base = rect.translated(0.0, y_offset)
-        for i in range(steps, 0, -1):
-            t = i / float(steps)
-            expand = spread * t
-            alpha = int(round(max_alpha * ((1.0 - t) ** 1.6 + 0.12)))
-            if alpha <= 0:
-                continue
-            path = QPainterPath()
-            path.addRoundedRect(
-                base.adjusted(-expand, -expand, expand, expand),
-                radius + expand,
-                radius + expand,
-            )
-            painter.setBrush(QColor(0, 0, 0, min(255, alpha)))
-            painter.drawPath(path)
-
     def _ensure_shadow_cache(self) -> QImage | None:
         w, h = self.width(), self.height()
         if w <= 0 or h <= 0:
@@ -561,13 +532,13 @@ class HomePage(QWidget):
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if account_rect is not None:
-            self._draw_edge_glow(p, QRectF(account_rect), radius=10.0, spread=9.0, y_offset=0.0, max_alpha=26)
+            draw_edge_glow(p, QRectF(account_rect), radius=10.0, spread=9.0, y_offset=0.0, max_alpha=26)
         if icon_rect is not None:
-            self._draw_edge_glow(p, QRectF(icon_rect), radius=12.0, spread=11.0, y_offset=0.0, max_alpha=32)
+            draw_edge_glow(p, QRectF(icon_rect), radius=12.0, spread=11.0, y_offset=0.0, max_alpha=32)
         if switch_rect is not None:
-            self._draw_edge_glow(p, QRectF(switch_rect), radius=10.0, spread=8.0, y_offset=0.0, max_alpha=24)
+            draw_edge_glow(p, QRectF(switch_rect), radius=10.0, spread=8.0, y_offset=0.0, max_alpha=24)
         if actions_rect is not None:
-            self._draw_edge_glow(p, QRectF(actions_rect), radius=10.0, spread=11.0, y_offset=0.0, max_alpha=30)
+            draw_edge_glow(p, QRectF(actions_rect), radius=10.0, spread=11.0, y_offset=0.0, max_alpha=30)
         p.end()
 
         self._shadow_cache = img

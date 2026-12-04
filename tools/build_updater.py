@@ -27,6 +27,7 @@ def build_updater(output: Path | None = None) -> Path:
             "/warnaserror+", f"/out:{output}",
             f"/win32icon:{ROOT / '.assets' / 'icons' / 'wisc.ico'}",
             f"/win32manifest:{ROOT / 'tools' / 'updater' / 'app.manifest'}",
+            f"/resource:{ROOT / '.assets' / 'icons' / 'wisc_mark.png'},wisc_mark.png",
             "/reference:System.dll", "/reference:System.Core.dll", "/reference:System.Drawing.dll",
             "/reference:System.Windows.Forms.dll", "/reference:System.Web.Extensions.dll",
             str(ROOT / "tools" / "updater" / "Program.cs"),

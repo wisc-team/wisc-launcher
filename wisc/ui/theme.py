@@ -101,7 +101,7 @@ ACCOUNT_BADGE_STYLESHEET = (
 )
 AVATAR_STYLESHEET = f"background: rgba(255, 255, 255, 10); border-radius: {RADIUS_BUTTON}px;"
 DROPDOWN_STYLESHEET = """
-            QListView { background: transparent; border: 0; padding: 0; outline: 0; }
+            QListView, QListView > QWidget { background: transparent; border: 0; padding: 0; outline: 0; }
             QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
             QScrollBar::handle:vertical { background: rgba(241, 245, 236, 65); border-radius: 3px; min-height: 24px; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
@@ -283,16 +283,19 @@ def stylesheet(colors: dict[str, str]) -> str:
         QToolButton#cardActions {{ background: rgba(11, 13, 10, 170); padding: 0; border-radius: {RADIUS_FIELD}px; }}
         QToolButton#cardActions::menu-indicator {{ image: none; }}
         QMenu {{ background: transparent; border: 0; padding: 6px; }}
-        QMenu::item {{ padding: 8px 18px; border-radius: {RADIUS_FIELD}px; }}
+        QMenu::item {{ padding: 7px 14px; border-radius: {RADIUS_FIELD}px; }}
+        QMenu::icon {{ padding-left: 8px; }}
         QMenu::item:selected {{ background: {selection_fill}; }}
-        QProgressBar {{ background: rgba(255, 255, 255, 12); border: 0; border-radius: 3px; }}
-        QProgressBar::chunk {{ background: {accent}; border-radius: 3px; }}
+        QProgressBar {{ background: rgba(255, 255, 255, 12); border: 0; border-radius: 6px; color: {TEXT}; text-align: center; }}
+        QProgressBar::chunk {{ background: {accent}; border-radius: 6px; }}
+        QProgressBar[thin="true"] {{ border-radius: 3px; }}
+        QProgressBar[thin="true"]::chunk {{ border-radius: 3px; }}
         QSlider::groove:horizontal {{ background: rgba(255, 255, 255, 22); height: 6px; border-radius: 3px; }}
         QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 3px; }}
         QSlider::handle:horizontal {{
             background: {accent}; width: 16px; height: 16px; margin: -5px 0; border-radius: 8px;
         }}
         QSlider::handle:horizontal:hover {{ background: {colors['btn_primary_hover']}; }}
-        QLabel[progressStatus="true"] {{ color: #FFFFFF; }}
+        QLabel[progressStatus="true"] {{ color: {MUTED}; }}
         QToolTip {{ background: #171C14; color: {TEXT}; border: 0; padding: 8px; }}
     """

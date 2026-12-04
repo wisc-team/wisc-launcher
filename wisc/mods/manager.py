@@ -1992,6 +1992,9 @@ class ModManager:
             if any(path.name.casefold() == target_name.casefold() for path in self.mods_directory.iterdir()):
                 raise FileExistsError("Both enabled and disabled copies exist. Remove the duplicate first.")
             source.rename(target)
+            from wisc.services.launcher import append_launcher_log
+
+            append_launcher_log(f"[Mods] {'Enabled' if enabled else 'Disabled'} {target_name} in {self.game_directory}")
 
     def describe_mod(self, filename: str) -> dict:
         with self._lock:
@@ -2008,6 +2011,9 @@ class ModManager:
             trash = self.data_directory / "mod-trash" / uuid.uuid4().hex
             trash.mkdir(parents=True)
             source.rename(trash / filename)
+            from wisc.services.launcher import append_launcher_log
+
+            append_launcher_log(f"[Mods] Removed {filename} from {self.game_directory}")
             return trash.name
 
     def restore(self, token: str) -> None:
@@ -2610,6 +2616,12 @@ class ModManager:
     def install(self, client: ModrinthClient, plan: InstallPlan, progress: Callable[[str], None] = lambda message: None, *, can_commit: Callable[[], bool] = lambda: True) -> int:
         if not plan.versions:
             return 0
+        from wisc.services.launcher import append_launcher_log
+
+        append_launcher_log(
+            f"[Mods] Installing {len(plan.versions)} mod(s) for {plan.loader or 'Vanilla'} "
+            f"{plan.minecraft_version} into {self.game_directory}"
+        )
         self._check_pack_replacements(plan)
         self._check_runtime_snapshot(plan)
         with self._lock:
@@ -2680,4 +2692,5 @@ class ModManager:
                 progress("Installing mods...")
                 self._commit(files, index, replacements=plan.replacements)
                 self._remember_identities(downloaded_identities)
+        append_launcher_log(f"[Mods] Installed {len(files)} mod(s) into {self.game_directory}")
         return len(files)

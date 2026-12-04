@@ -753,17 +753,6 @@ class UpdateService:
             shutil.copy2(self.root / helper_name, operation / helper_name)
             if os.name != "nt":
                 os.chmod(operation / helper_name, 0o755)
-            for font_name in ("ClashDisplay-Variable.ttf", "Outfit-Variable.ttf"):
-                for font in (self.root / "_internal" / ".assets" / "fonts" / font_name,
-                             self.root / ".assets" / "fonts" / font_name):
-                    if font.is_file():
-                        shutil.copy2(font, operation / font_name)
-                        break
-            for mark in (self.root / "_internal" / ".assets" / "icons" / "wisc_mark.png",
-                         self.root / ".assets" / "icons" / "wisc_mark.png"):
-                if mark.is_file():
-                    shutil.copy2(mark, operation / "wisc_mark.png")
-                    break
             handoff = {"schema": 1, "operation_id": operation.name, "nonce": uuid.uuid4().hex,
                        "app_dir": str(self.target), "appimage": str(self.appimage or ""),
                        "mode": self.mode, "scope": self.scope,

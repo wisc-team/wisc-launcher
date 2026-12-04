@@ -84,6 +84,9 @@ class ContentPackManager:
             raise ValueError("Choose a pack version compatible with this profile.")
         file = {**primary_content_file(version), "content_type": self.kind}
         filename = safe_archive_name(file.get("filename"), ("zip",))
+        from wisc.services.launcher import append_launcher_log
+
+        append_launcher_log(f"[Content] Installing {self.kind} '{filename}' for {minecraft_version} into {self.game_directory}")
         with self._lock:
             self._check_directory()
             self.data_directory.mkdir(parents=True, exist_ok=True)

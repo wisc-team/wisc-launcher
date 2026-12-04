@@ -12,6 +12,7 @@ import shlex
 import subprocess
 import threading
 import time
+import traceback
 import uuid
 from pathlib import Path
 
@@ -317,6 +318,43 @@ _installed_versions_cache: list[dict[str, str]] | None = None
 def invalidate_installed_versions_cache():
 	global _installed_versions_cache
 	_installed_versions_cache = None
+
+
+_log_listener = None
+_log_listener_lock = threading.Lock()
+
+
+def set_log_listener(listener) -> None:
+	"""Register a callback invoked with each formatted launcher log line."""
+	global _log_listener
+	with _log_listener_lock:
+		_log_listener = listener
+
+
+def append_launcher_log(message: str, *, minecraft_dir: str | Path | None = None) -> None:
+	"""Append a timestamped diagnostic line to logs/wisc.log and notify any live log listener."""
+	text = str(message).rstrip("\r\n")
+	if not text:
+		return
+	timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+	formatted_lines = [f"[{timestamp}] [Wisc] {line}" for line in text.splitlines()]
+	try:
+		root = Path(minecraft_dir or minecraft_directory)
+		log_path = root / "logs" / "wisc.log"
+		log_path.parent.mkdir(parents=True, exist_ok=True)
+		with log_path.open("a", encoding="utf-8", errors="replace") as log_file:
+			for formatted in formatted_lines:
+				log_file.write(formatted + "\n")
+	except OSError:
+		pass
+	with _log_listener_lock:
+		listener = _log_listener
+	if listener is not None:
+		for formatted in formatted_lines:
+			try:
+				listener(formatted)
+			except Exception:
+				pass
 
 
 def get_installed_versions(force_refresh: bool = False) -> list[dict[str, str]]:
@@ -666,6 +704,7 @@ def import_external_installations(
 
 	if changed:
 		invalidate_installed_versions_cache()
+		append_launcher_log(f"Finished installing and verifying version {version_id}")
 	return imported_installations, handled_ids, changed
 
 
@@ -1413,10 +1452,21 @@ async def start_game(
 			raise RuntimeError(
 				"This version is not installed. Reconnect to install it."
 			)
+		append_launcher_log(
+			f"Installing version {version_id} (loader={target.get('loader')}, "
+			f"mc={target.get('minecraft_version')}, loader_version={target.get('loader_version') or ''})"
+		)
+		last_logged_status = {"text": ""}
+
 		def install_callback_handler(name):
 			def handler(*args):
 				if cancel_event is not None and cancel_event.is_set():
 					raise DownloadCancelled("Version download cancelled.")
+				if name == "setStatus" and args:
+					status_text = str(args[0]).strip()
+					if status_text and status_text != last_logged_status["text"]:
+						last_logged_status["text"] = status_text
+						append_launcher_log(f"[Install] {status_text}")
 				callback.get(name, lambda *_: None)(*args)
 				if cancel_event is not None and cancel_event.is_set():
 					raise DownloadCancelled("Version download cancelled.")
@@ -1467,6 +1517,7 @@ async def start_game(
 		if not save_pending_installations(pending_versions):
 			raise RuntimeError("Could not save the verified installation state.")
 		invalidate_installed_versions_cache()
+		append_launcher_log(f"Finished installing and verifying version {version_id}")
 
 	callback["setStatus"]("Building launch command...")
 	game_dir = str(game_folder)
@@ -1566,6 +1617,7 @@ async def start_game(
 			resolve_java_executable,
 			target, minecraft_directory, settings, callback, cancel_event, online_available
 		)
+	append_launcher_log(f"Resolved Java executable for {version_id}: {java_executable or '<managed/default>'}")
 	if java_executable:
 		launch_options["executablePath"] = java_executable
 
@@ -1647,6 +1699,7 @@ async def start_game(
 		log_path.parent.mkdir(parents=True, exist_ok=True)
 		log_file = log_path.open("a", encoding="utf-8", errors="replace")
 		log_file.write(f"\n[Wisc] Profile: {target.get('id', '')}; version: {version_id}; game directory: {game_dir}\n")
+		log_file.write(f"[Wisc] Launch executable: {command[0] if command else '<none>'}\n")
 		log_file.flush()
 
 	popen_kwargs: dict[str, object] = {

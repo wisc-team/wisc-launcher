@@ -139,18 +139,26 @@ def ensure_runtime(
         name: guarded(progress.get(name, lambda *_: None))
         for name in ("setStatus", "setProgress", "setMax")
     }
+    from wisc.services.launcher import append_launcher_log
+
+    append_launcher_log(f"[Java] Installing managed runtime {component}...")
     try:
         mc_runtime.install_jvm_runtime(component, root, wrapped)
     except RuntimeDownloadCancelled:
+        append_launcher_log(f"[Java] Cancelled runtime download for {component}")
         raise
     except Exception as error:
         if cancel_event is not None and cancel_event.is_set():
+            append_launcher_log(f"[Java] Cancelled runtime download for {component}")
             raise RuntimeDownloadCancelled("Java runtime download cancelled.") from error
         detail = str(error) or error.__class__.__name__
+        append_launcher_log(f"[Java] Failed to download runtime {component}: {detail}")
         raise RuntimeError(
             f"Could not download the Java runtime {component}: {detail}"
         ) from error
-    return runtime_executable(component, root)
+    exe = runtime_executable(component, root)
+    append_launcher_log(f"[Java] Installed runtime {component}: {exe or '<not found>'}")
+    return exe
 
 
 def _parse_major(version: str) -> int | None:

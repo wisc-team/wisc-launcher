@@ -188,7 +188,7 @@ class _ContentBackdrop(QWidget):
         self._home_gradient_progress = 1.0
         self._home_gradient_anim = QVariantAnimation(self)
         self._home_gradient_anim.setDuration(380)
-        self._home_gradient_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._home_gradient_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._home_gradient_anim.valueChanged.connect(self._on_home_gradient_step)
         self._cache: QImage | None = None
         self._cache_key: tuple[int, int, float, str, bool] | None = None
@@ -304,6 +304,9 @@ class QtLauncherWindow(FramelessWindow):
         self._explicit_preview = (not defer_startup) and (profiles is not None)
         self.services = ServiceRunner(self)
         self.log_line_received.connect(self._append_log_line)
+        from wisc.services import launcher as _launcher_service
+
+        _launcher_service.set_log_listener(lambda line: self.log_line_received.emit(line, ()))
         self.game_exited.connect(self._on_game_exited)
         QApplication.instance().aboutToQuit.connect(self._shutdown)
         if not defer_startup:
@@ -392,9 +395,10 @@ class QtLauncherWindow(FramelessWindow):
         self.pages.addWidget(self.home)
         self.progress_host = ProgressHost(content_container)
         self.progress_host.cancel_requested.connect(self._cancel_operation)
-        content_layout.addWidget(self.progress_host)
         self.toasts = ToastHost(self.background, self._colors["btn_primary"])
-        self.toasts.set_bottom_offset(theme.PROGRESS_HOST_HEIGHT + 8)
+        self.progress_host.active_changed.connect(
+            lambda active: self.toasts.set_bottom_offset((self.progress_host.sizeHint().height() + 8) if active else 0)
+        )
         self.updater = UpdateController(
             self.services,
             parent_widget=lambda: self,
@@ -604,6 +608,12 @@ class QtLauncherWindow(FramelessWindow):
             self._logs_window.close()
             self._logs_window.deleteLater()
             self._logs_window = None
+        try:
+            from wisc.services import launcher as _launcher_service
+
+            _launcher_service.set_log_listener(None)
+        except Exception:
+            pass
         if self._mods is not None:
             self._mods.shutdown()
         if self._skins is not None:
@@ -1066,6 +1076,13 @@ class QtLauncherWindow(FramelessWindow):
             threading.Thread(target=_wait_game, daemon=True).start()
 
         def on_fail(error: Exception) -> None:
+            import traceback
+            from wisc.services import launcher
+
+            launcher.append_launcher_log(
+                f"Launch failed for {raw.get('name') or 'Minecraft'} ({raw.get('id', '')}): {error}\n"
+                + "".join(traceback.format_exception(type(error), error, error.__traceback__))
+            )
             self._launch_token = None
             self._launch_cancel = None
             self.home.set_operation(None)
@@ -1315,14 +1332,27 @@ class QtLauncherWindow(FramelessWindow):
                 return fn(*args)
             return wrapper
 
+        last_repair_status = {"text": ""}
+
+        def _on_repair_status(text) -> None:
+            status_text = str(text)
+            if status_text and status_text != last_repair_status["text"]:
+                last_repair_status["text"] = status_text
+                launcher.append_launcher_log(f"[Repair] {status_text}")
+            progress_state.update({"status": status_text})
+            emit_progress()
+
         callback = {
-            "setStatus": _checked(lambda text: (progress_state.update({"status": str(text)}), emit_progress())),
+            "setStatus": _checked(_on_repair_status),
             "setMax": _checked(lambda val: (progress_state.update({"max": int(val) or 100}), emit_progress())),
             "setProgress": _checked(lambda val: (progress_state.update({"current": int(val)}), emit_progress())),
         }
 
         def run_repair():
             import minecraft_launcher_lib
+            launcher.append_launcher_log(
+                f"Repairing {name} ({profile_id}): loader={loader}, mc={mc_ver}, loader_version={loader_ver}"
+            )
             with launcher.cancellable_downloads(cancel_event):
                 if loader.lower() == "vanilla":
                     minecraft_launcher_lib.install.install_minecraft_version(
@@ -1339,6 +1369,7 @@ class QtLauncherWindow(FramelessWindow):
             launcher.invalidate_installed_versions_cache()
 
         def on_done(_res) -> None:
+            launcher.append_launcher_log(f"Repair completed for {name} ({profile_id}).")
             self._launch_token = None
             self._launch_cancel = None
             self.home.set_operation(None)
@@ -1346,6 +1377,16 @@ class QtLauncherWindow(FramelessWindow):
             self.notify(f"Successfully repaired {name}.", "success", "Repair complete")
 
         def on_fail(error: Exception) -> None:
+            import traceback
+            from wisc.services import launcher
+
+            if isinstance(error, launcher.DownloadCancelled):
+                launcher.append_launcher_log(f"Repair cancelled for {name} ({profile_id}).")
+            else:
+                launcher.append_launcher_log(
+                    f"Repair failed for {name} ({profile_id}): {error}\n"
+                    + "".join(traceback.format_exception(type(error), error, error.__traceback__))
+                )
             self._launch_token = None
             self._launch_cancel = None
             self.home.set_operation(None)
@@ -1392,6 +1433,7 @@ class QtLauncherWindow(FramelessWindow):
         self.setPalette(palette)
         self.setStyleSheet(stylesheet(colors))
         self.home.apply_theme(colors)
+        self.progress_host.apply_theme(colors)
         for secondary in (self._library, self._skins, self._mods, self._options, self._profile_editor, self._update_ready_page):
             if secondary is not None:
                 secondary.apply_theme(colors)

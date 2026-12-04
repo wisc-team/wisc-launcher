@@ -351,21 +351,6 @@ class ModsPage(QWidget):
         self.results.addWidget(self.empty)
         listing.addWidget(self.results, 1)
         self.body.addWidget(self.listing)
-        self.notice_host = QWidget()
-        self.notice_host.setFixedHeight(theme.SEGMENT_HEIGHT)
-        notice = QHBoxLayout(self.notice_host)
-        notice.setContentsMargins(0, 0, 0, 0)
-        self.notice = ElidedLabel()
-        self.notice.setProperty("muted", True)
-        self.notice.setMinimumHeight(22)
-        notice.addWidget(self.notice, 1)
-        self.undo = GlassButton("Undo")
-        self.undo.setFixedHeight(theme.COMPACT_HEIGHT)
-        self.undo.setVisible(False)
-        self.undo.clicked.connect(self._undo_remove)
-        notice.addWidget(self.undo)
-        layout.addWidget(self.notice_host)
-        self.notice_host.setVisible(False)
         self._render()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
@@ -860,7 +845,6 @@ class ModsPage(QWidget):
         self.pagination.display(self.browse_state.offset, self.browse_state.total if browse else 0,
                                 busy=self._loading or locked)
         self.loading_changed.emit(self._active and (self._loading or self._scanning or self._loading_profiles or self._checking))
-        self.undo.setEnabled(not locked and not self._is_running())
         self._render_feedback()
 
     def _render_feedback(self) -> None:
@@ -885,13 +869,11 @@ class ModsPage(QWidget):
 
     def _notify(self, message: str, *, undo: tuple[ModManager, str, str] | None = None) -> None:
         self._notice_timer.stop()
-        self.notice.setText(redact_credentials(message))
-        self.notice_host.setVisible(bool(message))
         if undo is not None or not message:
             self._undo = undo
-        self.undo.setVisible(self._undo is not None)
-        if message:
-            self._notice_timer.start(15000 if self._undo else 8000)
+        win = self.window()
+        if message and callable(getattr(win, "notify", None)):
+            win.notify(redact_credentials(message), "info", "Mods")
 
     def focus_search(self) -> None:
         """Focus the content search field (Ctrl+F)."""

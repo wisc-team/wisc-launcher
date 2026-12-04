@@ -559,6 +559,12 @@ class PackInstaller:
         _check_cancel(cancel_event)
         files = plan.selected_files(optional_paths)
         name = _text(name or plan.name, "instance name")
+        from wisc.services.launcher import append_launcher_log
+
+        append_launcher_log(
+            f"[Modpack] Installing '{name}' ({plan.loader or 'Vanilla'} {plan.minecraft_version}, "
+            f"{len(files)} file(s))"
+        )
         profile = self._profile(plan, name)
         profile_creation.new_instance_directory(self.minecraft_directory, folder_name, name, self.storage.load_installations())
         if (plan.archive.is_symlink() or not plan.archive.is_file()
@@ -659,4 +665,5 @@ class PackInstaller:
             record = profile_creation.save_prepared_profile(profile, self.minecraft_directory, folder_name, self.storage,
                                                              game, before_commit=before_commit)
         progress("Modpack installed.")
+        append_launcher_log(f"[Modpack] Installed '{name}' ({record.get('id', '')})")
         return record

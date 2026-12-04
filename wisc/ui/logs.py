@@ -14,7 +14,7 @@ from PyQt6.QtWidgets import (
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
-from wisc.ui.components import GlassButton, GlassLineEdit, GlassPanel, text_label
+from wisc.ui.components import GlassButton, GlassLineEdit, text_label
 from wisc.ui.skins import StatusDot
 from wisc.ui.theme import MUTED, TEXT
 
@@ -59,16 +59,11 @@ class GameLogsWindow(QWidget):
         self.setWindowIcon(QIcon(str(ASSETS_DIR / "icons" / "wisc.ico")))
         self.resize(860, 540)
         self.setMinimumSize(620, 380)
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setWindowFlags(Qt.WindowType.Window)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-
-        panel = GlassPanel(radius=theme.RADIUS_PANEL)
-        panel_layout = QVBoxLayout(panel)
-        panel_layout.setContentsMargins(20, 14, 20, 16)
-        panel_layout.setSpacing(12)
+        panel_layout = QVBoxLayout(self)
+        panel_layout.setContentsMargins(16, 14, 16, 14)
+        panel_layout.setSpacing(10)
 
         self._header = QWidget()
         header = QHBoxLayout(self._header)
@@ -97,36 +92,19 @@ class GameLogsWindow(QWidget):
         clear_btn.setFixedHeight(theme.COMPACT_HEIGHT)
         clear_btn.clicked.connect(self.clear_logs)
         header.addWidget(clear_btn)
-
-        min_btn = GlassButton("\u2013")
-        min_btn.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
-        min_btn.setToolTip("Minimize")
-        min_btn.clicked.connect(self.showMinimized)
-        header.addWidget(min_btn)
-
-        max_btn = GlassButton("\u25a1")
-        max_btn.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
-        max_btn.setToolTip("Maximize / Restore")
-        max_btn.clicked.connect(self._toggle_maximized)
-        header.addWidget(max_btn)
-
-        close_btn = GlassButton("Close", accented=True)
-        close_btn.setFixedHeight(theme.COMPACT_HEIGHT)
-        close_btn.clicked.connect(self.hide)
-        header.addWidget(close_btn)
         panel_layout.addWidget(self._header)
 
         filters = QHBoxLayout()
         filters.setContentsMargins(0, 0, 0, 0)
         filters.setSpacing(8)
         self._filter = GlassLineEdit(search_icon=True)
-        self._filter.setPlaceholderText("Filter logs")
+        self._filter.setPlaceholderText("Filter logs...")
         self._filter.setAccessibleName("Filter logs")
         self._filter.setClearButtonEnabled(True)
         self._filter.setFixedHeight(theme.COMPACT_HEIGHT)
         self._filter.textChanged.connect(lambda _text: self._render())
         filters.addWidget(self._filter, 1)
-        self._errors_btn = GlassButton("Errors")
+        self._errors_btn = GlassButton("Errors only")
         self._errors_btn.setCheckable(True)
         self._errors_btn.setToolTip("Show error lines only")
         self._errors_btn.setFixedHeight(theme.COMPACT_HEIGHT)
@@ -136,9 +114,6 @@ class GameLogsWindow(QWidget):
         self._jump_btn.setFixedHeight(theme.COMPACT_HEIGHT)
         self._jump_btn.clicked.connect(self.jump_to_first_error)
         filters.addWidget(self._jump_btn)
-        self._count_label = text_label("", theme.FONT_DETAIL, muted=True)
-        self._count_label.setMinimumWidth(170)
-        filters.addWidget(self._count_label)
         panel_layout.addLayout(filters)
 
         self._editor = QPlainTextEdit()
@@ -150,47 +125,52 @@ class GameLogsWindow(QWidget):
         self._editor.setFont(mono)
         self._editor.setStyleSheet(
             f"QPlainTextEdit {{"
-            f" background-color: rgba(10, 12, 18, 200);"
+            f" background-color: rgba(10, 12, 18, 175);"
             f" color: {TEXT};"
-            f" border: 1px solid rgba(255, 255, 255, 22);"
+            f" border: none;"
             f" border-radius: {theme.RADIUS_BUTTON}px;"
-            f" padding: 10px;"
+            f" padding: 12px;"
+            f" selection-background-color: rgba(255, 255, 255, 45);"
+            f"}}"
+            f" QScrollBar:vertical {{"
+            f" background: transparent; width: 8px; margin: 4px 2px 4px 0;"
+            f"}}"
+            f" QScrollBar::handle:vertical {{"
+            f" background: rgba(255, 255, 255, 48); border-radius: 4px; min-height: 28px;"
+            f"}}"
+            f" QScrollBar::handle:vertical:hover {{"
+            f" background: rgba(255, 255, 255, 85);"
+            f"}}"
+            f" QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,"
+            f" QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{"
+            f" background: transparent; height: 0px;"
+            f"}}"
+            f" QScrollBar:horizontal {{"
+            f" background: transparent; height: 8px; margin: 0 4px 2px 4px;"
+            f"}}"
+            f" QScrollBar::handle:horizontal {{"
+            f" background: rgba(255, 255, 255, 48); border-radius: 4px; min-width: 28px;"
+            f"}}"
+            f" QScrollBar::handle:horizontal:hover {{"
+            f" background: rgba(255, 255, 255, 85);"
+            f"}}"
+            f" QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,"
+            f" QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {{"
+            f" background: transparent; width: 0px;"
             f"}}"
         )
         panel_layout.addWidget(self._editor, 1)
-        root.addWidget(panel)
 
-        self._drag_offset = None
+        footer = QHBoxLayout()
+        footer.setContentsMargins(2, 0, 2, 0)
+        self._count_label = text_label("", theme.FONT_DETAIL, muted=True)
+        footer.addWidget(self._count_label)
+        footer.addStretch(1)
+        panel_layout.addLayout(footer)
+
+        self._apply_styles()
         self._update_count()
         self.set_running(False)
-
-    def mousePressEvent(self, event) -> None:
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._header.geometry().contains(event.position().toPoint())
-            and not isinstance(self.childAt(event.position().toPoint()), GlassButton)
-        ):
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        self._drag_offset = None
-        super().mouseReleaseEvent(event)
-
-    def _toggle_maximized(self) -> None:
-        if self.isMaximized():
-            self.showNormal()
-        else:
-            self.showMaximized()
 
     def _set_auto_scroll(self, enabled: bool) -> None:
         self._auto_scroll = bool(enabled)
@@ -198,8 +178,53 @@ class GameLogsWindow(QWidget):
             bar = self._editor.verticalScrollBar()
             bar.setValue(bar.maximum())
 
+    def _apply_styles(self) -> None:
+        accent = self._accent or theme.DEFAULT_ACCENT
+        self.setStyleSheet(
+            f"GameLogsWindow {{"
+            f" background-color: #12141a;"
+            f"}}"
+            f" QPushButton {{"
+            f" background-color: rgba(255, 255, 255, 14);"
+            f" color: {TEXT};"
+            f" border: none;"
+            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" padding: 0 12px;"
+            f" font-size: 12px;"
+            f"}}"
+            f" QPushButton:hover {{"
+            f" background-color: rgba(255, 255, 255, 26);"
+            f"}}"
+            f" QPushButton:pressed {{"
+            f" background-color: rgba(255, 255, 255, 36);"
+            f"}}"
+            f" QPushButton:checked {{"
+            f" background-color: {accent};"
+            f" color: #ffffff;"
+            f"}}"
+            f" QPushButton#LogCloseBtn {{"
+            f" background-color: transparent;"
+            f" padding: 0;"
+            f"}}"
+            f" QPushButton#LogCloseBtn:hover {{"
+            f" background-color: #c42b1c;"
+            f" color: #ffffff;"
+            f"}}"
+            f" QLineEdit {{"
+            f" background-color: rgba(255, 255, 255, 12);"
+            f" color: {TEXT};"
+            f" border: none;"
+            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" padding: 0 10px;"
+            f"}}"
+            f" QLineEdit:focus {{"
+            f" background-color: rgba(255, 255, 255, 18);"
+            f"}}"
+        )
+
     def set_accent(self, accent: str) -> None:
         self._accent = accent
+        self._apply_styles()
         if self._running:
             self._status_dot.set_color(accent)
 

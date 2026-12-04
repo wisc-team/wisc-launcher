@@ -145,7 +145,7 @@ class ArtworkBackground(QWidget):
         self._frost_progress = 0.0
         self._frost_anim = QVariantAnimation(self)
         self._frost_anim.setDuration(380)
-        self._frost_anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._frost_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._frost_anim.valueChanged.connect(self._on_frost_step)
         self._artwork_prev_frame: QPixmap | None = None
         self._artwork_progress = 1.0
@@ -393,6 +393,38 @@ def paint_glass(widget: QWidget, painter: QPainter, *,
     painter.restore()
 
 
+def draw_edge_glow(
+    painter: QPainter,
+    rect: QRectF,
+    *,
+    radius: float = 10.0,
+    spread: float = 10.0,
+    y_offset: float = 0.0,
+    max_alpha: int = 44,
+    steps: int = 7,
+) -> None:
+    """Draw a tight dark outer glow that hugs the element's rounded edges and corners."""
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    base = rect.translated(0.0, y_offset)
+    for i in range(steps, 0, -1):
+        t = i / float(steps)
+        expand = spread * t
+        alpha = int(round(max_alpha * ((1.0 - t) ** 1.6 + 0.12)))
+        if alpha <= 0:
+            continue
+        path = QPainterPath()
+        path.addRoundedRect(
+            base.adjusted(-expand, -expand, expand, expand),
+            radius + expand,
+            radius + expand,
+        )
+        painter.setBrush(QColor(0, 0, 0, min(255, alpha)))
+        painter.drawPath(path)
+    painter.restore()
+
+
 class GlassPanel(QWidget):
     def __init__(self, parent: QWidget | None = None, *, radius: float = theme.RADIUS_PANEL,
                  opacity: float = theme.GLASS_CARD_OPACITY):
@@ -482,15 +514,90 @@ class GlassLineEdit(QLineEdit):
         super().paintEvent(event)
 
 
+_DROPDOWN_SHADOW_PAD_X = 12
+_DROPDOWN_SHADOW_PAD_TOP = 8
+_DROPDOWN_SHADOW_PAD_BOTTOM = 16
+
+
 class GlassMenu(QMenu):
+    """Frameless glass context/action menu with outer shadow and fold-open reveal."""
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
+        self.setWindowFlags(
+            self.windowFlags()
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAutoFillBackground(False)
+        self.setContentsMargins(
+            _DROPDOWN_SHADOW_PAD_X,
+            _DROPDOWN_SHADOW_PAD_TOP,
+            _DROPDOWN_SHADOW_PAD_X,
+            _DROPDOWN_SHADOW_PAD_BOTTOM,
+        )
+        self._open_progress = 1.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(190)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_step)
+        self._anim.finished.connect(self._on_anim_finished)
+
+    def _card_rect(self) -> QRectF:
+        return QRectF(
+            float(_DROPDOWN_SHADOW_PAD_X),
+            float(_DROPDOWN_SHADOW_PAD_TOP),
+            max(0.0, float(self.width() - _DROPDOWN_SHADOW_PAD_X * 2)),
+            max(0.0, float(self.height() - _DROPDOWN_SHADOW_PAD_TOP - _DROPDOWN_SHADOW_PAD_BOTTOM)),
+        )
+
+    def _on_anim_step(self, value: object) -> None:
+        self._open_progress = float(value)
+        self.setWindowOpacity(max(0.0, min(1.0, self._open_progress * 2.0)))
+        unfold_h = max(1, round(self.height() * self._open_progress))
+        if self._open_progress < 0.995:
+            self.setMask(QRegion(0, 0, max(1, self.width()), unfold_h))
+        else:
+            self.clearMask()
+        self.update()
+
+    def _on_anim_finished(self) -> None:
+        self._open_progress = 1.0
+        self.clearMask()
+        self.setWindowOpacity(1.0)
+        self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._open_progress = 0.0
+        self.setWindowOpacity(0.0)
+        self.setMask(QRegion(0, 0, max(1, self.width()), 1))
+        self._anim.stop()
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+
+    def hideEvent(self, event) -> None:
+        self._anim.stop()
+        self._open_progress = 1.0
+        self.clearMask()
+        self.setWindowOpacity(1.0)
+        super().hideEvent(event)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        paint_glass(self, painter, radius=theme.RADIUS_BUTTON)
+        card_rect = self._card_rect()
+        draw_edge_glow(
+            painter,
+            card_rect,
+            radius=float(theme.RADIUS_BUTTON),
+            spread=11.0,
+            y_offset=2.0,
+            max_alpha=36,
+            steps=7,
+        )
+        paint_glass(self, painter, radius=theme.RADIUS_BUTTON, bounds=card_rect)
         painter.end()
         super().paintEvent(event)
 
@@ -535,6 +642,19 @@ class _DropdownItemDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option, index) -> None:
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        popup = self.selector._popup
+        if popup is not None and popup._open_progress < 0.995 and not popup._closing:
+            row_h = max(1, option.rect.height())
+            if popup._open_below:
+                vis_idx = max(0, option.rect.y() // row_h)
+            else:
+                vp_h = self.parent().viewport().height() if isinstance(self.parent(), QListView) else 0
+                vis_idx = max(0, (vp_h - option.rect.bottom()) // row_h)
+            start = min(0.55, vis_idx * 0.075)
+            raw_t = min(1.0, max(0.0, (popup._open_progress - start) / 0.45))
+            eased_t = 1.0 - (1.0 - raw_t) ** 3
+            painter.setOpacity(eased_t)
+            painter.translate(0.0, (1.0 - eased_t) * (-8.0 if popup._open_below else 8.0))
         bounds = QRectF(option.rect).adjusted(0, 1, 0, -1)
         accent = self.selector.window().palette().color(QPalette.ColorRole.Highlight)
         selected = index.row() == self.selector.currentIndex()
@@ -569,7 +689,9 @@ class _DropdownListView(QListView):
         self.selector = selector
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setAutoFillBackground(False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.viewport().setAutoFillBackground(False)
+        self.viewport().setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setMouseTracking(True)
         self.setUniformItemSizes(True)
         self.setTextElideMode(Qt.TextElideMode.ElideRight)
@@ -594,7 +716,7 @@ class _DropdownListView(QListView):
 
 
 class _DropdownPopup(QWidget):
-    """Own the entire rounded surface, including the area around the list."""
+    """Own the entire rounded surface, soft drop shadow, and open/close motion."""
 
     def __init__(self, selector: "LauncherComboBox"):
         super().__init__(selector, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
@@ -603,16 +725,131 @@ class _DropdownPopup(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAutoFillBackground(False)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setContentsMargins(
+            _DROPDOWN_SHADOW_PAD_X + 6,
+            _DROPDOWN_SHADOW_PAD_TOP + 6,
+            _DROPDOWN_SHADOW_PAD_X + 6,
+            _DROPDOWN_SHADOW_PAD_BOTTOM + 6,
+        )
         layout.setSpacing(0)
         self.list = _DropdownListView(selector, self)
         layout.addWidget(self.list)
 
+        self._target_pos = QPoint(0, 0)
+        self._open_below = True
+        self._open_progress = 1.0
+        self._closing = False
+        self._anim = QVariantAnimation(self)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_step)
+        self._anim.finished.connect(self._on_anim_finished)
+
+    def _card_rect(self) -> QRectF:
+        return QRectF(
+            float(_DROPDOWN_SHADOW_PAD_X),
+            float(_DROPDOWN_SHADOW_PAD_TOP),
+            max(0.0, float(self.width() - _DROPDOWN_SHADOW_PAD_X * 2)),
+            max(0.0, float(self.height() - _DROPDOWN_SHADOW_PAD_TOP - _DROPDOWN_SHADOW_PAD_BOTTOM)),
+        )
+
+    def _apply_unfold_mask(self, progress: float) -> None:
+        if progress >= 0.995:
+            self.clearMask()
+            return
+        unfold_h = max(1, round(self.height() * progress))
+        y = 0 if self._open_below else max(0, self.height() - unfold_h)
+        self.setMask(QRegion(0, y, max(1, self.width()), unfold_h))
+
+    def _on_anim_step(self, value: object) -> None:
+        progress = float(value)
+        self._open_progress = progress
+        if self._closing:
+            offset = round((1.0 - progress) * (-6.0 if self._open_below else 6.0))
+            self.move(self._target_pos.x(), self._target_pos.y() + offset)
+            self.setWindowOpacity(max(0.0, min(1.0, progress)))
+        else:
+            self.move(self._target_pos)
+            self.setWindowOpacity(max(0.0, min(1.0, progress * 2.2)))
+            self._apply_unfold_mask(progress)
+            self.list.viewport().update()
+
+    def _on_anim_finished(self) -> None:
+        if self._closing:
+            self._closing = False
+            self._open_progress = 1.0
+            self.clearMask()
+            self.hide()
+            self.setWindowOpacity(1.0)
+        else:
+            self._open_progress = 1.0
+            self.clearMask()
+            self.setWindowOpacity(1.0)
+            self.list.viewport().update()
+
+    def open_animated(self, card_x: int, card_y: int, card_w: int, card_h: int, *, open_below: bool) -> None:
+        self._closing = False
+        self._anim.stop()
+        self._open_below = open_below
+        self._open_progress = 0.0
+        self._target_pos = QPoint(card_x - _DROPDOWN_SHADOW_PAD_X, card_y - _DROPDOWN_SHADOW_PAD_TOP)
+        popup_w = card_w + _DROPDOWN_SHADOW_PAD_X * 2
+        popup_h = card_h + _DROPDOWN_SHADOW_PAD_TOP + _DROPDOWN_SHADOW_PAD_BOTTOM
+        self.resize(popup_w, popup_h)
+        self.move(self._target_pos)
+        self.setWindowOpacity(0.0)
+        self._apply_unfold_mask(0.0)
+        self.show()
+        self._anim.setDuration(230)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.start()
+
+    def close_animated(self, *, animate: bool = True) -> None:
+        if not self.isVisible():
+            self._closing = False
+            self._open_progress = 1.0
+            self.clearMask()
+            self._anim.stop()
+            return
+        if not animate:
+            self._closing = False
+            self._open_progress = 1.0
+            self.clearMask()
+            self._anim.stop()
+            self.hide()
+            self.setWindowOpacity(1.0)
+            return
+        if self._closing:
+            return
+        self._closing = True
+        self._open_progress = 1.0
+        self.clearMask()
+        current = self.windowOpacity()
+        self._anim.stop()
+        self._anim.setDuration(110)
+        self._anim.setStartValue(current)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        paint_glass(self, painter, radius=theme.RADIUS_BUTTON)
+        card_rect = self._card_rect()
+        draw_edge_glow(
+            painter,
+            card_rect,
+            radius=float(theme.RADIUS_BUTTON),
+            spread=11.0,
+            y_offset=2.0,
+            max_alpha=36,
+            steps=7,
+        )
+        paint_glass(self, painter, radius=theme.RADIUS_BUTTON, bounds=card_rect)
 
     def hideEvent(self, event) -> None:
+        self._closing = False
+        self._open_progress = 1.0
+        self.clearMask()
+        self._anim.stop()
         super().hideEvent(event)
         # Outside clicks also close Qt.Popup windows; reset the combo's state.
         if self.selector._popup_owner is not None:
@@ -685,24 +922,24 @@ class LauncherComboBox(QComboBox):
         height = min(desired_height, max(1, below if open_below else above))
         width = min(self.width(), available.width())
         x = max(available.left(), min(top.x(), available.right() - width + 1))
-        y = bottom.y() + 4 if open_below else top.y() - height - 4
-        self._popup.setGeometry(x, max(available.top(), y), width, height)
+        y = max(available.top(), bottom.y() + 4 if open_below else top.y() - height - 4)
         self._popup_owner = owner
         owner.installEventFilter(self)
-        self._popup.show()
+        self._popup.open_animated(x, y, width, height, open_below=open_below)
         index = self.model().index(self.currentIndex(), self.modelColumn(), self.rootModelIndex())
         view.setCurrentIndex(index)
         view.scrollTo(index, QAbstractItemView.ScrollHint.EnsureVisible)
         view.setFocus(Qt.FocusReason.PopupFocusReason)
         self.update()
 
-    def hidePopup(self) -> None:
+    def hidePopup(self, *, animate: bool = True) -> None:
         if self._popup is not None:
-            self._popup.hide()
-        if self._popup_owner is not None:
-            self._popup_owner.removeEventFilter(self)
-            self._popup_owner = None
-        super().hidePopup()
+            self._popup.close_animated(animate=animate)
+        if not animate:
+            if self._popup_owner is not None:
+                self._popup_owner.removeEventFilter(self)
+                self._popup_owner = None
+            super().hidePopup()
         self.update()
 
     def _choose_index(self, index) -> None:
@@ -716,17 +953,17 @@ class LauncherComboBox(QComboBox):
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self._popup_owner and event.type() in (
-            QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Hide, QEvent.Type.WindowDeactivate,
+            QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Hide,
         ):
-            self.hidePopup()
+            self.hidePopup(animate=False)
         return super().eventFilter(watched, event)
 
     def hideEvent(self, event) -> None:
-        self.hidePopup()
+        self.hidePopup(animate=False)
         super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:
-        self.hidePopup()
+        self.hidePopup(animate=False)
         super().resizeEvent(event)
 
     def wheelEvent(self, event) -> None:
@@ -943,6 +1180,78 @@ def resolve_profile_icon_path(icon_value: object) -> Path:
     return ASSETS_DIR / "icons" / "icon_blocks" / "grass_block.png"
 
 
+@lru_cache(maxsize=16)
+def _profile_menu_icon(key: str, color: str = MUTED) -> QIcon:
+    """Minimal 14px icons for profile action menus."""
+    asset_map = {
+        "home": ASSETS_DIR / "tab-icons" / "home.svg",
+        "play": ASSETS_DIR / "tab-icons" / "play.svg",
+        "mods": ASSETS_DIR / "tab-icons" / "mods.svg",
+        "repair": ASSETS_DIR / "settings" / "refresh.svg",
+    }
+    if key in asset_map and asset_map[key].is_file():
+        return asset_icon(asset_map[key], color)
+
+    pixmap = QPixmap(28, 28)
+    pixmap.setDevicePixelRatio(2.0)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pixmap)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor(color), 1.35, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+
+    if key == "edit":
+        pencil = QPainterPath()
+        pencil.moveTo(2.2, 11.8)
+        pencil.lineTo(2.9, 9.1)
+        pencil.lineTo(9.4, 2.6)
+        pencil.lineTo(11.4, 4.6)
+        pencil.lineTo(4.9, 11.1)
+        pencil.closeSubpath()
+        p.drawPath(pencil)
+        p.drawLine(QPointF(8.1, 3.9), QPointF(10.1, 5.9))
+    elif key == "folder":
+        path = QPainterPath()
+        path.moveTo(2.0, 4.0)
+        path.lineTo(5.5, 4.0)
+        path.lineTo(6.8, 5.5)
+        path.lineTo(12.0, 5.5)
+        path.lineTo(12.0, 11.0)
+        path.lineTo(2.0, 11.0)
+        path.closeSubpath()
+        p.drawPath(path)
+    elif key == "duplicate":
+        p.drawRoundedRect(QRectF(2.2, 4.8, 6.8, 7.0), 1.4, 1.4)
+        back = QPainterPath()
+        back.moveTo(4.8, 4.8)
+        back.lineTo(4.8, 3.4)
+        back.quadTo(4.8, 2.2, 6.0, 2.2)
+        back.lineTo(10.6, 2.2)
+        back.quadTo(11.8, 2.2, 11.8, 3.4)
+        back.lineTo(11.8, 8.0)
+        back.quadTo(11.8, 9.2, 10.6, 9.2)
+        back.lineTo(9.0, 9.2)
+        p.drawPath(back)
+    elif key == "move_up":
+        p.drawLine(QPointF(7.0, 3.0), QPointF(7.0, 11.0))
+        p.drawLine(QPointF(4.0, 6.0), QPointF(7.0, 3.0))
+        p.drawLine(QPointF(10.0, 6.0), QPointF(7.0, 3.0))
+    elif key == "move_down":
+        p.drawLine(QPointF(7.0, 3.0), QPointF(7.0, 11.0))
+        p.drawLine(QPointF(4.0, 8.0), QPointF(7.0, 11.0))
+        p.drawLine(QPointF(10.0, 8.0), QPointF(7.0, 11.0))
+    elif key == "delete":
+        p.drawLine(QPointF(2.5, 4.0), QPointF(11.5, 4.0))
+        p.drawLine(QPointF(5.5, 2.5), QPointF(8.5, 2.5))
+        p.drawRoundedRect(QRectF(3.8, 4.0, 6.4, 7.5), 1.0, 1.0)
+        p.drawLine(QPointF(5.8, 6.2), QPointF(5.8, 9.3))
+        p.drawLine(QPointF(8.2, 6.2), QPointF(8.2, 9.3))
+
+    p.end()
+    return QIcon(pixmap)
+
+
 def build_profile_actions_menu(
     parent: QWidget,
     *,
@@ -974,7 +1283,8 @@ def build_profile_actions_menu(
             menu.addSeparator()
         else:
             key, label = entry
-            menu.addAction(label, lambda checked=False, action=key: on_action(action))
+            icon = _profile_menu_icon(key, "#F87171" if key == "delete" else MUTED)
+            menu.addAction(icon, label, lambda checked=False, action=key: on_action(action))
     return menu
 
 

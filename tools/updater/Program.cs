@@ -4,9 +4,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -648,61 +648,55 @@ namespace WiscUpdater
         readonly Color surfaceLight = ColorTranslator.FromHtml("#151a24");
         readonly Color textPrimary = ColorTranslator.FromHtml("#f4f6fb");
         readonly Color accent = ColorTranslator.FromHtml("#46ba34");
-        readonly PrivateFontCollection fonts = new PrivateFontCollection();
+        readonly float dpiScale;
         readonly Label heading, description, detail;
         readonly Button close;
         double progress;
         bool finished;
         [DllImport("user32.dll")] static extern bool ReleaseCapture();
         [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, int message, IntPtr wparam, IntPtr lparam);
+        int S(int px) { return (int)Math.Round(px * dpiScale); }
+        static Image LoadLogo()
+        {
+            using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("wisc_mark.png"))
+                if (stream != null) return Image.FromStream(stream);
+            string mark = Path.Combine(Application.StartupPath, "wisc_mark.png");
+            return File.Exists(mark) ? Image.FromFile(mark) : null;
+        }
         public UpdateWindow()
         {
-            AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(550, 310);
+            using (Graphics g = CreateGraphics()) dpiScale = g.DpiX / 96f;
+            AutoScaleMode = AutoScaleMode.None;
+            ClientSize = new Size(S(550), S(310));
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
             BackColor = surfaceDark;
             Text = "Wisc Update";
             DoubleBuffered = true;
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (Exception) { }
-            string clashFont = Path.Combine(Application.StartupPath, "ClashDisplay-Variable.ttf");
-            string outfitFont = Path.Combine(Application.StartupPath, "Outfit-Variable.ttf");
-            FontFamily displayFamily = null;
-            FontFamily bodyFamily = null;
-            if (File.Exists(clashFont))
+            Font primary = new Font("Segoe UI", 12, FontStyle.Bold);
+            Font headingFont = new Font("Segoe UI", 20, FontStyle.Bold);
+            Font bodyFont = new Font("Segoe UI", 11);
+            Font detailFont = new Font("Segoe UI", 9);
+            Image logoImage = LoadLogo();
+            if (logoImage != null)
             {
-                fonts.AddFontFile(clashFont);
-                if (fonts.Families.Length > 0) displayFamily = fonts.Families[fonts.Families.Length - 1];
-            }
-            if (File.Exists(outfitFont))
-            {
-                fonts.AddFontFile(outfitFont);
-                if (fonts.Families.Length > 0) bodyFamily = fonts.Families[fonts.Families.Length - 1];
-            }
-            if (displayFamily == null) displayFamily = bodyFamily;
-            Font primary = displayFamily != null ? new Font(displayFamily, 13, FontStyle.Bold) : new Font("Segoe UI", 12, FontStyle.Bold);
-            Font headingFont = displayFamily != null ? new Font(displayFamily, 22, FontStyle.Bold) : new Font("Segoe UI", 20, FontStyle.Bold);
-            Font bodyFont = bodyFamily != null ? new Font(bodyFamily, 11) : new Font("Segoe UI", 11);
-            Font detailFont = bodyFamily != null ? new Font(bodyFamily, 9) : new Font("Segoe UI", 9);
-            string mark = Path.Combine(Application.StartupPath, "wisc_mark.png");
-            if (File.Exists(mark))
-            {
-                PictureBox logo = new PictureBox { Image = Image.FromFile(mark), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent, Location = new Point(24, 18), Size = new Size(31, 22) };
+                PictureBox logo = new PictureBox { Image = logoImage, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent, Location = new Point(S(24), S(18)), Size = new Size(S(31), S(22)) };
                 logo.MouseDown += Drag;
                 Controls.Add(logo);
             }
-            Label brand = new Label { Text = "Wisc", ForeColor = textPrimary, BackColor = Color.Transparent, Font = primary, Location = new Point(File.Exists(mark) ? 64 : 24, 17), AutoSize = true };
+            Label brand = new Label { Text = "Wisc", ForeColor = textPrimary, BackColor = Color.Transparent, Font = primary, Location = new Point(S(logoImage != null ? 64 : 24), S(17)), AutoSize = true };
             brand.MouseDown += Drag;
             Controls.Add(brand);
-            close = new Button { Text = "\u2715", ForeColor = Color.FromArgb(200, 208, 220), BackColor = Color.Transparent, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 11), Location = new Point(498, 13), Size = new Size(32, 32), Enabled = false, TabStop = false, TextAlign = ContentAlignment.MiddleCenter };
+            close = new Button { Text = "\u2715", ForeColor = Color.FromArgb(200, 208, 220), BackColor = Color.Transparent, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 11), Location = new Point(S(498), S(13)), Size = new Size(S(32), S(32)), Enabled = false, TabStop = false, TextAlign = ContentAlignment.MiddleCenter };
             close.FlatAppearance.BorderSize = 0;
             close.FlatAppearance.MouseOverBackColor = Color.FromArgb(30, 255, 255, 255);
             close.FlatAppearance.MouseDownBackColor = Color.FromArgb(50, 255, 255, 255);
             close.Click += delegate { Close(); };
             Controls.Add(close);
-            heading = new Label { Text = "Preparing update", ForeColor = textPrimary, BackColor = Color.Transparent, Font = headingFont, Location = new Point(28, 74), Size = new Size(494, 44) };
-            description = new Label { Text = "Getting your launcher ready...", ForeColor = Color.FromArgb(215, 222, 234), BackColor = Color.Transparent, Font = bodyFont, Location = new Point(30, 131), Size = new Size(490, 50) };
-            detail = new Label { ForeColor = Color.FromArgb(142, 152, 168), BackColor = Color.Transparent, Font = detailFont, Location = new Point(30, 232), Size = new Size(490, 54) };
+            heading = new Label { Text = "Preparing update", ForeColor = textPrimary, BackColor = Color.Transparent, Font = headingFont, Location = new Point(S(28), S(74)), Size = new Size(S(494), S(44)) };
+            description = new Label { Text = "Getting your launcher ready...", ForeColor = Color.FromArgb(215, 222, 234), BackColor = Color.Transparent, Font = bodyFont, Location = new Point(S(30), S(131)), Size = new Size(S(490), S(50)) };
+            detail = new Label { ForeColor = Color.FromArgb(142, 152, 168), BackColor = Color.Transparent, Font = detailFont, Location = new Point(S(30), S(232)), Size = new Size(S(490), S(54)) };
             Controls.AddRange(new Control[] { heading, description, detail });
             MouseDown += Drag;
             FormClosing += delegate(object sender, FormClosingEventArgs e) { if (!finished) e.Cancel = true; };
@@ -715,8 +709,9 @@ namespace WiscUpdater
         {
             e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
             using (LinearGradientBrush ambient = new LinearGradientBrush(ClientRectangle, surfaceDark, surfaceLight, 315)) e.Graphics.FillRectangle(ambient, ClientRectangle);
-            using (SolidBrush surface = new SolidBrush(Color.FromArgb(36, 255, 255, 255))) e.Graphics.FillRectangle(surface, 30, 202, 490, 7);
-            using (SolidBrush fill = new SolidBrush(accent)) e.Graphics.FillRectangle(fill, 30, 202, (int)(490 * progress), 7);
+            int barX = S(30), barY = S(202), barW = S(490), barH = Math.Max(1, S(7));
+            using (SolidBrush surface = new SolidBrush(Color.FromArgb(36, 255, 255, 255))) e.Graphics.FillRectangle(surface, barX, barY, barW, barH);
+            using (SolidBrush fill = new SolidBrush(accent)) e.Graphics.FillRectangle(fill, barX, barY, (int)(barW * progress), barH);
             using (Pen edge = new Pen(Color.FromArgb(28, 255, 255, 255))) e.Graphics.DrawRectangle(edge, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
             base.OnPaint(e);
         }
@@ -743,11 +738,6 @@ namespace WiscUpdater
             using (Bitmap bitmap = new Bitmap(ClientSize.Width, ClientSize.Height)) { DrawToBitmap(bitmap, ClientRectangle); bitmap.Save(path); }
         }
         public void EnablePreview() { finished = true; close.Enabled = true; }
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) fonts.Dispose();
-            base.Dispose(disposing);
-        }
     }
 
     internal static class Program
