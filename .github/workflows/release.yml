@@ -21,9 +21,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build:
-    runs-on: windows-2022
-    timeout-minutes: 30
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -35,6 +35,20 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Choose package and release version
+        id: version
+        env:
+          PREVIEW_VERSION: ${{ inputs.version || '0.0.0-dev' }}
+        run: python3 tools/release_plan.py
+
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    needs: plan
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -45,16 +59,23 @@ jobs:
             requirements.txt
             requirements-build.txt
 
-      - name: Choose package and release version
-        id: version
-        env:
-          PREVIEW_VERSION: ${{ inputs.version || '0.0.0-dev' }}
-        run: python tools/release_plan.py
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:RUNNER_TEMP,
+            (Split-Path -Parent (Get-Command python).Source)
+          ) | Where-Object { $_ } | Select-Object -Unique
+          foreach ($path in $paths) {
+            Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue
+          }
 
       - name: Prepare agent-authored release notes
-        if: steps.version.outputs.publish == 'true'
+        if: needs.plan.outputs.publish == 'true'
         env:
-          NOTES_SOURCE_COMMIT: ${{ steps.version.outputs.commit }}
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          NOTES_SOURCE_COMMIT: ${{ needs.plan.outputs.commit }}
         run: >-
           python tools/release_notes.py prepare --version "$env:BUILD_VERSION"
           --commit "$env:NOTES_SOURCE_COMMIT" --output dist/release-notes.md
@@ -62,7 +83,6 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
           python -m pip check
 
@@ -91,10 +111,25 @@ jobs:
           "ISCC_PATH=$compilerPath" >> $env:GITHUB_ENV
 
       - name: Build portable ZIP and installer
+        env:
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          WISC_BUILD_CURSEFORGE_API_KEY: ${{ needs.plan.outputs.publish == 'true' && secrets.CURSEFORGE_API_KEY || '' }}
         run: python tools/build_windows.py --version "$env:BUILD_VERSION"
 
       - name: Capture launcher screenshot
         run: python tools/capture_screenshot.py --output dist/wisc-home.png
+
+      - name: Upload preview screenshot
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-screenshot
+          path: dist/wisc-home.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
       - name: Upload build downloads
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -115,12 +150,10 @@ jobs:
   build-linux:
     runs-on: ubuntu-22.04
     timeout-minutes: 30
-    needs: build
+    needs: plan
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -141,7 +174,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb-cursor0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0 libxkbcommon-x11-0 libegl1 libgl1 binutils desktop-file-utils
-          python -m pip install --upgrade pip
           python -m pip install -r requirements-build.txt
           python -m pip check
 
@@ -154,7 +186,8 @@ jobs:
 
       - name: Build Linux portable archive, AppImage, and deb
         env:
-          BUILD_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          WISC_BUILD_CURSEFORGE_API_KEY: ${{ needs.plan.outputs.publish == 'true' && secrets.CURSEFORGE_API_KEY || '' }}
         run: python tools/build_linux.py --version "$BUILD_VERSION"
 
       - name: Upload Linux build downloads
@@ -175,7 +208,7 @@ jobs:
     if: >-
       needs.build.result == 'success' && github.event_name == 'push' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: build
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -192,25 +225,25 @@ jobs:
       - name: Download built preview
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: windows-x64
+          name: preview-screenshot
           path: dist
 
       - name: Refresh README screenshot
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          SOURCE_COMMIT: ${{ needs.build.outputs.commit }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.commit }}
           SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
-          BUILD_VERSION: ${{ needs.build.outputs.version }}
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: python tools/publish_screenshot.py preview
 
   release:
     if: >-
       needs.build.result == 'success' && needs.build-linux.result == 'success' &&
-      needs.build.outputs.publish == 'true' &&
+      needs.plan.outputs.publish == 'true' &&
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [build, build-linux]
+    needs: [plan, build, build-linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -249,8 +282,8 @@ jobs:
       - name: Verify remote release tag
         id: release_tag
         env:
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_SHA: ${{ needs.build.outputs.commit }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.commit }}
         run: python tools/check_release_tag.py
 
       - name: Publish GitHub release
@@ -258,8 +291,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
-          RELEASE_SHA: ${{ needs.build.outputs.commit }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_SHA: ${{ needs.plan.outputs.commit }}
           EXISTING_TAG_SHA: ${{ steps.release_tag.outputs.existing_sha }}
         run: |
           set -euo pipefail
@@ -290,21 +323,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: python tools/release_notes.py publish --snapshot dist/release-notes.json --tag "$RELEASE_TAG"
 
       - name: Display screenshot in release notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: python tools/publish_screenshot.py release --tag "$RELEASE_TAG"
 
       - name: Archive published notes and reset consumed fragments
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
         run: >-
           python tools/release_notes.py archive --snapshot dist/release-notes.json

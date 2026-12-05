@@ -40,6 +40,7 @@ from wisc.ui.updates import UpdateController
 from wisc.ui.window import FramelessWindow, SideRail, TitleBar
 
 if TYPE_CHECKING:
+    from wisc.mods.curseforge import CurseForgeClient
     from wisc.services.discord_presence import DiscordPresence
 
 
@@ -286,6 +287,7 @@ class QtLauncherWindow(FramelessWindow):
         self.toasts: ToastHost | None = None
         self._logs_window: GameLogsWindow | None = None
         self._library = self._skins = self._mods = self._options = self._profile_editor = self._update_ready_page = None
+        self._curseforge: CurseForgeClient | None = None
         self._profile_return_page = "home"
         self._update_return_page = "home"
         self._current_page = "home"
@@ -480,12 +482,20 @@ class QtLauncherWindow(FramelessWindow):
             self.pages.addWidget(self._skins)
         return self._skins
 
+    def _curseforge_client(self) -> CurseForgeClient:
+        if self._curseforge is None:
+            from wisc.mods.curseforge import CurseForgeClient
+            self._curseforge = CurseForgeClient()
+        return self._curseforge
+
     @property
     def mods(self):
         if self._mods is None:
+            from wisc.mods.platform import ModPlatformClient
             from wisc.ui.mods import ModsPage
             self._mods = ModsPage(self.services, self._colors,
-                                  selected_profile=lambda: getattr(self.home.selected_profile, "id", None))
+                                  selected_profile=lambda: getattr(self.home.selected_profile, "id", None),
+                                  client=ModPlatformClient(curseforge=self._curseforge_client()))
             self._mods.progress_changed.connect(self._content_progress_changed)
             self._mods.loading_changed.connect(self._content_loading_changed)
             self._mods.body.currentChanged.connect(lambda _index: self._sync_back_button())
@@ -697,15 +707,21 @@ class QtLauncherWindow(FramelessWindow):
                 self._colors,
                 updater=self.updater,
                 progress=self._report_options_progress,
+                curseforge=self._curseforge_client(),
             )
             self._options.theme_requested.connect(self.apply_theme)
             self._options.accounts_changed.connect(self._refresh_home_account)
             self._options.settings_changed.connect(self._on_settings_changed)
+            self._options.curseforge_key_changed.connect(self._on_curseforge_key_changed)
             self._options.stack.currentChanged.connect(lambda _index: self._sync_back_button())
             if self.updater is not None:
                 self._sync_update_badges(self.updater.phase)
             self.pages.addWidget(self._options)
         return self._options
+
+    def _on_curseforge_key_changed(self) -> None:
+        if self._mods is not None:
+            self._mods.invalidate_curseforge()
 
     def _on_settings_changed(self, settings: dict) -> None:
         if self.presence is not None:

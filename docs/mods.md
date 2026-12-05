@@ -39,7 +39,7 @@ The custom title bar and top navigation stay visible. The content has the classi
    Mods-specific height or padding overrides, 5 px corners, and a mode-specific
    search hint; All/Enabled/Disabled, Add JARs, and Refresh for
    Installed, or source and sort selectors for Discover, initially Modrinth and
-   Popular. CurseForge also shows a key button for provider setup.
+   Popular.
    Closed selectors match the search field's 48 px height, dark background,
    and 5 px corners. The sort label sits inside its field alongside the value
    and chevron.
@@ -80,13 +80,17 @@ The custom title bar and top navigation stay visible. The content has the classi
   Modrinth project/version IDs retain their existing format. CurseForge IDs are
   namespaced as `cf:project` and `cf:project:file`, preventing collisions in
   installed identities, dependency planning, and update caches.
-- CurseForge requires a launcher API key. Open **Mods → Discover → CurseForge →
-  key button**, then follow the official CurseForge console link and save the
-  key. The native credential vault stores it separately from account sessions;
-  if that vault is unavailable, the key lasts only for this launcher session.
-  It is never written to profile/settings files. Deployments can supply
-  `WISC_CURSEFORGE_API_KEY` instead. API keys are sent only to the CurseForge API,
-  with API redirects disabled. The launcher does not use Prism's bundled key.
+- Official releases can include Wisc's CurseForge key. To add or replace a
+  personal key, open **Settings → Launcher → CurseForge API key**, follow the
+  CurseForge console link, and choose **Verify and save**. Wisc checks that the
+  key can search Minecraft mods before replacing any saved key. The native
+  credential vault stores personal keys separately from account sessions. If
+  the vault is unavailable, the key lasts for the current launcher session.
+  **Remove personal key** returns to the default connection.
+- Wisc uses the personal key first, then the `WISC_CURSEFORGE_API_KEY` environment
+  variable (or its legacy alias), then the key included in the build. Source
+  builds can use the same personal key setting or environment variable. Wisc
+  sends keys only to the CurseForge API, with redirects disabled.
 - CurseForge files without an API download URL require a manual download, as
   in Prism. The review links to each exact official file and asks for the
   downloaded JARs. Selection verifies the full checksum, size, and archive,

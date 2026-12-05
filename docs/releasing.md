@@ -1,6 +1,6 @@
 # Windows builds and GitHub releases
 
-GitHub Actions builds Wisc with Flet and PyInstaller, then wraps the
+GitHub Actions builds Wisc with PyInstaller, then wraps the Windows
 application folder in an Inno Setup installer. The executable uses an **onedir**
 bundle, and its company metadata and the installer's publisher are **Wisc**.
 Users can choose an installer or a portable ZIP; neither requires Python.
@@ -18,8 +18,20 @@ Minecraft still requires a suitable Java runtime.
 | Push a tag such as `v2.2.0` manually | Build and publish that tagged version; manual tags are also supported. |
 
 The workflow is [release.yml](../.github/workflows/release.yml). Its release and preview jobs
-use GitHub's built-in token with `contents: write`; you do not need to create a
-personal access token or add a repository secret.
+use GitHub's built-in token with `contents: write` for publication and screenshot updates.
+
+## CurseForge key for official packages
+
+In the GitHub repository, open **Settings → Secrets and variables → Actions**
+and add a repository secret named `CURSEFORGE_API_KEY` with the application key
+issued to Wisc. Confirm with CurseForge that Wisc's key can be distributed in
+public builds. The key is recoverable from the published packages.
+
+The workflow passes the secret as `WISC_BUILD_CURSEFORGE_API_KEY` to the Windows
+and Linux packaging steps on runs that publish a release. Those steps compile
+the value into the launcher from a temporary module under the ignored `build/`
+directory. Preview builds and releases built without the secret can use the
+personal key in **Settings → Launcher**.
 
 ## Publish a release
 

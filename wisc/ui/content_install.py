@@ -7,7 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Callable
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QFileSystemWatcher, QStandardPaths, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import QDialog, QFileDialog, QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 
 from wisc.mods.manager import InstallPlan, ModManager, ModUpdate, primary_content_file, primary_file
@@ -25,16 +25,58 @@ def manual_ready_ids(client: ModPlatformClient, files: list[dict]) -> set[str]:
     return {str(file.get("id", "")) for file in files if client.is_manual_file_ready(file)}
 
 
+def _downloads_directory() -> Path:
+    location = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+    return Path(location) if location else Path.home() / "Downloads"
+
+
 class ManualFiles(QWidget):
     files_selected = pyqtSignal(object)
     link_requested = pyqtSignal(str)
+    scan_requested = pyqtSignal(object)
 
     def __init__(self, parent: QWidget | None = None, *, extensions: str = "JAR files (*.jar)"):
         super().__init__(parent)
         self.extensions = extensions
+        self._last_pending_ids: frozenset[str] = frozenset()
+        self._watcher = QFileSystemWatcher(self)
+        self._watcher.directoryChanged.connect(self._schedule_scan)
+        self._scan_timer = QTimer(self)
+        self._scan_timer.setSingleShot(True)
+        self._scan_timer.setInterval(350)
+        self._scan_timer.timeout.connect(self._emit_scan)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._layout.setSpacing(8)
+
+    def _sync_watcher(self, pending: frozenset[str]) -> None:
+        if not pending:
+            self._scan_timer.stop()
+            if watched := self._watcher.directories():
+                self._watcher.removePaths(watched)
+            self._last_pending_ids = pending
+            return
+        downloads = _downloads_directory()
+        if downloads.is_dir():
+            target = str(downloads)
+            if target not in self._watcher.directories():
+                if watched := self._watcher.directories():
+                    self._watcher.removePaths(watched)
+                self._watcher.addPath(target)
+        if pending != self._last_pending_ids:
+            self._last_pending_ids = pending
+            self._emit_scan()
+
+    def _schedule_scan(self) -> None:
+        if self._last_pending_ids:
+            self._scan_timer.start()
+
+    def _emit_scan(self) -> None:
+        if not self._last_pending_ids:
+            return
+        downloads = _downloads_directory()
+        if downloads.is_dir():
+            self.scan_requested.emit(downloads)
 
     def display(self, files: list[dict], ready: set[str]) -> None:
         while self._layout.count():
@@ -43,9 +85,10 @@ class ManualFiles(QWidget):
                 widget.deleteLater()
         self.setVisible(bool(files))
         if not files:
+            self._sync_watcher(frozenset())
             return
-        self._layout.addWidget(text_label("Manual CurseForge downloads", theme.FONT_ROW_TITLE, bold=True))
-        hint = text_label("Download the exact official files, then select them here for verification.", theme.FONT_DETAIL, muted=True)
+        self._layout.addWidget(text_label("Blocked CurseForge downloads", theme.FONT_ROW_TITLE, bold=True))
+        hint = text_label("These authors don't allow automatic downloads. Click each file below to download it in your browser — Wisc detects it from your Downloads folder automatically, or you can pick it yourself.", theme.FONT_DETAIL, muted=True)
         hint.setWordWrap(True)
         self._layout.addWidget(hint)
         for file in files:
@@ -53,9 +96,11 @@ class ManualFiles(QWidget):
             button.setToolTip(str(file.get("manual_url", "")))
             button.clicked.connect(lambda checked=False, url=str(file.get("manual_url", "")): self.link_requested.emit(url))
             self._layout.addWidget(button)
-        select = GlassButton("Select downloaded files")
+        select = GlassButton("Pick files manually")
         select.clicked.connect(self._select)
         self._layout.addWidget(select)
+        pending = frozenset(str(file.get("id", "")) for file in files if str(file.get("id", "")) not in ready)
+        self._sync_watcher(pending)
 
     def _select(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Select official CurseForge downloads", "", self.extensions)
@@ -77,6 +122,7 @@ class ReviewDialog(QDialog):
         self.resize(600, 380)
         self._runner = runner
         self._task = LatestServiceTask(runner)
+        self._scan_task = LatestServiceTask(runner)
         self._closed = False
         self._busy = False
         layout = QVBoxLayout(self)
@@ -116,6 +162,7 @@ class ReviewDialog(QDialog):
     def _finished(self, result: int) -> None:
         self._closed = True
         self._task.close()
+        self._scan_task.close()
 
     def _accept(self) -> None:
         self.accept()
@@ -145,6 +192,11 @@ class ReviewDialog(QDialog):
             self.refresh()
 
         self._task.submit(operation, ready, failed)
+
+    def run_scan(self, operation: Callable, success: Callable) -> None:
+        if self._closed or self._busy:
+            return
+        self._scan_task.submit(operation, success, lambda _error: None)
 
     def refresh(self) -> None:
         """Update the confirmation's state after background validation."""
@@ -183,6 +235,7 @@ class ModInstallReview(ReviewDialog):
         self.manual = ManualFiles()
         self.manual.link_requested.connect(self.link_requested.emit)
         self.manual.files_selected.connect(self._manual_files)
+        self.manual.scan_requested.connect(self._scan_downloads)
         self.body.addWidget(self.manual)
         self.body.addStretch()
         self.refresh()
@@ -293,6 +346,28 @@ class ModInstallReview(ReviewDialog):
 
         self.run(operation, ready)
 
+    def _scan_downloads(self, directory: Path) -> None:
+        records = self._manual_records()
+        selection = self.selected.copy()
+        if not records:
+            return
+
+        def operation():
+            if not self.client.curseforge.scan_manual_downloads(records, directory):
+                return None
+            return self._resolve(selection)
+
+        def ready(result) -> None:
+            if result is None or self.selected != selection:
+                return
+            self._plans.clear()
+            self.plan, self._ready_ids = result
+            self._plans[frozenset(selection)] = result
+            self._manual_failed = False
+            self.refresh()
+
+        self.run_scan(operation, ready)
+
     def _accept(self) -> None:
         if self.confirm.isEnabled() and not self._closed:
             self.install_requested.emit(self.plan)
@@ -328,6 +403,7 @@ class ContentInstallReview(ReviewDialog):
         self.manual = ManualFiles(extensions="Pack files (*.zip *.mrpack)")
         self.manual.link_requested.connect(self.link_requested.emit)
         self.manual.files_selected.connect(self._manual_files)
+        self.manual.scan_requested.connect(self._scan_downloads)
         self.body.addWidget(self.manual)
         self.body.addStretch()
         self.refresh()
@@ -365,6 +441,24 @@ class ContentInstallReview(ReviewDialog):
 
         self.run(operation, ready)
 
+    def _scan_downloads(self, directory: Path) -> None:
+        file = self._file()
+        if not file.get("manual_required"):
+            return
+
+        def operation():
+            if not self.client.curseforge.scan_manual_downloads([file], directory):
+                return None
+            return manual_ready_ids(self.client, [file])
+
+        def ready(ids) -> None:
+            if ids is None:
+                return
+            self._ready_ids.update(ids)
+            self.refresh()
+
+        self.run_scan(operation, ready)
+
     def _accept(self) -> None:
         if self.confirm.isEnabled() and not self._closed:
             self.install_requested.emit(self.selected())
@@ -401,6 +495,7 @@ class PackInstallReview(ReviewDialog):
         self.manual = ManualFiles(extensions="Pack files (*.jar *.zip)")
         self.manual.link_requested.connect(self.link_requested.emit)
         self.manual.files_selected.connect(self._manual_files)
+        self.manual.scan_requested.connect(self._scan_downloads)
         self.body.addWidget(self.manual)
         self.body.addStretch()
         self.refresh()
@@ -442,6 +537,24 @@ class PackInstallReview(ReviewDialog):
             self.refresh()
 
         self.run(operation, ready)
+
+    def _scan_downloads(self, directory: Path) -> None:
+        manual = self.plan.manual_files(tuple(sorted(self.selected)))
+        if not manual:
+            return
+
+        def operation():
+            if not self.installer.client.curseforge.scan_manual_downloads(manual, directory):
+                return None
+            return manual_ready_ids(self.installer.client, manual)
+
+        def ready(ids) -> None:
+            if ids is None:
+                return
+            self._ready_ids = ids
+            self.refresh()
+
+        self.run_scan(operation, ready)
 
     def _accept(self) -> None:
         from wisc.services.profiles import new_instance_directory

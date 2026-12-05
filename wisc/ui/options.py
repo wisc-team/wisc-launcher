@@ -8,7 +8,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter
@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
 from wisc.core.storage import (
     DATA_DIR,
@@ -65,6 +66,9 @@ from wisc.ui.components import (
     text_label,
 )
 from wisc.ui.tasks import ServiceRunner
+
+if TYPE_CHECKING:
+    from wisc.mods.curseforge import CurseForgeClient
 
 
 def _open_folder(path: Path) -> None:
@@ -523,6 +527,7 @@ class OptionsPage(QWidget):
     theme_requested = pyqtSignal(str)
     settings_changed = pyqtSignal(dict)
     accounts_changed = pyqtSignal()
+    curseforge_key_changed = pyqtSignal()
     java_progress = pyqtSignal(str)
 
     def __init__(
@@ -533,6 +538,7 @@ class OptionsPage(QWidget):
         *,
         updater=None,
         progress: Callable[[str | None, int | None], None] | None = None,
+        curseforge: CurseForgeClient | None = None,
     ):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -541,6 +547,8 @@ class OptionsPage(QWidget):
         self._updater = updater
         self._progress_callback = progress
         self._settings = load_settings()
+        self._curseforge = curseforge
+        self._curseforge_token: int | None = None
         self._cards: list[OptionCard] = []
         self._switches: list[GlassSwitch] = []
         self._update_check_token: int | None = None
@@ -1416,6 +1424,39 @@ class OptionsPage(QWidget):
                 self._sync_launcher_fields,
             ),
         )
+        self._launch_combo = LauncherComboBox()
+        self._launch_combo.setMinimumWidth(220)
+        for key, text in (
+            ("Hide launcher", "Hide launcher (Default)"),
+            ("Keep launcher open", "Keep launcher open"),
+            ("Close launcher", "Close launcher"),
+        ):
+            self._launch_combo.addItem(text, key)
+        self._launch_combo.currentIndexChanged.connect(
+            lambda: self._persist("launch_action", str(self._launch_combo.currentData()))
+        )
+        content.addWidget(
+            _setting_row(
+                "Action on Launch",
+                "Choose what Wisc does when Minecraft starts.",
+                control=self._launch_combo,
+            )
+        )
+
+        self._logs_switch = GlassSwitch(
+            "Record logs to disk",
+            bool(self._settings.get("capture_logs", True)),
+            self._colors["btn_primary"],
+        )
+        self._logs_switch.toggled.connect(lambda v: self._persist("capture_logs", v))
+        self._switches.append(self._logs_switch)
+        content.addWidget(
+            _setting_row(
+                "Log Capture",
+                "Capture standard output to log files for crash inspection.",
+                control=self._logs_switch,
+            )
+        )
 
         self._discord_switch = GlassSwitch(
             "Share activity",
@@ -1477,41 +1518,83 @@ class OptionsPage(QWidget):
             )
         )
 
-        self._launch_combo = LauncherComboBox()
-        self._launch_combo.setMinimumWidth(220)
-        for key, text in (
-            ("Hide launcher", "Hide launcher (Default)"),
-            ("Keep launcher open", "Keep launcher open"),
-            ("Close launcher", "Close launcher"),
-        ):
-            self._launch_combo.addItem(text, key)
-        self._launch_combo.currentIndexChanged.connect(
-            lambda: self._persist("launch_action", str(self._launch_combo.currentData()))
-        )
-        content.addWidget(
-            _setting_row(
-                "Action on Launch",
-                "Choose what Wisc does when Minecraft starts.",
-                control=self._launch_combo,
-            )
-        )
-
-        self._logs_switch = GlassSwitch(
-            "Record logs to disk",
-            bool(self._settings.get("capture_logs", True)),
-            self._colors["btn_primary"],
-        )
-        self._logs_switch.toggled.connect(lambda v: self._persist("capture_logs", v))
-        self._switches.append(self._logs_switch)
-        content.addWidget(
-            _setting_row(
-                "Log Capture",
-                "Capture standard output to log files for crash inspection.",
-                control=self._logs_switch,
-            )
-        )
+        content.addWidget(self._curseforge_key_row())
         content.addStretch(1)
         self._sync_launcher_fields()
+
+    def _curseforge_key_row(self) -> GlassPanel:
+        extra = QWidget()
+        layout = QVBoxLayout(extra)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        controls = QWidget()
+        buttons = QHBoxLayout(controls)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        buttons.setSpacing(8)
+        layout.addWidget(controls)
+
+        field = GlassLineEdit()
+        field.setEchoMode(QLineEdit.EchoMode.Password)
+        field.setPlaceholderText("Personal API key")
+        field.setAccessibleName("Personal CurseForge API key")
+        field.setFixedHeight(theme.FIELD_HEIGHT)
+        buttons.addWidget(field, 1)
+        save = GlassButton("Verify and save", accented=True)
+        remove = GlassButton("Remove personal key")
+        console = GlassButton("CurseForge console")
+        for button in (save, remove, console):
+            button.setFixedHeight(theme.FIELD_HEIGHT)
+            buttons.addWidget(button)
+        console.clicked.connect(lambda: QDesktopServices.openUrl(QUrl("https://console.curseforge.com/")))
+        feedback = text_label("", theme.FONT_DETAIL, muted=True)
+        feedback.setWordWrap(True)
+        feedback.hide()
+        layout.addWidget(feedback)
+
+        def finish(message: str) -> None:
+            self._curseforge_token = None
+            controls.setEnabled(True)
+            feedback.setText(message)
+
+        def changed(message: str) -> None:
+            finish(message)
+            self.curseforge_key_changed.emit()
+
+        def submit(value: str | None) -> None:
+            if self._curseforge_token is not None:
+                return
+            if self._curseforge is None:
+                from wisc.mods.curseforge import CurseForgeClient
+                self._curseforge = CurseForgeClient()
+            client = self._curseforge
+
+            def operation() -> str:
+                if value is None:
+                    client.clear_api_key()
+                    return "Personal key removed."
+                if client.set_api_key(value):
+                    return "CurseForge key verified and saved."
+                return "CurseForge key verified for this session."
+
+            controls.setEnabled(False)
+            field.clear()
+            feedback.setText("Removing personal key…" if value is None else "Checking CurseForge access…")
+            feedback.show()
+            self._curseforge_token = self.runner.submit(
+                operation, changed, lambda error: finish(redact_credentials(str(error))),
+            )
+
+        save.setEnabled(False)
+        field.textChanged.connect(lambda value: save.setEnabled(bool(value.strip())))
+        field.returnPressed.connect(save.click)
+        save.clicked.connect(lambda: submit(field.text()))
+        remove.clicked.connect(lambda: submit(None))
+        return _setting_row(
+            "CurseForge API key",
+            "A personal key takes priority over the key included in official builds. Wisc uses the system credential vault when available.",
+            extra=extra,
+        )
 
     def _sync_launcher_fields(self) -> None:
         self._discord_switch.setChecked(bool(self._settings.get("discord_rpc", True)))
@@ -1822,3 +1905,6 @@ class OptionsPage(QWidget):
         if self._update_check_token is not None:
             self.runner.cancel(self._update_check_token)
             self._update_check_token = None
+        if self._curseforge_token is not None:
+            self.runner.cancel(self._curseforge_token)
+            self._curseforge_token = None

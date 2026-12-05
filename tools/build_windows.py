@@ -74,6 +74,7 @@ def build(version: str, compiler: Path | None) -> list[Path]:
 
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
+    from tools.build_bundle import build_launcher_bundle
     from tools.build_updater import build_updater
     updater = build_updater()
 
@@ -107,9 +108,8 @@ def build(version: str, compiler: Path | None) -> list[Path]:
         "--collect-submodules", "minecraft_launcher_lib",
         "--collect-submodules", "keyring.backends",
         "--copy-metadata", "keyring",
-        str(PROJECT_ROOT / "main.py"),
     ]
-    subprocess.run(command, cwd=work_dir, check=True)
+    build_launcher_bundle(command, PROJECT_ROOT / "main.py", work_dir)
 
     app_dir = work_dir / "dist" / APP_NAME
     if not (app_dir / f"{APP_NAME}.exe").is_file():

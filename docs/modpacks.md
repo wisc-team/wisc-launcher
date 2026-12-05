@@ -19,9 +19,10 @@ navigation.
   Versions view supports search, release filters, and pagination. Install uses
   the latest stable release by default, falling back to a prerelease when no
   stable release exists; a specific version can be selected in Versions.
-- CurseForge uses the existing API-key setup button and native credential vault.
-  Its key is sent only to the API. Local CurseForge exports also need API access
-  when their manifest references files that must be resolved online.
+- CurseForge uses the key included in official builds when available. Personal
+  keys can be managed in **Settings → Launcher → CurseForge API key**. Local
+  CurseForge exports also need API access to resolve files referenced by their
+  manifest.
 
 ## Imports and installation
 

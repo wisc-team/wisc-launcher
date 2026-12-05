@@ -191,7 +191,6 @@ def display_brand_font(size: int = 18) -> QFont:
     font = ui_font(size, family=DISPLAY_FONT_FAMILY)
     font.setWeight(QFont.Weight.Normal)
     font.setVariableAxis(font.Tag(b"wght"), 500.0)
-    font.setLetterSpacing(font.SpacingType.PercentageSpacing, 97.5)
     return font
 
 

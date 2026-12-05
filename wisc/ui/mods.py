@@ -295,10 +295,6 @@ class ModsPage(QWidget):
         self.updates.setMinimumWidth(132)
         self.updates.clicked.connect(self._updates_action)
         tools.addWidget(self.updates)
-        self.key_button = GlassButton("API key")
-        self.key_button.setFixedHeight(theme.FIELD_HEIGHT)
-        self.key_button.clicked.connect(self._configure_curseforge)
-        tools.addWidget(self.key_button)
         self.refresh_button = _RefreshButton()
         self.refresh_button.setFixedSize(theme.FIELD_HEIGHT, theme.FIELD_HEIGHT)
         self.refresh_button.setToolTip("Refresh")
@@ -721,6 +717,13 @@ class ModsPage(QWidget):
         self._detail_loaded = False
         self._reload_profiles(fresh=True)
 
+    def invalidate_curseforge(self) -> None:
+        for (_, provider), state in self._browse.items():
+            if provider == "curseforge":
+                state.loaded_key = None
+        if self._active and self.provider == "curseforge":
+            self.refresh()
+
     def _invalidate_reads(self) -> None:
         self._debounce.stop()
         for task in self._read_tasks:
@@ -793,7 +796,7 @@ class ModsPage(QWidget):
         self.profile_selector.setVisible(not packs)
         locked = self._busy or self._review is not None
         for field in (self.content_selector, self.profile_selector, self.search, self.provider_selector, self.sort,
-                      self.state_filter, self.release_filter, self.discover, self.installed, self.add, self.key_button, self.refresh_button):
+                      self.state_filter, self.release_filter, self.discover, self.installed, self.add, self.refresh_button):
             field.setEnabled(not locked)
         self.discover.setChecked(browse)
         self.installed.setChecked(not browse)
@@ -805,7 +808,6 @@ class ModsPage(QWidget):
         self.sort.setVisible(browse)
         self.state_filter.setVisible(not browse and mods)
         self.release_filter.setVisible(not browse and mods)
-        self.key_button.setVisible(browse and self.provider == "curseforge")
         self.add.setVisible(packs or (mods and not browse))
         self.add.setText("Import pack" if packs else "Add JARs")
         self.add.setEnabled(not locked and not self._is_running() and (packs or self._compatible()))
@@ -1521,46 +1523,6 @@ class ModsPage(QWidget):
         self._pack_plan = None
         if not self._closing:
             self.runner.submit(lambda: installer.discard(plan), lambda result: None, lambda error: self._notify(str(error)))
-
-    def _configure_curseforge(self) -> None:
-        if self._busy or self._review:
-            return
-        dialog = ReviewDialog("CurseForge setup", self.runner, self, action="Save key")
-        note = text_label("Use an API key registered for your launcher. Wisc stores it in the system credential vault when available.", theme.FONT_BODY)
-        note.setWordWrap(True)
-        dialog.body.addWidget(note)
-        field = GlassLineEdit()
-        field.setEchoMode(GlassLineEdit.EchoMode.Password)
-        field.setPlaceholderText("Launcher API key")
-        field.setAccessibleName("CurseForge launcher API key")
-        field.setFixedHeight(48)
-        dialog.body.addWidget(field)
-        get_key = GlassButton("Get an API key")
-        get_key.clicked.connect(lambda: self._open_link("https://console.curseforge.com/"))
-        dialog.body.addWidget(get_key)
-        clear = GlassButton("Clear key")
-        dialog.body.addWidget(clear)
-        dialog.finished.connect(lambda result: field.clear())
-
-        def saved(persisted: bool) -> None:
-            dialog.accept()
-            self._notify("CurseForge key saved securely." if persisted else "CurseForge key set for this session.")
-            self.refresh()
-
-        def save() -> None:
-            value = field.text()
-            field.clear()
-            dialog.run(lambda: self.client.curseforge.set_api_key(value), saved)
-
-        def removed(result) -> None:
-            dialog.accept()
-            self._notify("CurseForge key cleared.")
-            self.refresh()
-
-        dialog.confirm.clicked.disconnect()
-        dialog.confirm.clicked.connect(save)
-        clear.clicked.connect(lambda: dialog.run(self.client.curseforge.clear_api_key, removed))
-        self._show_review(dialog)
 
     def shutdown(self) -> None:
         if self._closing:

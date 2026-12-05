@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import threading
 from typing import Callable
 from urllib.parse import urlparse
@@ -25,6 +26,19 @@ LOADER_TYPES = {"forge": 1, "fabric": 4, "quilt": 5, "neoforge": 6}
 RELATIONS = {1: "embedded", 2: "optional", 3: "required", 4: "tool", 5: "incompatible", 6: "include"}
 CONTENT_CLASSES = {"mod": (6, "mc-mods"), "modpack": (4471, "modpacks"),
                    "resourcepack": (12, "texture-packs"), "shader": (6552, "shaders")}
+
+_BUNDLED_API_KEY = ""
+if getattr(sys, "frozen", False):
+    try:
+        from _wisc_release_config import CURSEFORGE_API_KEY as _BUNDLED_API_KEY
+    except ImportError:
+        pass
+
+_UNVERIFIED_FILE_ERROR = "CurseForge returned a file without a valid size and checksum."
+
+
+class _UnverifiedFileError(ValueError):
+    """Raised when a single CurseForge file record lacks a valid size or checksum."""
 
 
 def curseforge_project_id(value: int | str) -> str:
@@ -98,54 +112,61 @@ class CurseForgeClient(ModrinthClient):
     def _key(self) -> str:
         if self._api_key is not None:
             return self._api_key
-        return (os.environ.get("WISC_CURSEFORGE_API_KEY", "")
-                or os.environ.get("GR8_CURSEFORGE_API_KEY", "")
-                or self._credentials.get("api-key").get("access_token", ""))
+        return (self._credentials.get("api-key").get("access_token", "").strip()
+                or os.environ.get("WISC_CURSEFORGE_API_KEY", "").strip()
+                or os.environ.get("GR8_CURSEFORGE_API_KEY", "").strip()
+                or _BUNDLED_API_KEY)
 
     def set_api_key(self, value: str) -> bool:
         value = value.strip()
-        if not value or any(ord(char) < 32 or ord(char) > 126 for char in value):
+        if not value or any(not 33 <= ord(char) <= 126 for char in value):
             raise ValueError("Enter a valid CurseForge API key.")
-        self._api_key = value
+        result = self._fetch("/mods/search", {"gameId": 432, "classId": 6, "pageSize": 1}, api_key=value)
+        if not isinstance(result["data"], list):
+            raise ConnectionError("CurseForge returned an unexpected search response. Try again.")
         saved = self._credentials.put("api-key", {"access_token": value})
+        self._api_key = value
         self.clear_cache()
         return saved
 
     def clear_api_key(self) -> None:
-        self._api_key = ""
         self._credentials.delete("api-key")
+        self._api_key = None
         self.clear_cache()
 
     def _request(self, endpoint: str, params: dict | None = None, *, body: dict | None = None) -> dict:
         api_key = self._key()
         if not api_key:
-            raise ConnectionError("Set up a CurseForge API key in Discover to browse or install CurseForge content.")
-        key = ("curseforge", endpoint, tuple(sorted((params or {}).items())), repr(body))
+            raise ConnectionError("Add a CurseForge API key in Settings → Launcher to browse or install CurseForge content.")
+        key = ("curseforge", hashlib.sha256(api_key.encode("utf-8")).digest(), endpoint,
+               tuple(sorted((params or {}).items())), repr(body))
+        return self._cached_request(
+            key, lambda: self._fetch(endpoint, params, api_key=api_key, body=body),
+            ttl=30 if endpoint == "/mods/search" else self.CACHE_TTL,
+        )
 
-        def fetch() -> dict:
-            try:
-                headers = {**self.HEADERS, "x-api-key": api_key}
-                kwargs = {"headers": headers, "timeout": (5, 25), "allow_redirects": False}
-                operation = self._session().post if body is not None else self._session().get
-                kwargs.update({"json": body} if body is not None else {"params": params})
-                # Use the documented route: the trailing-slash variant can
-                # serve CDN-cached results from a different search query.
-                with operation(self.API + endpoint, **kwargs) as response:
-                    if response.status_code == 401:
-                        raise ConnectionError("CurseForge rejected the API key. Update it in Discover.")
-                    if response.status_code == 403:
-                        raise ConnectionError("CurseForge denied API access (HTTP 403). Check the key and its application access in the CurseForge console.")
-                    response.raise_for_status()
-                    if response.status_code != 200:
-                        raise ValueError("Unexpected CurseForge response.")
-                    data = response.json()
-                if not isinstance(data, dict) or "data" not in data:
-                    raise ValueError("Invalid CurseForge response.")
-                return data
-            except (requests.RequestException, ValueError) as error:
-                raise ConnectionError("CurseForge is unavailable. Check your connection and try again.") from error
-
-        return self._cached_request(key, fetch, ttl=30 if endpoint == "/mods/search" else self.CACHE_TTL)
+    def _fetch(self, endpoint: str, params: dict | None, *, api_key: str, body: dict | None = None) -> dict:
+        headers = {**self.HEADERS, "x-api-key": api_key}
+        kwargs = {"headers": headers, "timeout": (5, 25), "allow_redirects": False}
+        operation = self._session().post if body is not None else self._session().get
+        kwargs.update({"json": body} if body is not None else {"params": params})
+        try:
+            # The trailing-slash variant can serve cached results for a different query.
+            with operation(self.API + endpoint, **kwargs) as response:
+                if response.status_code == 401:
+                    raise ConnectionError("CurseForge rejected the key (HTTP 401). Check it in Settings → Launcher.")
+                if response.status_code == 403:
+                    raise ConnectionError("CurseForge denied API access (HTTP 403). Check your application's access in the CurseForge console.")
+                if response.status_code == 429:
+                    raise ConnectionError("CurseForge rate limit reached (HTTP 429). Try again later.")
+                if response.status_code != 200:
+                    raise ValueError("Unexpected CurseForge response.")
+                data = response.json()
+            if not isinstance(data, dict) or "data" not in data:
+                raise ValueError("Invalid CurseForge response.")
+            return data
+        except (requests.RequestException, ValueError):
+            raise ConnectionError("CurseForge is unavailable. Check your connection and try again.") from None
 
     @staticmethod
     def _project_number(project_id: str) -> int:
@@ -195,7 +216,7 @@ class CurseForgeClient(ModrinthClient):
                 hashes[algorithm] = value
         size_limit = MAX_PACK_BYTES if content_type == "modpack" else MAX_JAR_BYTES
         if not hashes or type(data.get("fileLength")) is not int or not 0 < data["fileLength"] <= size_limit:
-            raise ValueError("CurseForge returned a file without a valid size and checksum.")
+            raise _UnverifiedFileError(_UNVERIFIED_FILE_ERROR)
         tags = [str(tag) for tag in data.get("gameVersions", [])]
         loaders = [tag.lower() for tag in tags if tag.lower() in LOADER_TYPES]
         url = data.get("downloadUrl") or ""
@@ -216,6 +237,13 @@ class CurseForgeClient(ModrinthClient):
                 "dependencies": [{"project_id": curseforge_project_id(dep["modId"]),
                                   "dependency_type": RELATIONS.get(dep.get("relationType"), "unknown")}
                                  for dep in data.get("dependencies", [])], "files": [file], "changelog": ""}
+
+    def _optional_file(self, data: dict, *, expected_project: str, content_type: str = "mod") -> dict | None:
+        """Parse a file record during version listing, skipping entries that lack size/checksum."""
+        try:
+            return self._file(data, expected_project=expected_project, content_type=content_type)
+        except _UnverifiedFileError:
+            return None
 
     def _ensure_project_url(self, project_id: str) -> None:
         if project_id not in self._project_urls:
@@ -256,6 +284,7 @@ class CurseForgeClient(ModrinthClient):
         number = self._project_number(project_id)
         self._ensure_project_url(project_id)
         versions = []
+        skipped_unverified = False
         for offset in range(0, 10000, 50):
             params = {"index": offset, "pageSize": 50}
             if minecraft_version:
@@ -268,7 +297,10 @@ class CurseForgeClient(ModrinthClient):
             if not isinstance(data, list):
                 raise ValueError("CurseForge returned an invalid file list.")
             for item in data:
-                version = self._file(item, expected_project=project_id)
+                version = self._optional_file(item, expected_project=project_id)
+                if version is None:
+                    skipped_unverified = True
+                    continue
                 if ((not minecraft_version or minecraft_version in version["game_versions"])
                         and (not loader or bool(set(tags).intersection(version["loaders"])))
                         and not version.get("_server_only")):
@@ -278,6 +310,8 @@ class CurseForgeClient(ModrinthClient):
                 break
         else:
             raise ValueError("CurseForge returned too many versions. Search within a Minecraft version.")
+        if not versions and skipped_unverified:
+            raise ValueError(_UNVERIFIED_FILE_ERROR)
         return sorted(versions, key=lambda version: version["date_published"], reverse=True)
 
     def compatible_version(self, project_id: str, minecraft_version: str, loader: str) -> dict:
@@ -319,13 +353,17 @@ class CurseForgeClient(ModrinthClient):
             raise ValueError("CurseForge returned a different project.")
         self._project(data, content_type=kind)
         versions = []
+        skipped_unverified = False
         for offset in range(0, 10000, 50):
             result = self._request(f"/mods/{number}/files", {"gameVersion": minecraft_version, "index": offset, "pageSize": 50})
             files = result["data"]
             if not isinstance(files, list):
                 raise ValueError("CurseForge returned an invalid content version list.")
             for item in files:
-                version = self._file(item, expected_project=project_id, content_type=kind)
+                version = self._optional_file(item, expected_project=project_id, content_type=kind)
+                if version is None:
+                    skipped_unverified = True
+                    continue
                 if minecraft_version in version["game_versions"] and not version.get("_server_only"):
                     if primary_content_file(version)["filename"].lower().endswith(".zip"):
                         versions.append(version)
@@ -334,6 +372,8 @@ class CurseForgeClient(ModrinthClient):
                 break
         else:
             raise ValueError("CurseForge returned too many content versions.")
+        if not versions and skipped_unverified:
+            raise ValueError(_UNVERIFIED_FILE_ERROR)
         return sorted(versions, key=lambda version: version["date_published"], reverse=True)
 
     def content_project(self, project_id: str, kind: str) -> dict:
@@ -349,13 +389,17 @@ class CurseForgeClient(ModrinthClient):
         number = self._project_number(project_id)
         self.modpack_project(project_id)
         versions = []
+        skipped_unverified = False
         for offset in range(0, 10000, 50):
             result = self._request(f"/mods/{number}/files", {"index": offset, "pageSize": 50})
             data = result["data"]
             if not isinstance(data, list):
                 raise ValueError("CurseForge returned an invalid modpack version list.")
             for item in data:
-                version = self._file(item, expected_project=project_id, content_type="modpack")
+                version = self._optional_file(item, expected_project=project_id, content_type="modpack")
+                if version is None:
+                    skipped_unverified = True
+                    continue
                 if not version.get("_server_only"):
                     versions.append(version)
             total = result.get("pagination", {}).get("totalCount")
@@ -363,6 +407,8 @@ class CurseForgeClient(ModrinthClient):
                 break
         else:
             raise ValueError("CurseForge returned too many modpack versions.")
+        if not versions and skipped_unverified:
+            raise ValueError(_UNVERIFIED_FILE_ERROR)
         return sorted(versions, key=lambda version: version["date_published"], reverse=True)
 
     def modpack_version(self, version_id: str) -> dict:
@@ -475,20 +521,51 @@ class CurseForgeClient(ModrinthClient):
         except OSError:
             return None
 
-    def register_manual_files(self, files: list[dict], paths: list[Path]) -> int:
-        matched = {}
+    def _match_manual_files(self, files: list[dict], paths: list[Path]) -> dict[str, Path]:
+        matched: dict[str, Path] = {}
         for file in files:
             if not file.get("manual_required"):
                 continue
             for path in paths:
-                if verify_curseforge_file(file, path) and zipfile.is_zipfile(path):
-                    matched[file["id"]] = path.resolve()
-                    break
+                try:
+                    if verify_curseforge_file(file, path) and zipfile.is_zipfile(path):
+                        matched[file["id"]] = path.resolve()
+                        break
+                except OSError:
+                    continue
+        if matched:
+            with self._manual_lock:
+                self._manual_files.update(matched)
+        return matched
+
+    def register_manual_files(self, files: list[dict], paths: list[Path]) -> int:
+        matched = self._match_manual_files(files, paths)
         if not matched:
             raise ValueError("These files do not match the required CurseForge versions. Download the files linked in this review.")
-        with self._manual_lock:
-            self._manual_files.update(matched)
         return len(matched)
+
+    def scan_manual_downloads(self, files: list[dict], directory: Path) -> int:
+        """Register matching .jar/.zip downloads from a watched folder without raising on misses."""
+        pending = [file for file in files if file.get("manual_required") and self.manual_file(file) is None]
+        if not pending or not directory.is_dir():
+            return 0
+        expected_sizes = {file["size"] for file in pending if isinstance(file.get("size"), int) and file["size"] > 0}
+        candidates: list[Path] = []
+        try:
+            for entry in directory.iterdir():
+                try:
+                    if (entry.is_symlink() or not entry.is_file()
+                            or entry.suffix.lower() not in {".jar", ".zip"}
+                            or entry.stat().st_size not in expected_sizes):
+                        continue
+                except OSError:
+                    continue
+                candidates.append(entry)
+        except OSError:
+            return 0
+        if not candidates:
+            return 0
+        return len(self._match_manual_files(pending, candidates))
 
     def download(self, file: dict, destination: Path, progress) -> None:
         if file.get("manual_required"):
