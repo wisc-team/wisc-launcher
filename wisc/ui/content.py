@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections import OrderedDict
-from math import hypot
+from math import ceil, hypot
 from pathlib import Path
+import sys
 from typing import Any
 
 from PyQt6.QtCore import (
-    QAbstractListModel, QModelIndex, QPoint, QRect, QRectF, QSize,
+    QAbstractListModel, QModelIndex, QPersistentModelIndex, QPoint, QRect, QRectF, QSize,
     QSortFilterProxyModel, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal, QObject,
 )
 from PyQt6.QtGui import (
@@ -17,17 +18,20 @@ from PyQt6.QtGui import (
     QTextCharFormat, QTextCursor, QTextDocument,
 )
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QListView, QPushButton, QSizePolicy,
+    QAbstractItemView, QHBoxLayout, QListView, QPushButton, QScrollBar, QSizePolicy,
     QStyle, QStyledItemDelegate, QStyleOptionButton, QTextBrowser, QWidget,
 )
 
 from wisc.mods.markdown import normalize_mod_markdown
-from wisc.ui import theme as theme
+from wisc.ui import performance, theme
+from wisc.ui.icons import ui_icon
 from wisc.ui.components import (
     REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, build_profile_actions_menu, compose_profile_surface,
-    enable_smooth_scroll, paint_glass, paint_profile_actions, paint_profile_caption, paint_switch,
-    reveal_wave_sample, reveal_wave_window, text_label,
+    enable_smooth_scroll, paint_glass, paint_inset_glass, paint_profile_actions, paint_profile_caption, paint_switch,
+    profile_surface_image_keys,
+    reduced_motion, reveal_wave_sample, reveal_wave_window, text_label,
 )
+from wisc.ui.content_text import ContentTextRenderer, TEXT_FLAGS
 from wisc.ui.images import ContentImages
 from wisc.ui.theme import GLASS_OPACITY, MUTED, TEXT, ui_font
 
@@ -158,6 +162,7 @@ class ContentFilterModel(QSortFilterProxyModel):
 
 
 class ContentItemDelegate(QStyledItemDelegate):
+    ICON_SIZE = 48
     HEIGHT = 96
 
     def __init__(self, view: "ContentList", images: ContentImages):
@@ -167,6 +172,7 @@ class ContentItemDelegate(QStyledItemDelegate):
         self.body_font = ui_font(theme.FONT_BODY)
         self.detail_font = ui_font(theme.FONT_DETAIL)
         self.action_font = ui_font(theme.FONT_DETAIL, bold=True)
+        self._text_renderer: ContentTextRenderer | None = None
 
     def sizeHint(self, option, index) -> QSize:
         return QSize(300, self.HEIGHT)
@@ -192,11 +198,19 @@ class ContentItemDelegate(QStyledItemDelegate):
             right -= width + 8
         return list(reversed(result))
 
+    @staticmethod
+    def surface_rect(rect: QRect) -> QRectF:
+        return QRectF(rect.adjusted(0, 0, -1, -theme.CONTENT_ROW_GAP))
+
+    @classmethod
+    def icon_rect(cls, rect: QRect) -> QRect:
+        return QRect(rect.x() + 16, rect.y() + 20, cls.ICON_SIZE, cls.ICON_SIZE)
+
     def paint(self, painter: QPainter, option, index) -> None:
         item = index.data(ITEM_ROLE)
         if item is None:
             return
-        bounds = QRectF(option.rect.adjusted(0, 0, -1, -8))
+        bounds = self.surface_rect(option.rect)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
         painter.save()
         opacity, dy = self.view.item_reveal_transform(option.rect)
@@ -208,8 +222,13 @@ class ContentItemDelegate(QStyledItemDelegate):
         paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
                     opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=bounds)
         accent = self.view.accent
-        image = self.images.get(item.icon) or self.images.fallback
-        icon_rect = QRect(option.rect.x() + 16, option.rect.y() + 20, 48, 48)
+        limit = ceil(self.ICON_SIZE * painter.device().devicePixelRatioF())
+        image = self.images.get(item.icon, limit)
+        if image is None:
+            if item.icon:
+                self.view.watch_icon(self.images.key(item.icon, limit), index)
+            image = self.images.fallback
+        icon_rect = self.icon_rect(option.rect)
         if not image.isNull():
             fitted = image.size().scaled(icon_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
             target = QRect(QPoint(0, 0), fitted)
@@ -219,17 +238,27 @@ class ContentItemDelegate(QStyledItemDelegate):
         actions = self.action_rects(option.rect, item)
         right = actions[0][1].left() - 16 if actions else option.rect.right() - 16
         left = icon_rect.right() + 16
+        width = max(0, right - left)
         for text, font, color, top in (
             (item.title, self.title_font, TEXT, 12),
             (item.description, self.body_font, MUTED, 36),
             (item.details, self.detail_font, MUTED, 60),
         ):
+            single_line = " ".join(text.split())
+            if not single_line or not width:
+                continue
+            rect = QRect(left, option.rect.y() + top, width, 20)
+            # The middle dot is already supported by the Windows UI font.
+            if sys.platform == "win32" and not single_line.replace("·", "").isascii():
+                if self._text_renderer is None:
+                    self._text_renderer = ContentTextRenderer.shared(self.images.runner)
+                    self._text_renderer.ready.connect(self.view.viewport().update)
+                if self._text_renderer.paint(painter, rect, single_line, font, color):
+                    continue
             painter.setFont(font)
             painter.setPen(QColor(color))
-            single_line = " ".join(text.split())
-            value = painter.fontMetrics().elidedText(single_line, Qt.TextElideMode.ElideRight, max(0, right - left))
-            painter.drawText(QRect(left, option.rect.y() + top, max(0, right - left), 20),
-                             Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextSingleLine, value)
+            value = painter.fontMetrics().elidedText(single_line, Qt.TextElideMode.ElideRight, width)
+            painter.drawText(rect, TEXT_FLAGS, value)
         for action, rect in actions:
             enabled = action.enabled and self.view.actions_enabled
             if action.switch:
@@ -241,7 +270,7 @@ class ContentItemDelegate(QStyledItemDelegate):
                 painter.setBrush(accent)
                 painter.drawRoundedRect(QRectF(rect), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
             else:
-                paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_BUTTON, bounds=QRectF(rect))
+                paint_inset_glass(self.view.viewport(), painter, radius=theme.RADIUS_BUTTON, bounds=QRectF(rect))
             if action.key == "install" and action.label == "Install":
                 ink = self.view.on_accent if action.primary and enabled else QColor(TEXT if enabled else MUTED)
                 painter.setPen(QPen(ink, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
@@ -293,6 +322,7 @@ class ContentList(QListView):
         self.setUniformItemSizes(True)
         self.setLayoutMode(QListView.LayoutMode.Batched)
         self.setBatchSize(100)
+        self.setUniformItemSizes(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -302,6 +332,8 @@ class ContentList(QListView):
         enable_smooth_scroll(self)
         attach_bottom_fade(self)
         self.source = ContentListModel(self)
+        self._pending_icon_rows: dict[str, set[QPersistentModelIndex]] = {}
+        self.source.modelReset.connect(self._pending_icon_rows.clear)
         self.proxy = ContentFilterModel(self)
         self.proxy.setSourceModel(self.source)
         self.setModel(self.proxy)
@@ -331,6 +363,9 @@ class ContentList(QListView):
 
     def reveal_wave(self, origin: QPoint | None = None) -> None:
         self._wave_anim.stop()
+        if reduced_motion(self):
+            self._on_wave_step(1.0)
+            return
         self._wave_origin = origin if origin is not None else QPoint(0, 0)
         self._wave_progress = 0.0
         self._wave_anim.setStartValue(0.0)
@@ -347,9 +382,29 @@ class ContentList(QListView):
         start_t, span_t = reveal_wave_window(ratio)
         return reveal_wave_sample(self._wave_progress, start_t, span_t)
 
+    @performance.timed("content.paint")
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+
     def _image_ready(self, key: str) -> None:
+        rows = self._pending_icon_rows.pop(key, ())
         if self.isVisible():
-            self.viewport().update()
+            viewport = self.viewport()
+            for index in rows:
+                if index.isValid():
+                    rect = self.visualRect(QModelIndex(index)).intersected(viewport.rect())
+                    if not rect.isEmpty():
+                        viewport.update(rect.adjusted(0, -16, 0, 16))
+
+    def watch_icon(self, key: str, index: QModelIndex) -> None:
+        if self.delegate.images.is_pending(key):
+            self._pending_icon_rows.setdefault(key, set()).add(QPersistentModelIndex(index))
+
+    def hideEvent(self, event) -> None:
+        self._pending_icon_rows.clear()
+        self._wave_anim.stop()
+        self._wave_progress = 1.0
+        super().hideEvent(event)
 
     def set_accent(self, accent: str | QColor, foreground: str | QColor) -> None:
         self.accent, self.on_accent = QColor(accent), QColor(foreground)
@@ -364,7 +419,6 @@ class ContentList(QListView):
                                        Qt.MatchFlag.MatchExactly)
             if matches:
                 self.setCurrentIndex(matches[0])
-        self.doItemsLayout()
         self.verticalScrollBar().setValue(offset)
 
     def set_filter(self, query: str, state: str = "all") -> None:
@@ -427,9 +481,21 @@ class ContentList(QListView):
         if item is None:
             return
         menu = GlassMenu(self)
-        menu.addAction("View details", lambda: self.item_opened.emit(item))
+        menu.addAction(ui_icon("eye", theme.MUTED, theme.ICON_SM), "View details",
+                       lambda: self.item_opened.emit(item))
+        _action_icons = {
+            "install": "download",
+            "update": "download",
+            "enable": "power",
+            "disable": "power",
+            "remove": "trash",
+            "delete": "trash",
+            "folder": "folder",
+            "open_folder": "folder",
+        }
         for action in item.actions:
-            entry = menu.addAction(action.label, lambda checked=False, key=action.key:
+            icon = ui_icon(_action_icons.get(action.key, "info"), theme.MUTED, theme.ICON_SM)
+            entry = menu.addAction(icon, action.label, lambda checked=False, key=action.key:
                                    self.action_requested.emit(item, key))
             entry.setEnabled(action.enabled and self.actions_enabled)
         menu.exec(event.globalPos())
@@ -441,12 +507,19 @@ class ProfileCardDelegate(ContentItemDelegate):
 
     def __init__(self, view: "ProfileGrid", images: ContentImages):
         super().__init__(view, images)
-        self.surfaces: OrderedDict[tuple, QPixmap] = OrderedDict()
+        self.surfaces: OrderedDict[tuple, tuple[QPixmap, frozenset[str]]] = OrderedDict()
         self._bytes = 0
 
     def clear(self) -> None:
         self.surfaces.clear()
         self._bytes = 0
+
+    def invalidate_image(self, key: str) -> bool:
+        affected = [surface_key for surface_key, (_, sources) in self.surfaces.items() if key in sources]
+        for surface_key in affected:
+            pixmap, _ = self.surfaces.pop(surface_key)
+            self._bytes -= pixmap.width() * pixmap.height() * 4
+        return bool(affected)
 
     def sizeHint(self, option, index) -> QSize:
         return QSize(max(160, self.view.gridSize().width() - 12), 170)
@@ -461,16 +534,18 @@ class ProfileCardDelegate(ContentItemDelegate):
         profile = item.payload
         w, h = option.rect.width(), option.rect.height()
         scale = painter.device().devicePixelRatioF()
-        key = (item.key, w, h, scale)
-        surface = self.surfaces.get(key)
-        if surface is None:
-            surface = compose_profile_surface(str(profile.artwork), str(profile.icon), w, h, scale, self.images)
-            self.surfaces[key] = surface
+        artwork, icon = str(profile.artwork), str(profile.icon)
+        key = (item.key, artwork, icon, w, h, scale)
+        cached = self.surfaces.get(key)
+        if cached is None:
+            surface = compose_profile_surface(artwork, icon, w, h, scale, self.images)
+            self.surfaces[key] = surface, profile_surface_image_keys(self.images, artwork, icon)
             self._bytes += surface.width() * surface.height() * 4
             while self._bytes > 4 * 1024 * 1024 or len(self.surfaces) > 24:
-                _, old = self.surfaces.popitem(last=False)
+                _, (old, _) = self.surfaces.popitem(last=False)
                 self._bytes -= old.width() * old.height() * 4
         else:
+            surface, _ = cached
             self.surfaces.move_to_end(key)
         painter.save()
         opacity, dy = self.view.item_reveal_transform(option.rect)
@@ -529,9 +604,8 @@ class ProfileGrid(ContentList):
         self._resize_grid()
 
     def _image_ready(self, key: str) -> None:
-        if isinstance(self.delegate, ProfileCardDelegate):
-            self.delegate.clear()
-        super()._image_ready(key)
+        if self.delegate.invalidate_image(key) and self.isVisible():
+            self.viewport().update()
 
     def hideEvent(self, event) -> None:
         self.delegate.clear()
@@ -596,9 +670,10 @@ class _PageArrowButton(QPushButton):
 class SkeletonList(QWidget):
     """Lightweight placeholder rows shown while content or pages are loading."""
 
-    def __init__(self, parent: QWidget | None = None, *, rows: int = 5):
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 5, scrollbar: QScrollBar | None = None):
         super().__init__(parent)
         self._rows = rows
+        self._scrollbar = scrollbar
         self._phase = 0
         self._timer = QTimer(self)
         self._timer.setInterval(80)
@@ -623,17 +698,18 @@ class SkeletonList(QWidget):
         base_alpha = round(14 + 12 * pulse)
         muted_alpha = round(9 + 8 * pulse)
         row_h = ContentItemDelegate.HEIGHT
-        available = max(1, (self.height() + 8) // row_h)
-        count = min(self._rows, available)
-        w = self.width()
+        count = min(self._rows, ceil(self.height() / row_h))
+        gutter = self._scrollbar.sizeHint().width() if self._scrollbar is not None else 0
+        w = max(1, self.width() - gutter)
         for i in range(count):
             y = i * row_h
-            bounds = QRectF(0, y, w - 1, row_h - 8)
-            paint_glass(self, painter, radius=theme.RADIUS_CARD, opacity=GLASS_OPACITY, bounds=bounds)
+            row = QRect(0, y, w, row_h)
+            paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=ContentItemDelegate.surface_rect(row))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, base_alpha))
-            painter.drawRoundedRect(QRectF(16, y + 20, 48, 48), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
-            left = 80
+            icon = ContentItemDelegate.icon_rect(row)
+            painter.drawRoundedRect(QRectF(icon), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+            left = icon.right() + 16
             max_bar = max(120, w - left - 76)
             title_w = min(220, max_bar * 0.42)
             desc_w = min(460, max_bar * 0.85)
@@ -649,7 +725,7 @@ class ContentPagination(QWidget):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setFixedHeight(28)
+        self.setFixedHeight(theme.RESULT_STATUS_HEIGHT)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(4)

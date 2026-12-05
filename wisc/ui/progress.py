@@ -2,12 +2,12 @@
 
 from dataclasses import dataclass
 
-from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRectF, Qt, QVariantAnimation, pyqtSignal
+from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRectF, QSignalBlocker, Qt, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath
 from PyQt6.QtWidgets import QProgressBar, QVBoxLayout, QWidget
 
 from wisc.ui import theme as theme
-from wisc.ui.components import find_artwork_background
+from wisc.ui.components import find_artwork_background, reduced_motion
 from wisc.ui.theme import TEXT, ui_font
 
 
@@ -208,6 +208,7 @@ class ProgressHost(QWidget):
 
     cancel_requested = pyqtSignal(str)
     active_changed = pyqtSignal(bool)
+    bottom_inset_changed = pyqtSignal(int)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
@@ -216,8 +217,8 @@ class ProgressHost(QWidget):
         self._active = False
         self._thin = True
         self._reveal = 0.0
+        self._bottom_inset = 0
         self._anim = QVariantAnimation(self)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_reveal_step)
         self._anim.finished.connect(self._on_reveal_finished)
 
@@ -229,11 +230,12 @@ class ProgressHost(QWidget):
         self.bar.setFont(ui_font(theme.FONT_DETAIL))
         self.bar.setProperty("thin", True)
         self.bar.setFixedHeight(6)
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
         layout.addWidget(self.bar)
         if parent is not None:
             parent.installEventFilter(self)
             self.hide()
-        self._render()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self.bar.set_chunk_colors(colors["btn_primary"], colors["btn_primary_text"])
@@ -259,6 +261,10 @@ class ProgressHost(QWidget):
         self.setGeometry(0, parent.height() - height + offset, parent.width(), height)
         if self.isVisible():
             self.raise_()
+        inset = max(0, height - offset)
+        if self._bottom_inset != inset:
+            self._bottom_inset = inset
+            self.bottom_inset_changed.emit(inset)
 
     def _on_reveal_step(self, value: object) -> None:
         self._reveal = float(value)
@@ -266,31 +272,42 @@ class ProgressHost(QWidget):
 
     def _on_reveal_finished(self) -> None:
         if not self._active:
-            self._reveal = 0.0
             if self.parentWidget() is not None:
                 self.hide()
+            self.bar.set_label_text("")
+            self._set_thin(True)
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(0)
+
+    def finish_transition(self) -> None:
+        self._anim.stop()
+        self._on_reveal_step(float(self._active))
+        self._on_reveal_finished()
 
     def _set_active(self, active: bool) -> None:
         if self._active == active:
             return
         self._active = active
         self.active_changed.emit(active)
-        if self.parentWidget() is None:
+        parent = self.parentWidget()
+        if parent is None:
+            self.finish_transition()
             return
-        self._anim.stop()
         if active:
             self._position_overlay()
             self.show()
             self.raise_()
-            self._anim.setDuration(200)
+        target = float(active)
+        if not parent.isVisible() or reduced_motion(self) or self._reveal == target:
+            self.finish_transition()
+            return
+        self._anim.stop()
+        with QSignalBlocker(self._anim):
+            self._anim.setDuration(200 if active else 180)
+            self._anim.setEasingCurve(QEasingCurve.Type.OutCubic if active else QEasingCurve.Type.InCubic)
             self._anim.setStartValue(self._reveal)
-            self._anim.setEndValue(1.0)
-            self._anim.start()
-        else:
-            self._anim.setDuration(160)
-            self._anim.setStartValue(self._reveal)
-            self._anim.setEndValue(0.0)
-            self._anim.start()
+            self._anim.setEndValue(target)
+        self._anim.start()
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
@@ -328,10 +345,7 @@ class ProgressHost(QWidget):
     def _render(self) -> None:
         if not self._operations:
             self._current_source = None
-            self.bar.set_label_text("")
-            self._set_thin(True)
-            self.bar.setRange(0, 1000)
-            self.bar.setValue(0)
+            # Keep the progress strip intact until it has slid out of view.
             self._set_active(False)
             return
         # Later starts win equal priorities; updates keep their original ordering.

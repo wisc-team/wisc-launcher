@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from math import ceil
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
@@ -14,7 +15,7 @@ from PyQt6.QtWidgets import (
 
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
-from wisc.ui.components import GlassPanel, artwork_image, asset_icon, text_label
+from wisc.ui.components import GlassPanel, artwork_image, asset_icon, paint_glass, text_label
 from wisc.ui.geometry import WindowGeometry
 from wisc.ui.theme import MUTED, TEXT, install_focus_cues
 
@@ -277,6 +278,33 @@ class _SideRailBackButton(QPushButton):
         painter.drawPath(path)
 
 
+class ChromeJoin(QWidget):
+    """Fill the inside corner where the two bars meet the page."""
+
+    def __init__(self, parent: QWidget, appearance: theme.GlassAppearance):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.apply_appearance(appearance)
+
+    def apply_appearance(self, appearance: theme.GlassAppearance) -> None:
+        self._radius = appearance.radius(theme.RADIUS_CARD)
+        size = ceil(self._radius)
+        self.setFixedSize(size, size)
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        radius = self._radius
+        corner = QPainterPath()
+        corner.moveTo(0, 0)
+        corner.lineTo(radius, 0)
+        corner.arcTo(QRectF(0, 0, radius * 2, radius * 2), 90, 90)
+        corner.closeSubpath()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setClipPath(corner)
+        paint_glass(self, painter, radius=0)
+
+
 class SideRail(GlassPanel):
     """Left icon rail: nav buttons stacked vertically with sliding highlight pill, settings pinned at bottom."""
 
@@ -295,7 +323,7 @@ class SideRail(GlassPanel):
     ]
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent, radius=theme.RADIUS_SQUARE, opacity=0.0)
+        super().__init__(parent, radius=theme.RADIUS_SQUARE)
         self.setFixedWidth(SIDE_RAIL_WIDTH)
 
         self._accent = theme.DEFAULT_ACCENT
@@ -439,7 +467,7 @@ class TitleBar(GlassPanel):
     navigation_requested = pyqtSignal(str)  # kept for compatibility; not emitted
 
     def __init__(self, window: QMainWindow):
-        super().__init__(radius=theme.RADIUS_SQUARE, opacity=0.0)
+        super().__init__(radius=theme.RADIUS_SQUARE)
         self._window = window
         self.setFixedHeight(TITLE_BAR_HEIGHT)
         row = QHBoxLayout(self)

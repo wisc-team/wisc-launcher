@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import importlib
 from math import ceil
 import os
@@ -24,9 +24,12 @@ from PyQt6.QtWidgets import (
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
 from wisc.core.themes import get_theme_names
-from wisc.ui import theme as theme
-from wisc.ui.components import ArtworkBackground, RadialPageReveal, StaggeredReveal, resolve_profile_icon_path, text_label
+from wisc.ui import performance, theme
+from wisc.ui.components import (
+    ArtworkBackground, RadialPageReveal, SmoothScrollFilter, StaggeredReveal, resolve_profile_icon_path, text_label,
+)
 from wisc.ui.home import HomePage, HomeProfile
+from wisc.ui.icons import refresh_themed_icons
 from wisc.ui.images import ContentImages
 from wisc.ui.intro import StartupIntroOverlay
 from wisc.ui.logs import GameLogsWindow
@@ -37,7 +40,7 @@ from wisc.ui.theme import (
 )
 from wisc.ui.toasts import ToastHost
 from wisc.ui.updates import UpdateController
-from wisc.ui.window import FramelessWindow, SideRail, TitleBar
+from wisc.ui.window import ChromeJoin, FramelessWindow, SideRail, TitleBar
 
 if TYPE_CHECKING:
     from wisc.mods.curseforge import CurseForgeClient
@@ -163,8 +166,10 @@ class _StartupData:
     profiles: list[HomeProfile]
     raw_profiles: dict[str, dict]
     presence: DiscordPresence
+    settings: dict[str, object] = field(default_factory=dict)
 
 
+@performance.timed("startup.prepare")
 def _prepare_startup(profiles: Sequence[HomeProfile] | None) -> _StartupData:
     from wisc.core.storage import DATA_DIR, load_settings, load_theme_choice
     from wisc.services.discord_presence import DiscordPresence, SkinPortraitCache
@@ -182,7 +187,7 @@ def _prepare_startup(profiles: Sequence[HomeProfile] | None) -> _StartupData:
         show_buttons=bool(settings.get("discord_rpc_show_buttons", True)),
         portrait_cache=SkinPortraitCache(DATA_DIR / "discord_portraits.json"),
     )
-    return _StartupData(theme_name, loaded_profiles, raw_profiles, presence)
+    return _StartupData(theme_name, loaded_profiles, raw_profiles, presence, settings)
 
 
 class _ContentBackdrop(QWidget):
@@ -198,10 +203,12 @@ class _ContentBackdrop(QWidget):
         self._home_gradient_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._home_gradient_anim.valueChanged.connect(self._on_home_gradient_step)
         self._cache: QImage | None = None
-        self._cache_key: tuple[int, int, float, str, bool] | None = None
+        self._cache_key: tuple[int, int, float, int] | None = None
 
     def _on_home_gradient_step(self, value: object) -> None:
         self._home_gradient_progress = float(value)
+        if self._home_gradient_progress <= 0.005:
+            self._cache = self._cache_key = None
         self.update()
 
     def set_home_gradient(self, enabled: bool) -> None:
@@ -210,10 +217,9 @@ class _ContentBackdrop(QWidget):
             return
         self._home_gradient = enabled
         target = 1.0 if enabled else 0.0
-        if not self.isVisible():
+        if not self.isVisible() or self._background.appearance.reduce_motion:
             self._home_gradient_anim.stop()
-            self._home_gradient_progress = target
-            self.update()
+            self._on_home_gradient_step(target)
             return
         self._home_gradient_anim.stop()
         self._home_gradient_anim.setStartValue(self._home_gradient_progress)
@@ -225,14 +231,17 @@ class _ContentBackdrop(QWidget):
         if w <= 0 or h <= 0:
             return None
         dpr = max(1.0, float(self.devicePixelRatioF()))
-        artwork_key = str(getattr(self._background, "_artwork", "") or "")
-        has_frosted = bool(getattr(self._background, "_artwork_images", {}).get(True))
-        key = (w, h, dpr, artwork_key, has_frosted)
-        if self._cache is not None and self._cache_key == key:
+        fading = bool(getattr(self._background, "is_fading", False))
+        artwork_revision = int(getattr(self._background, "artwork_revision", 0))
+        key = (w, h, dpr, artwork_revision)
+        if not fading and self._cache is not None and self._cache_key == key:
             return self._cache
 
-        img = QImage(max(1, ceil(w * dpr)), max(1, ceil(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
-        img.setDevicePixelRatio(dpr)
+        width, height = max(1, ceil(w * dpr)), max(1, ceil(h * dpr))
+        img = self._cache
+        if img is None or (img.width(), img.height(), img.devicePixelRatio()) != (width, height, dpr):
+            img = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
         img.fill(Qt.GlobalColor.transparent)
 
         painter = QPainter(img)
@@ -250,7 +259,7 @@ class _ContentBackdrop(QWidget):
         painter.end()
 
         self._cache = img
-        self._cache_key = key
+        self._cache_key = None if fading else key
         return img
 
     def paintEvent(self, event) -> None:
@@ -330,6 +339,7 @@ class QtLauncherWindow(FramelessWindow):
             lambda: _prepare_startup(profiles), self._finish_loading_home, self._startup_failed,
         )
 
+    @performance.timed("startup.finish_home")
     def _finish_loading_home(self, data: _StartupData) -> None:
         self._startup_token = None
         if self._closing:
@@ -351,7 +361,9 @@ class QtLauncherWindow(FramelessWindow):
             QMessageBox.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}")
             self.close()
 
+    @performance.timed("startup.build_home")
     def _build_home(self, data: _StartupData) -> None:
+        SmoothScrollFilter.set_scroll_distance(data.settings.get("scroll_distance"))
         self._profiles = data.profiles
         self._raw_profiles = data.raw_profiles
         self._colors = get_theme(data.theme_name)
@@ -360,9 +372,7 @@ class QtLauncherWindow(FramelessWindow):
         self.presence = data.presence
         self.presence.start()
         self.presence.set_page("home")
-        from wisc.core.storage import load_settings
-
-        selected_id = str(load_settings().get("last_selected_profile") or "") or None if self._raw_profiles else None
+        selected_id = str(data.settings.get("last_selected_profile") or "") or None if self._raw_profiles else None
         selected_profile = next((p for p in self._profiles if p.id == selected_id), None) if selected_id else None
         if selected_profile is not None:
             self.presence.set_selected_profile(self._raw_profiles.get(selected_profile.id))
@@ -373,9 +383,10 @@ class QtLauncherWindow(FramelessWindow):
             if selected_profile is not None
             else (self._profiles[0].artwork if self._profiles else ASSETS_DIR / "version-art" / "java-edition.webp")
         )
-        self._background_images = ContentImages(self.services, self)
+        self._background_images = ContentImages(self.services, self, priority=1)
         self._background_images.set_visible(True)
         self.background = ArtworkBackground(artwork, images=self._background_images)
+        self.background.set_appearance(theme.GlassAppearance.from_settings(data.settings))
         self.setCentralWidget(self.background)
         layout = QVBoxLayout(self.background)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -407,11 +418,13 @@ class QtLauncherWindow(FramelessWindow):
             images=ContentImages(self.services, self),
         )
         self.pages.addWidget(self.home)
+        self._chrome_join = ChromeJoin(content_container, self.background.appearance)
         self.progress_host = ProgressHost(content_container)
         self.progress_host.cancel_requested.connect(self._cancel_operation)
+        self.progress_host.bottom_inset_changed.connect(self.background.set_bottom_inset)
         self.toasts = ToastHost(self.background, self._colors["btn_primary"])
-        self.progress_host.active_changed.connect(
-            lambda active: self.toasts.set_bottom_offset((self.progress_host.sizeHint().height() + 8) if active else 0)
+        self.progress_host.bottom_inset_changed.connect(
+            lambda inset: self.toasts.set_bottom_offset(inset + min(inset, 8))
         )
         self.updater = UpdateController(
             self.services,
@@ -724,6 +737,17 @@ class QtLauncherWindow(FramelessWindow):
             self._mods.invalidate_curseforge()
 
     def _on_settings_changed(self, settings: dict) -> None:
+        SmoothScrollFilter.set_scroll_distance(settings.get("scroll_distance"))
+        appearance = theme.GlassAppearance.from_settings(settings)
+        if self._home_ready and appearance != self.background.appearance:
+            self.background.set_appearance(appearance)
+            self._chrome_join.apply_appearance(appearance)
+            if appearance.reduce_motion:
+                self._tab_reveal.stop()
+                self.progress_host.finish_transition()
+                self._content_container._home_gradient_anim.stop()
+                goal = float(self._current_page == "home")
+                self._content_container._on_home_gradient_step(goal)
         if self.presence is not None:
             self.presence.set_enabled(bool(settings.get("discord_rpc", True)))
             self.presence.set_options(
@@ -777,27 +801,59 @@ class QtLauncherWindow(FramelessWindow):
         if hasattr(self, "_content_container"):
             self._content_container.set_home_gradient(page == "home")
 
+    def _performance_buffers(self) -> dict[str, int]:
+        buffers = {}
+        if images := getattr(self.services, "_image_store", None):
+            buffers["image_cache"] = images.bytes
+            buffers["image_downloads_waiting_to_decode"] = sum(
+                len(images.requests[key].payload or b"") for key in images.queue
+            )
+        if text := getattr(self.services, "_content_text_renderer", None):
+            buffers["text_cache"] = text._cache_bytes
+        if self._library is not None:
+            buffers["library_cards"] = self._library.scroll.delegate._bytes
+        if self._home_ready:
+            background = self.background
+            artwork_frames = (*background._frames.values(), *background._artwork_prev_frames.values())
+            buffers["composed_artwork"] = sum(frame.width() * frame.height() * 4 for frame in artwork_frames)
+            if gradient := self._content_container._cache:
+                buffers["home_gradient"] = gradient.sizeInBytes()
+            if overlay := self._tab_reveal._overlay:
+                buffers["transition"] = sum(image.width() * image.height() * 4 for image in (
+                    overlay._pixmap, overlay._previous_pixmap, overlay._new_buffer, overlay._old_buffer,
+                ) if image is not None)
+        return buffers
+
+    @performance.timed("navigation.capture")
     def _capture_page_for_reveal(self, widget: QWidget | None) -> "QPixmap | None":
-        foreground = RadialPageReveal.capture_widget(self.pages, widget)
-        if foreground is None:
-            return None
-        dpr = max(1.0, float(foreground.devicePixelRatio()))
-        composed = foreground.copy()
-        composed.setDevicePixelRatio(dpr)
-        composed.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(composed)
-        origin = self.background.mapFromGlobal(self.pages.mapToGlobal(QPoint(0, 0)))
-        painter.save()
-        painter.translate(-origin.x(), -origin.y())
-        self.background.paint_artwork(painter, frosted=(widget is not self.home))
-        painter.restore()
-        if widget is self.home and hasattr(self, "_content_container"):
-            cache = self._content_container._ensure_cache()
-            if cache is not None:
+        def paint_backdrop(painter: QPainter) -> None:
+            origin = self.background.mapFromGlobal(self.pages.mapToGlobal(QPoint(0, 0)))
+            painter.save()
+            painter.translate(-origin.x(), -origin.y())
+            self.background.paint_artwork(painter, frosted=(widget is not self.home))
+            painter.restore()
+            if widget is self.home and (cache := self._content_container._ensure_cache()) is not None:
                 painter.drawImage(0, 0, cache)
-        painter.drawPixmap(0, 0, foreground)
-        painter.end()
-        return composed
+
+        return RadialPageReveal.capture_widget(self.pages, widget, backdrop=paint_backdrop)
+
+    def _show_page(self, page: str, target: QWidget) -> None:
+        self._tab_reveal.stop()
+        self._apply_page_backdrop(page)
+        previous = self.pages.currentWidget()
+        animate = not self.background.appearance.reduce_motion
+        previous_pixmap = (
+            self._capture_page_for_reveal(previous)
+            if animate and previous not in (None, target, self._loading_page)
+            else None
+        )
+        self.pages.setCurrentWidget(target)
+        performance.mark("navigation.visible")
+        if animate:
+            self._tab_reveal.reveal(
+                self.pages, target, origin=self._nav_origin(page, self.pages),
+                previous_pixmap=previous_pixmap, capture=lambda: self._capture_page_for_reveal(target),
+            )
 
     def _ensure_loading_page(self) -> QWidget:
         if self._loading_page is None:
@@ -811,6 +867,7 @@ class QtLauncherWindow(FramelessWindow):
             self.pages.addWidget(self._loading_page)
         return self._loading_page
 
+    @performance.timed("navigation.request")
     def navigate(self, page: str) -> None:
         if self._closing or not self._home_ready:
             return
@@ -829,33 +886,17 @@ class QtLauncherWindow(FramelessWindow):
         ):
             return
         self._current_page = page
+        performance.action("page." + page)
         if self.presence is not None:
             self.presence.set_page("settings" if page == "options" else ("library" if page == "installations" else page))
         self.title_bar.set_current_page(page)
-        self.side_rail.set_current_page(page)
+        self.side_rail.set_current_page(page, animate=not self.background.appearance.reduce_motion)
         attribute = attributes[page]
         self.progress_host.set_operation("navigation", None)
         if page == "home" or getattr(self, "_" + attribute) is not None or attribute in self._prepared_modules:
             if page == "home":
                 self._refresh_home_account()
-            target_widget = getattr(self, attribute)
-            prev_widget = self.pages.currentWidget()
-            self._tab_reveal.stop()
-            self._apply_page_backdrop(page)
-            prev_pixmap = (
-                self._capture_page_for_reveal(prev_widget)
-                if prev_widget not in (None, target_widget, self._loading_page)
-                else None
-            )
-            self.pages.setCurrentWidget(target_widget)
-            target_pixmap = self._capture_page_for_reveal(target_widget)
-            self._tab_reveal.reveal(
-                self.pages,
-                target_widget,
-                origin=self._nav_origin(page, self.pages),
-                previous_pixmap=prev_pixmap,
-                target_pixmap=target_pixmap,
-            )
+            self._show_page(page, getattr(self, attribute))
             return
         title = {"library": "Library", "skins": "Skins", "mods": "Mods & Modpacks", "options": "Settings"}[attribute]
         self.progress_host.set_operation("navigation", title, priority=10, show_text=False)
@@ -915,23 +956,7 @@ class QtLauncherWindow(FramelessWindow):
                         subpage = self._pending_options_subpage
                         self._pending_options_subpage = None
                         target_widget.show_subpage(subpage, animate=False)
-                    prev_widget = self.pages.currentWidget()
-                    self._tab_reveal.stop()
-                    self._apply_page_backdrop(page)
-                    prev_pixmap = (
-                        self._capture_page_for_reveal(prev_widget)
-                        if prev_widget not in (None, target_widget, self._loading_page)
-                        else None
-                    )
-                    self.pages.setCurrentWidget(target_widget)
-                    target_pixmap = self._capture_page_for_reveal(target_widget)
-                    self._tab_reveal.reveal(
-                        self.pages,
-                        target_widget,
-                        origin=self._nav_origin(page, self.pages),
-                        previous_pixmap=prev_pixmap,
-                        target_pixmap=target_pixmap,
-                    )
+                    self._show_page(page, target_widget)
                 except Exception as error:
                     failed(error)
 
@@ -954,6 +979,7 @@ class QtLauncherWindow(FramelessWindow):
         if not self._closing and self._library is None and "library" not in self._prepared_modules and "installations" not in self._preparations:
             self._start_preparation("installations", "library")
 
+    @performance.timed("home.refresh_account")
     def _refresh_home_account(self) -> None:
         from wisc.core.storage import get_active_account
 
@@ -1620,6 +1646,7 @@ class QtLauncherWindow(FramelessWindow):
             self.updater.set_accent(colors["btn_primary"])
         if self._logs_window is not None:
             self._logs_window.set_accent(colors["btn_primary"])
+        refresh_themed_icons(self, colors)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1641,6 +1668,7 @@ class QtLauncherWindow(FramelessWindow):
         if intro is not None:
             intro.deleteLater()
         install_focus_cues().pointer_input()
+        performance.mark("startup.interactive")
         if self._home_ready and "library" not in self._prepared_modules:
             self._library_preload.start(75)
 
@@ -1658,16 +1686,130 @@ class QtLauncherWindow(FramelessWindow):
             self._shutdown()
 
 
-def run() -> None:
-    application = QApplication(sys.argv)
+def _write_crash_log(text: str) -> Path | None:
+    try:
+        from wisc.core.storage import get_data_dir
+        log_path = get_data_dir() / "launcher-errors.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists() and log_path.stat().st_size > 512 * 1024:
+            backup = log_path.with_suffix(".log.old")
+            log_path.replace(backup)
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with log_path.open("a", encoding="utf-8") as stream:
+            stream.write(f"[{timestamp}]\n{redact_credentials(text).rstrip()}\n\n")
+        return log_path
+    except Exception:
+        return None
+
+
+def _install_exception_handlers(window_holder: list[QtLauncherWindow | None]) -> None:
+    """Keep Qt UI/slot exceptions from aborting the process and log tracebacks."""
+    import traceback
+
+    lock = threading.Lock()
+    seen: set[tuple[str, str, int]] = set()
+    handling = threading.local()
+
+    def _error_key(exc_type, tb) -> tuple[str, str, int]:
+        frame = tb
+        while frame is not None and frame.tb_next is not None:
+            frame = frame.tb_next
+        if frame is not None:
+            return (exc_type.__name__, frame.tb_frame.f_code.co_filename, frame.tb_lineno)
+        return (exc_type.__name__, "", 0)
+
+    def _record_and_notify(exc_type, exc_value, exc_tb, *, source: str) -> Path | None:
+        if getattr(handling, "active", False):
+            return None
+        handling.active = True
+        try:
+            key = _error_key(exc_type, exc_tb)
+            with lock:
+                first_time = key not in seen
+                if first_time:
+                    seen.add(key)
+            if not first_time:
+                return None
+            formatted = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+            log_path = _write_crash_log(f"Unhandled {source} exception:\n{formatted}")
+            if sys.stderr is not None:
+                try:
+                    sys.stderr.write(formatted)
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+            window = window_holder[0]
+            if window is not None and getattr(window, "toasts", None) is not None:
+                summary = f"{exc_type.__name__}: {exc_value}".strip(": ")
+                if len(summary) > 140:
+                    summary = summary[:137] + "..."
+                QTimer.singleShot(
+                    0,
+                    lambda msg=summary: window.notify(msg, "error", "Unexpected launcher error"),
+                )
+            return log_path
+        finally:
+            handling.active = False
+
+    def _sys_excepthook(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        _record_and_notify(exc_type, exc_value, exc_tb, source="UI/main")
+
+    def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is SystemExit:
+            return
+        _record_and_notify(args.exc_type, args.exc_value, args.exc_traceback, source="thread")
+
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _thread_excepthook
+
+
+def run(started: float | None = None) -> None:
+    arguments = []
+    for argument in sys.argv:
+        if argument == "--perf" or argument.startswith("--perf="):
+            from tempfile import gettempdir
+
+            path = argument.partition("=")[2]
+            destination = Path(path) if path else Path(gettempdir()) / f"wisc-performance-{os.getpid()}.jsonl"
+            performance.current = performance.PerformanceLog(destination, started)
+        else:
+            arguments.append(argument)
+    application = QApplication(arguments)
+    recorder = performance.current
+    if recorder is not None:
+        recorder.attach(application)
     application.setApplicationName("Wisc")
     application.setStyle("Fusion")
-    window = QtLauncherWindow(defer_startup=True)
-    window.show()
+    window_holder: list[QtLauncherWindow | None] = [None]
+    _install_exception_handlers(window_holder)
+    try:
+        window = QtLauncherWindow(defer_startup=True)
+        window_holder[0] = window
+        if recorder is not None:
+            recorder.samples = window._performance_buffers
+        window.show()
+    except Exception as error:
+        import traceback
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        log_path = _write_crash_log(f"Fatal startup error:\n{formatted}")
+        detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
+        QMessageBox.critical(
+            None,
+            "Wisc — Startup Error",
+            f"Wisc encountered an unexpected error while starting:\n\n{type(error).__name__}: {error}{detail}",
+        )
+        if recorder is not None:
+            recorder.save()
+        sys.exit(1)
     exit_code = application.exec()
     window._shutdown()
     window.deleteLater()
     application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    if recorder is not None:
+        recorder.save()
     sys.exit(exit_code)
 
 

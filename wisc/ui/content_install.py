@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from PyQt6.QtCore import QFileSystemWatcher, QStandardPaths, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QPainter
 from PyQt6.QtWidgets import QDialog, QFileDialog, QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
 
 from wisc.mods.manager import InstallPlan, ModManager, ModUpdate, primary_content_file, primary_file
@@ -15,8 +16,13 @@ from wisc.core.credentials import redact_credentials
 from wisc.mods.modpacks import PackInstaller, PackPlan
 from wisc.ui import theme as theme
 from wisc.mods.platform import ModPlatformClient
-from wisc.ui.components import GlassButton, GlassLineEdit, LauncherComboBox, enable_smooth_scroll, text_label
+from wisc.ui.components import (
+    GlassButton, GlassLineEdit, LauncherComboBox, PageHeader, enable_smooth_scroll, find_artwork_background,
+    paint_glass, text_label,
+)
 from wisc.ui.content import ContentAction, ContentImages, ContentItem, ContentList, format_size
+from wisc.ui.icons import bind_button_icon
+from wisc.ui.live_glass import LiveReviewBackdrop
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 
 
@@ -92,11 +98,14 @@ class ManualFiles(QWidget):
         hint.setWordWrap(True)
         self._layout.addWidget(hint)
         for file in files:
-            button = GlassButton(("✓  " if str(file.get("id", "")) in ready else "↓  ") + str(file.get("filename", "Download")))
+            is_ready = str(file.get("id", "")) in ready
+            button = GlassButton(str(file.get("filename", "Download")))
+            bind_button_icon(button, "check" if is_ready else "download", size=theme.ICON_BTN)
             button.setToolTip(str(file.get("manual_url", "")))
             button.clicked.connect(lambda checked=False, url=str(file.get("manual_url", "")): self.link_requested.emit(url))
             self._layout.addWidget(button)
         select = GlassButton("Pick files manually")
+        bind_button_icon(select, "folder", size=theme.ICON_BTN)
         select.clicked.connect(self._select)
         self._layout.addWidget(select)
         pending = frozenset(str(file.get("id", "")) for file in files if str(file.get("id", "")) not in ready)
@@ -118,6 +127,7 @@ class ReviewDialog(QDialog):
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.setObjectName("contentReview")
+        self.setProperty("insetGlassControls", True)
         self.setMinimumSize(520, 280)
         self.resize(600, 380)
         self._runner = runner
@@ -125,10 +135,15 @@ class ReviewDialog(QDialog):
         self._scan_task = LatestServiceTask(runner)
         self._closed = False
         self._busy = False
+        background = find_artwork_background(self)
+        self._live_backdrop = (
+            LiveReviewBackdrop(self, background, runner)
+            if background is not None and background.appearance.live_review_glass else None
+        )
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(14)
-        layout.addWidget(text_label(title, theme.FONT_DIALOG_TITLE, bold=True))
+        layout.setSpacing(theme.PAGE_SPACING)
+        layout.addWidget(PageHeader(title))
         scroll = QScrollArea()
         scroll.setObjectName("contentScroll")
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -139,7 +154,7 @@ class ReviewDialog(QDialog):
         self.content.setObjectName("contentScrollBody")
         self.body = QVBoxLayout(self.content)
         self.body.setContentsMargins(0, 0, 8, 0)
-        self.body.setSpacing(12)
+        self.body.setSpacing(theme.CONTENT_ROW_GAP)
         scroll.setWidget(self.content)
         layout.addWidget(scroll, 1)
         self.error = text_label("", theme.FONT_DETAIL)
@@ -147,22 +162,36 @@ class ReviewDialog(QDialog):
         self.error.setVisible(False)
         layout.addWidget(self.error)
         footer = QHBoxLayout()
+        footer.setSpacing(theme.TOOLBAR_GAP)
         footer.addStretch()
         cancel = GlassButton("Cancel")
         cancel.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(cancel, "close", size=theme.ICON_BTN)
         cancel.clicked.connect(self.reject)
         self.confirm = GlassButton(action, accented=True)
         self.confirm.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(self.confirm, "check", size=theme.ICON_BTN)
         self.confirm.clicked.connect(self._accept)
         footer.addWidget(cancel)
         footer.addWidget(self.confirm)
         layout.addLayout(footer)
         self.finished.connect(self._finished)
 
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._live_backdrop is not None and self._live_backdrop.sample is not None:
+            painter = QPainter(self)
+            paint_glass(self, painter, radius=0, opacity=0.66, layer=self._live_backdrop.sample)
+        else:
+            painter = QPainter(self)
+            paint_glass(self, painter, radius=0)
+
     def _finished(self, result: int) -> None:
         self._closed = True
         self._task.close()
         self._scan_task.close()
+        if self._live_backdrop is not None:
+            self._live_backdrop.close()
 
     def _accept(self) -> None:
         self.accept()

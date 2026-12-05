@@ -13,7 +13,8 @@ from PyQt6.QtWidgets import (
 )
 
 from wisc.ui import theme as theme
-from wisc.ui.components import ElidedLabel, GlassButton, GlassPanel, enable_smooth_scroll, text_label
+from wisc.ui.components import ElidedLabel, GlassButton, GlassPanel, PageHeader, enable_smooth_scroll, text_label
+from wisc.ui.icons import bind_button_icon
 from wisc.ui.skin_viewer import SkinPreview
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 from wisc.ui.theme import MUTED, ui_font
@@ -194,13 +195,7 @@ class SkinsPage(QWidget):
         page_layout = QVBoxLayout(self)
         page_layout.setContentsMargins(*theme.PAGE_MARGINS)
         page_layout.setSpacing(theme.PAGE_SPACING)
-        header_bar = QWidget()
-        header_bar.setFixedHeight(theme.HEADER_HEIGHT)
-        header_layout = QHBoxLayout(header_bar)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.addWidget(text_label("Skins", theme.FONT_PAGE_TITLE, bold=True))
-        header_layout.addStretch(1)
-        page_layout.addWidget(header_bar)
+        page_layout.addWidget(PageHeader("Skins"))
 
         self.scroll = QScrollArea()
         self.scroll.setObjectName("skinsScroll")
@@ -217,19 +212,18 @@ class SkinsPage(QWidget):
         scroll_layout.setSpacing(0)
 
         workspace = QWidget()
-        workspace.setMaximumWidth(920)
         workspace.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         workspace_layout = QHBoxLayout(workspace)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
-        workspace_layout.setSpacing(20)
+        workspace_layout.setSpacing(theme.PAGE_SPACING)
 
-        preview_panel = GlassPanel()
+        preview_panel = GlassPanel(radius=theme.RADIUS_CARD)
         preview_panel.setMinimumWidth(360)
         preview_layout = QVBoxLayout(preview_panel)
         preview_layout.setContentsMargins(24, 20, 24, 20)
         preview_layout.setSpacing(12)
         preview_header = QHBoxLayout()
-        preview_header.addWidget(text_label("Preview", theme.FONT_LABEL, bold=True))
+        preview_header.addWidget(text_label("Preview", theme.FONT_SECTION_HEADING, bold=True))
         preview_header.addStretch(1)
         preview_header.addWidget(text_label("Drag to rotate", theme.FONT_DETAIL, muted=True))
         preview_layout.addLayout(preview_header)
@@ -259,7 +253,7 @@ class SkinsPage(QWidget):
         self._select_view("3d")
         workspace_layout.addWidget(preview_panel, 1)
 
-        details_panel = GlassPanel()
+        details_panel = GlassPanel(radius=theme.RADIUS_CARD)
         details_panel.setMinimumWidth(360)
         details_layout = QVBoxLayout(details_panel)
         details_layout.setContentsMargins(24, 20, 24, 20)
@@ -308,11 +302,13 @@ class SkinsPage(QWidget):
         self.manage = GlassButton("Manage on Ely.by", accented=True)
         self.manage.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
         self.manage.setCursor(Qt.CursorShape.PointingHandCursor)
+        bind_button_icon(self.manage, "external-link", size=theme.ICON_BTN)
         self.manage.clicked.connect(self._open_manager)
         details_layout.addWidget(self.manage)
         self.refresh = GlassButton("Refresh skin")
         self.refresh.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
         self.refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        bind_button_icon(self.refresh, "refresh", size=theme.ICON_BTN)
         self.refresh.clicked.connect(self._refresh)
         details_layout.addWidget(self.refresh)
 
@@ -339,9 +335,11 @@ class SkinsPage(QWidget):
         skin_row.setSpacing(8)
         self._upload_skin_btn = GlassButton("Upload Skin", accented=True)
         self._upload_skin_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self._upload_skin_btn, "folder", size=theme.ICON_BTN)
         self._upload_skin_btn.clicked.connect(lambda: self._pick_offline_cosmetic("skin"))
         self._clear_skin_btn = GlassButton("Reset Skin")
         self._clear_skin_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self._clear_skin_btn, "rotate-ccw", size=theme.ICON_BTN)
         self._clear_skin_btn.clicked.connect(lambda: self._clear_offline_cosmetic("skin"))
         skin_row.addWidget(self._upload_skin_btn, 1)
         skin_row.addWidget(self._clear_skin_btn)
@@ -351,9 +349,11 @@ class SkinsPage(QWidget):
         cape_row.setSpacing(8)
         self._upload_cape_btn = GlassButton("Upload Cape")
         self._upload_cape_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self._upload_cape_btn, "image", size=theme.ICON_BTN)
         self._upload_cape_btn.clicked.connect(lambda: self._pick_offline_cosmetic("cape"))
         self._clear_cape_btn = GlassButton("Clear Cape")
         self._clear_cape_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self._clear_cape_btn, "trash", size=theme.ICON_BTN)
         self._clear_cape_btn.clicked.connect(lambda: self._clear_offline_cosmetic("cape"))
         cape_row.addWidget(self._upload_cape_btn, 1)
         cape_row.addWidget(self._clear_cape_btn)
@@ -373,15 +373,7 @@ class SkinsPage(QWidget):
         details_layout.addStretch(1)
         workspace_layout.addWidget(details_panel, 1)
 
-        workspace_row = QHBoxLayout()
-        workspace_row.setContentsMargins(0, 0, 0, 0)
-        workspace_row.setSpacing(0)
-        workspace_row.addStretch(0)
-        workspace_row.addWidget(workspace, 1)
-        workspace_row.addStretch(0)
-
-        scroll_layout.addStretch(1)
-        scroll_layout.addLayout(workspace_row)
+        scroll_layout.addWidget(workspace)
         scroll_layout.addStretch(1)
         self.scroll.setWidget(scroll_content)
 
@@ -405,7 +397,7 @@ class SkinsPage(QWidget):
         locked_layout.addWidget(self._locked_badge, 0, Qt.AlignmentFlag.AlignHCenter)
         locked_layout.addSpacing(4)
 
-        self._locked_heading = text_label("Skins Are Locked", theme.FONT_PAGE_TITLE, bold=True)
+        self._locked_heading = text_label("Skins are locked", theme.FONT_DIALOG_TITLE, bold=True)
         self._locked_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
         locked_layout.addWidget(self._locked_heading)
 
@@ -417,7 +409,6 @@ class SkinsPage(QWidget):
         )
         self._locked_description.setWordWrap(True)
         self._locked_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._locked_description.setFont(QFont("Segoe UI", 10))
         locked_layout.addWidget(self._locked_description)
 
         locked_layout.addSpacing(10)
@@ -427,8 +418,8 @@ class SkinsPage(QWidget):
         self._accounts_btn = GlassButton("Go to Accounts", accented=True)
         self._accounts_btn.setFixedHeight(theme.BUTTON_HEIGHT)
         self._accounts_btn.setMinimumWidth(180)
-        self._accounts_btn.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
         self._accounts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        bind_button_icon(self._accounts_btn, "user-plus", size=theme.ICON_BTN)
         self._accounts_btn.clicked.connect(self.accounts_requested.emit)
         locked_buttons.addWidget(self._accounts_btn)
         locked_buttons.addStretch(1)

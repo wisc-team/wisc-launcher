@@ -3,26 +3,31 @@
 from itertools import count
 from queue import SimpleQueue
 from threading import Event, Lock, Thread
+from time import perf_counter
 from typing import Any, Callable
 
 from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 
+from wisc.ui import performance
+
 
 class ServiceRunner(QObject):
+    closing = pyqtSignal()
     _delivered = pyqtSignal(int, object, object)
 
-    def __init__(self, parent: QObject | None = None):
+    def __init__(self, parent: QObject | None = None, *, workers: int = 4, name: str = "services"):
         super().__init__(parent)
+        self._name = name
         self._ids = count(1)
         self._lock = Lock()
-        self._queue: SimpleQueue[tuple[int, Callable[[], Any]] | None] = SimpleQueue()
+        self._queue: SimpleQueue[tuple[int, Callable[[], Any], float | None] | None] = SimpleQueue()
         self._callbacks: dict[int, tuple[Callable, Callable]] = {}
         self._cancelled: set[int] = set()
         self._closed = False
         self._delivered.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
         self._workers = [
-            Thread(target=self._worker, name=f"Wisc worker {index}", daemon=True)
-            for index in range(1, 5)
+            Thread(target=self._worker, name=f"Wisc {name} {index}", daemon=True)
+            for index in range(1, workers + 1)
         ]
         for worker in self._workers:
             worker.start()
@@ -32,11 +37,16 @@ class ServiceRunner(QObject):
             item = self._queue.get()
             if item is None:
                 return
-            token, operation = item
+            token, operation, queued_at = item
+            del item
             with self._lock:
                 if self._closed or token in self._cancelled:
                     self._cancelled.discard(token)
+                    del operation
                     continue
+            started = perf_counter() if queued_at is not None else None
+            if started is not None:
+                performance.mark("worker.queue", lane=self._name, duration_ms=round((started - queued_at) * 1000, 2))
             try:
                 result = operation()
             except Exception as error:
@@ -49,6 +59,11 @@ class ServiceRunner(QObject):
                     emit = not self._closed and token not in self._cancelled
                 if emit:
                     self._delivered.emit(token, result, None)
+            finally:
+                # Idle workers should release decoded images and the last job's captured data.
+                operation = result = None
+                if started is not None:
+                    performance.mark("worker.run", lane=self._name, duration_ms=round((perf_counter() - started) * 1000, 2))
 
     def submit(self, operation: Callable[[], Any], success: Callable[[Any], None],
                failure: Callable[[Exception], None]) -> int:
@@ -57,9 +72,10 @@ class ServiceRunner(QObject):
                 raise RuntimeError("The launcher is closing.")
             token = next(self._ids)
             self._callbacks[token] = (success, failure)
-        self._queue.put((token, operation))
+        self._queue.put((token, operation, perf_counter() if performance.current is not None else None))
         return token
 
+    @performance.timed("worker.deliver")
     def _deliver(self, token: int, result: Any, error: Exception | None) -> None:
         with self._lock:
             self._cancelled.discard(token)
@@ -76,17 +92,19 @@ class ServiceRunner(QObject):
             self._callbacks.pop(token, None)
             self._cancelled.add(token)
 
-    def close(self) -> None:
+    def close(self, *, wait: bool = True) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             self._callbacks.clear()
             self._cancelled.clear()
+        self.closing.emit()
         for _ in self._workers:
             self._queue.put(None)
-        for worker in self._workers:
-            worker.join(timeout=0.05)
+        if wait:
+            for worker in self._workers:
+                worker.join(timeout=0.05)
 
 
 class LatestServiceTask:

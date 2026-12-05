@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import (
 from wisc.core.credentials import redact_credentials
 from wisc.ui import theme as theme
 from wisc.ui.components import GlassButton, GlassPanel, text_label
+from wisc.ui.icons import ui_pixmap
 
 MAX_VISIBLE_TOASTS = 4
 TOAST_WIDTH = 340
@@ -72,6 +73,17 @@ class _ToastCard(QWidget):
         outer.setContentsMargins(14, 10, 10, 10)
         outer.setSpacing(10)
 
+        kind_icon_name = {
+            "success": "check-circle",
+            "warning": "alert-triangle",
+            "error": "alert-circle",
+        }.get(spec.kind, "info")
+        icon_lbl = QLabel()
+        icon_lbl.setPixmap(ui_pixmap(kind_icon_name, accent_color.name(), theme.ICON_MD))
+        icon_lbl.setFixedSize(theme.ICON_MD, theme.ICON_MD)
+        icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        outer.addWidget(icon_lbl, 0, Qt.AlignmentFlag.AlignTop)
+
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
@@ -86,7 +98,7 @@ class _ToastCard(QWidget):
         text_col.addWidget(body_lbl)
         outer.addLayout(text_col, 1)
 
-        close_btn = GlassButton("", radius=theme.RADIUS_BUTTON, opacity=theme.GLASS_CARD_OPACITY)
+        close_btn = GlassButton("", radius=theme.RADIUS_BUTTON, opacity=theme.GLASS_OPACITY)
         close_btn.setFixedSize(24, 24)
         close_btn.setIconSize(QSize(12, 12))
         close_btn.setIcon(self._close_icon())

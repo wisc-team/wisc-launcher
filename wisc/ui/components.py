@@ -16,12 +16,13 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractButton, QAbstractItemView, QAbstractScrollArea, QApplication, QComboBox, QFrame, QGraphicsBlurEffect,
-    QGraphicsOpacityEffect, QGraphicsPixmapItem, QGraphicsScene, QLabel, QLineEdit, QListView, QMenu, QPushButton,
-    QScrollArea, QScrollBar, QSizePolicy, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget,
+    QGraphicsOpacityEffect, QGraphicsPixmapItem, QGraphicsScene, QHBoxLayout, QLabel, QLineEdit, QListView, QMenu,
+    QPushButton, QScrollArea, QScrollBar, QSizePolicy, QStyle, QStyledItemDelegate, QToolButton, QVBoxLayout, QWidget,
 )
 
 from wisc.core.paths import ASSETS_DIR
-from wisc.ui import theme as theme
+from wisc.core.themes import DEFAULT_SCROLL_DISTANCE, SCROLL_DISTANCE_STEPS
+from wisc.ui import performance, theme
 from wisc.ui.theme import GLASS_OPACITY, MUTED, SURFACE, TEXT, ui_font
 
 if TYPE_CHECKING:
@@ -35,28 +36,17 @@ def artwork_image(path: str) -> QPixmap:
 
 
 @lru_cache(maxsize=4)
-def frosted_image(path: str) -> QPixmap:
-    """Reuse bundled blur; render a cached image-only blur for other artwork."""
-    source = Path(path)
-    bundled = source.parent / "blurred" / source.name
-    if bundled.is_file():
-        return artwork_image(str(bundled))
+def frosted_image(path: str, radius: int = theme.DEFAULT_APPEARANCE.blur_radius) -> QPixmap:
+    """Blur artwork for standalone backgrounds without an image worker."""
+    from wisc.ui.images import blur_image
+
     image = artwork_image(path)
     if image.isNull():
         return image
-    image = image.scaledToWidth(min(image.width(), theme.ARTWORK_BLUR_LIMIT), Qt.TransformationMode.SmoothTransformation)
-    scene = QGraphicsScene()
-    item = scene.addPixmap(image)
-    effect = QGraphicsBlurEffect()
-    effect.setBlurRadius(theme.ARTWORK_BLUR_RADIUS)
-    item.setGraphicsEffect(effect)
-    scene.setSceneRect(item.boundingRect())
-    blurred = QPixmap(image.size())
-    blurred.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(blurred)
-    scene.render(painter, QRectF(blurred.rect()), scene.sceneRect())
-    painter.end()
-    return blurred
+    limit = theme.ARTWORK_BLUR_LIMIT
+    if max(image.width(), image.height()) > limit:
+        image = image.scaled(limit, limit, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return QPixmap.fromImage(blur_image(image.toImage(), radius))
 
 
 @lru_cache(maxsize=8)
@@ -136,18 +126,20 @@ def played_ago(timestamp: float | None) -> str:
 class ArtworkBackground(QWidget):
     """Shared artwork with strong Home shading and gentle fades on feature pages."""
 
+    bottom_inset_changed = pyqtSignal(int)
+
     def __init__(self, artwork: Path, parent: QWidget | None = None, *,
                  images: "ContentImages | None" = None):
         super().__init__(parent)
         self._artwork = str(artwork)
-        self._softened_artwork = self._find_softened_artwork()
+        self.appearance = theme.DEFAULT_APPEARANCE
         self._frosted = False
         self._frost_progress = 0.0
         self._frost_anim = QVariantAnimation(self)
         self._frost_anim.setDuration(380)
         self._frost_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._frost_anim.valueChanged.connect(self._on_frost_step)
-        self._artwork_prev_frame: QPixmap | None = None
+        self._artwork_prev_frames: dict[bool, QPixmap] = {}
         self._artwork_progress = 1.0
         self._artwork_anim = QVariantAnimation(self)
         self._artwork_anim.setDuration(240)
@@ -159,6 +151,8 @@ class ArtworkBackground(QWidget):
         self._images = images
         self._displayed_artwork = self._artwork
         self._artwork_images: dict[bool, QPixmap | None] = {}
+        self._artwork_revision = 0
+        self.bottom_inset = 0
         self._resize_refresh = QTimer(self)
         self._resize_refresh.setSingleShot(True)
         self._resize_refresh.setInterval(90)
@@ -174,23 +168,24 @@ class ArtworkBackground(QWidget):
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        if self._images is not None and not self._artwork_images:
+        if self._images is not None:
             self._refresh_artwork_images()
 
     def _refresh_artwork_images(self, ready_key: str | None = None) -> None:
         images = self._images
         if images is None:
             return
-        limit = min(2560, max(1920, ceil(max(self.width(), self.height()) * self.devicePixelRatioF() / 256) * 256))
-        blur_limit = min(limit, theme.ARTWORK_BLUR_LIMIT)
-        softened = self._softened_artwork or self._artwork
-        blur = self._softened_artwork is None
+        scale = self.devicePixelRatioF()
+        limit = tuple(min(2560, max(256, ceil(side * scale / 256) * 256))
+                      for side in (self.width(), self.height()))
+        blur_limit = min(max(limit), theme.ARTWORK_BLUR_LIMIT)
+        blur = self.appearance.blur_radius
         sharp_key = images.key(self._artwork, limit)
-        soft_key = images.key(softened, blur_limit, blur=blur)
+        soft_key = images.key(self._artwork, blur_limit, blur=blur)
         if ready_key is not None and ready_key not in (sharp_key, soft_key):
             return
         sharp = images.get(self._artwork, limit)
-        soft = images.get(softened, blur_limit, blur=blur)
+        soft = images.get(self._artwork, blur_limit, blur=blur)
         # Swap the cover and its glass rendition together so a slow decode
         # leaves the existing composition available for painting and resizing.
         if (sharp is None and not images.has_failed(sharp_key)) or (
@@ -208,12 +203,44 @@ class ArtworkBackground(QWidget):
             return
         self._artwork_images = artwork_images
         self._frames.clear()
+        self._artwork_revision += 1
         self.update()
 
-    def _find_softened_artwork(self) -> str | None:
-        source = Path(self._artwork)
-        bundled = source.parent / "blurred" / source.name
-        return str(bundled) if bundled.is_file() else None
+    def set_appearance(self, appearance: theme.GlassAppearance) -> None:
+        previous = self.appearance
+        if previous == appearance:
+            return
+        self.appearance = appearance
+        if previous.blur_radius != appearance.blur_radius:
+            if self._images is None:
+                self._frames.pop(True, None)
+                self._artwork_revision += 1
+            elif self.isVisible():
+                self._refresh_artwork_images()
+        if appearance.reduce_motion:
+            self._frost_anim.stop()
+            self._on_frost_step(float(self._frosted))
+            self._artwork_anim.stop()
+            self._on_artwork_step(1.0)
+        self.update()
+        for child in self.findChildren(QWidget):
+            if child.isVisible():
+                child.update()
+
+    @property
+    def artwork_revision(self) -> int:
+        """Monotonic counter incremented whenever the displayed artwork frame changes."""
+        return self._artwork_revision
+
+    def set_bottom_inset(self, inset: int) -> None:
+        if self.bottom_inset != inset:
+            self.bottom_inset = inset
+            self.bottom_inset_changed.emit(inset)
+
+    @property
+    def is_fading(self) -> bool:
+        """True while crossfading between two profile artworks."""
+        return self._artwork_progress < 1.0 and bool(self._artwork_prev_frames)
 
     def _on_frost_step(self, value: object) -> None:
         self._frost_progress = float(value)
@@ -225,6 +252,9 @@ class ArtworkBackground(QWidget):
         if self._frosted != frosted:
             self._frosted = frosted
             self._frost_anim.stop()
+            if self.appearance.reduce_motion:
+                self._on_frost_step(float(frosted))
+                return
             self._frost_anim.setStartValue(self._frost_progress)
             self._frost_anim.setEndValue(1.0 if frosted else 0.0)
             self._frost_anim.start()
@@ -233,6 +263,7 @@ class ArtworkBackground(QWidget):
         if self._home_shading != enabled:
             self._home_shading = enabled
             self._frames.clear()
+            self._artwork_revision += 1
             self.update()
             for child in self.findChildren(QWidget):
                 if child.isVisible():
@@ -241,7 +272,7 @@ class ArtworkBackground(QWidget):
     def _on_artwork_step(self, value: object) -> None:
         self._artwork_progress = float(value)
         if self._artwork_progress >= 1.0:
-            self._artwork_prev_frame = None
+            self._artwork_prev_frames.clear()
         self.update()
 
     def set_artwork(self, artwork: Path) -> None:
@@ -249,22 +280,26 @@ class ArtworkBackground(QWidget):
         if source == self._artwork:
             return
         self._artwork = source
-        self._softened_artwork = self._find_softened_artwork()
         if self._images is None:
+            self._displayed_artwork = source
             self._start_artwork_fade()
             self._frames.clear()
+            self._artwork_revision += 1
             self.update()
         else:
             self._refresh_artwork_images()
 
     def _start_artwork_fade(self) -> None:
-        prev = self._frames.get(self._frosted) or self._frames.get(False)
+        prev_frames = {
+            k: v for k, v in self._frames.items()
+            if v is not None and not v.isNull()
+        }
         self._artwork_anim.stop()
-        if prev is None or prev.isNull():
-            self._artwork_prev_frame = None
+        if not prev_frames or self.appearance.reduce_motion:
+            self._artwork_prev_frames.clear()
             self._artwork_progress = 1.0
             return
-        self._artwork_prev_frame = prev
+        self._artwork_prev_frames = prev_frames
         self._artwork_progress = 0.0
         self._artwork_anim.setStartValue(0.0)
         self._artwork_anim.setEndValue(1.0)
@@ -282,16 +317,10 @@ class ArtworkBackground(QWidget):
             self.paint_artwork(painter, frosted=True)
             painter.restore()
 
+    @performance.timed("backdrop.paint")
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        if self._artwork_prev_frame is not None and self._artwork_progress < 1.0:
-            painter.drawPixmap(0, 0, self._artwork_prev_frame)
-            painter.save()
-            painter.setOpacity(self._artwork_progress)
-            self._paint_current_artwork(painter)
-            painter.restore()
-        else:
-            self._paint_current_artwork(painter)
+        self._paint_current_artwork(painter)
 
     def paint_artwork(self, painter: QPainter, *, frosted: bool = False) -> None:
         """Reuse one opaque frame per size/DPR for the backdrop and glass controls."""
@@ -315,12 +344,29 @@ class ArtworkBackground(QWidget):
             self._frames[frosted] = frame
         if frosted or frame.size() != self.size():
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self._artwork_progress < 1.0 and self._artwork_prev_frames:
+            prev = (
+                self._artwork_prev_frames.get(frosted)
+                or self._artwork_prev_frames.get(self._frosted)
+                or self._artwork_prev_frames.get(False)
+                or self._artwork_prev_frames.get(True)
+            )
+            if prev is not None and not prev.isNull():
+                painter.drawPixmap(self.rect(), prev)
+                painter.save()
+                painter.setOpacity(painter.opacity() * self._artwork_progress)
+                painter.drawPixmap(self.rect(), frame)
+                painter.restore()
+                return
         painter.drawPixmap(self.rect(), frame)
 
     def _compose_artwork(self, painter: QPainter, *, frosted: bool) -> None:
         bounds = QRectF(self.rect())
         if self._images is None:
-            image = frosted_image(self._artwork) if frosted else artwork_image(self._artwork)
+            image = (
+                frosted_image(self._artwork, self.appearance.blur_radius)
+                if frosted else artwork_image(self._artwork)
+            )
         else:
             image = self._artwork_images.get(frosted)
         if image is not None:
@@ -371,25 +417,50 @@ def find_artwork_background(widget: QWidget) -> ArtworkBackground | None:
     return source if isinstance(source, ArtworkBackground) else None
 
 
+def reduced_motion(widget: QWidget) -> bool:
+    background = find_artwork_background(widget)
+    return background is not None and background.appearance.reduce_motion
+
+
 def paint_glass(widget: QWidget, painter: QPainter, *,
                 radius: float | tuple[float, float, float, float] = theme.RADIUS_BUTTON,
-                opacity: float = GLASS_OPACITY, bounds: QRectF | None = None) -> None:
+                opacity: float = GLASS_OPACITY, bounds: QRectF | None = None,
+                layer: tuple[QImage, QRect] | None = None) -> None:
     """Sample the shared backdrop in window coordinates; keep children sharp."""
     source = find_artwork_background(widget)
+    appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
     bounds = QRectF(widget.rect()) if bounds is None else bounds
-    clip = _rounded_rect_path(bounds, radius)
+    clip = _rounded_rect_path(bounds, appearance.radius(radius))
     painter.save()
     painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
-    painter.setClipPath(clip)
+    painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
     painter.fillRect(bounds, QColor(SURFACE))
-    if source is not None:
+    if layer is not None:
+        image, region = layer
+        painter.drawImage(QRectF(region), image)
+    elif source is not None:
         origin = source.mapFromGlobal(widget.mapToGlobal(QPoint(0, 0)))
         painter.translate(-origin.x(), -origin.y())
         source.paint_artwork(painter, frosted=True)
         painter.translate(origin.x(), origin.y())
     tint = QColor(SURFACE)
-    tint.setAlphaF(opacity)
+    tint.setAlphaF(appearance.opacity(opacity))
     painter.fillRect(bounds, tint)
+    painter.restore()
+
+
+def paint_inset_glass(widget: QWidget, painter: QPainter, *,
+                      radius: float | tuple[float, float, float, float],
+                      opacity: float = theme.GLASS_INSET_OPACITY, bounds: QRectF | None = None) -> None:
+    """Give a control contrast over the glass its parent has already painted."""
+    source = find_artwork_background(widget)
+    appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
+    bounds = QRectF(widget.rect()) if bounds is None else bounds
+    tint = QColor(TEXT)
+    tint.setAlphaF(opacity)
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.fillPath(_rounded_rect_path(bounds, appearance.radius(radius)), tint)
     painter.restore()
 
 
@@ -426,14 +497,57 @@ def draw_edge_glow(
 
 
 class GlassPanel(QWidget):
-    def __init__(self, parent: QWidget | None = None, *, radius: float = theme.RADIUS_PANEL,
-                 opacity: float = theme.GLASS_CARD_OPACITY):
+    def __init__(self, parent: QWidget | None = None, *,
+                 radius: float | tuple[float, float, float, float] = theme.RADIUS_PANEL,
+                 opacity: float = GLASS_OPACITY):
         super().__init__(parent)
         self._radius, self._opacity = radius, opacity
+        self.setProperty("insetGlassControls", True)
+
+    def paint_surface(self, painter: QPainter) -> None:
+        paint_glass(self, painter, radius=self._radius, opacity=self._opacity)
 
     def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        paint_glass(self, painter, radius=self._radius, opacity=self._opacity)
+        self.paint_surface(QPainter(self))
+
+
+class PageHeader(QWidget):
+    """A fixed title and action line used by the launcher's secondary pages."""
+
+    def __init__(self, title: str, *, height: int = theme.HEADER_HEIGHT):
+        super().__init__()
+        self.setFixedHeight(height)
+        self._row = QHBoxLayout(self)
+        self._row.setContentsMargins(0, 0, 0, 0)
+        self._row.setSpacing(12)
+        self.title = ElidedLabel(title)
+        self.title.setFont(ui_font(theme.FONT_PAGE_TITLE, bold=True))
+        self._row.addWidget(self.title, 1)
+
+    def add_action(self, widget: QWidget) -> None:
+        self._row.addWidget(widget)
+
+
+def paint_glass_control(widget: QWidget, painter: QPainter,
+                        radius: float | tuple[float, float, float, float],
+                        opacity: float = GLASS_OPACITY, *, pressed: bool = False) -> None:
+    enabled = widget.isEnabled()
+    focused = enabled and widget.hasFocus() and bool(widget.property("keyboardFocus"))
+    interaction = (
+        theme.GLASS_PRESSED_OPACITY if pressed and enabled
+        else theme.GLASS_HOVER_OPACITY if widget.underMouse() and enabled
+        else theme.GLASS_FOCUS_OPACITY if focused else 0.0
+    )
+    parent = widget.parentWidget()
+    while parent is not None and not isinstance(parent, ArtworkBackground):
+        if parent.property("insetGlassControls"):
+            paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_INSET_OPACITY + interaction / 2)
+            break
+        parent = parent.parentWidget()
+    else:
+        paint_glass(widget, painter, radius=radius, opacity=opacity + interaction)
+    if focused:
+        paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_FOCUS_HIGHLIGHT_OPACITY)
 
 
 class GlassButton(QPushButton):
@@ -452,28 +566,20 @@ class GlassButton(QPushButton):
             super().paintEvent(event)
             return
         painter = QPainter(self)
-        enabled = self.isEnabled()
-        focused = enabled and self.hasFocus() and bool(self.property("keyboardFocus"))
-        interaction = (theme.GLASS_PRESSED_OPACITY if self.isDown()
-                       else theme.GLASS_HOVER_OPACITY if self.underMouse() and enabled
-                       else theme.GLASS_FOCUS_OPACITY if focused else 0.0)
-        paint_glass(self, painter, radius=self._radius,
-                    opacity=min(1.0, self._opacity + interaction))
-        if focused:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(*theme.BUTTON_FOCUS_FILL))
-            painter.drawPath(_rounded_rect_path(QRectF(self.rect()), self._radius))
+        paint_glass_control(self, painter, self._radius, self._opacity, pressed=self.isDown())
         painter.end()
         super().paintEvent(event)
 
 
-def paint_switch(painter: QPainter, bounds: QRectF, checked: bool, accent: QColor, *, enabled: bool = True) -> None:
+def paint_switch(painter: QPainter, bounds: QRectF, checked: bool, accent: QColor, *,
+                 enabled: bool = True, focused: bool = False) -> None:
     """A borderless pill switch shared by painted Qt controls."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
     track = QColor(accent) if checked else QColor(theme.SWITCH_TRACK)
+    if enabled and focused:
+        track = track.lighter(150)
     track.setAlpha(theme.SWITCH_ON_ALPHA if enabled and checked
                    else theme.SWITCH_OFF_ALPHA if enabled else theme.SWITCH_DISABLED_ALPHA)
     painter.setBrush(track)
@@ -495,12 +601,13 @@ class GlassLineEdit(QLineEdit):
         super().__init__(parent)
         self._search_icon = search_icon
         self._opacity = opacity
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover)
         if search_icon:
             self.setTextMargins(26, 0, 0, 0)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        paint_glass(self, painter, radius=theme.RADIUS_FIELD, opacity=self._opacity)
+        paint_glass_control(self, painter, theme.RADIUS_FIELD, self._opacity)
         if self._search_icon:
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(QColor(MUTED), theme.STROKE_ICON, Qt.PenStyle.SolidLine,
@@ -668,8 +775,9 @@ class _DropdownItemDelegate(QStyledItemDelegate):
         painter.setFont(self.selector.font())
         painter.setPen(QColor(TEXT if enabled else MUTED))
         text_bounds = option.rect.adjusted(10, 0, -30, 0)
+        text_bounds = self.selector._paint_item_icon(painter, index.row(), text_bounds)
         label = painter.fontMetrics().elidedText(str(index.data() or ""),
-                                                Qt.TextElideMode.ElideRight, text_bounds.width())
+                                                Qt.TextElideMode.ElideRight, max(0, text_bounds.width()))
         painter.drawText(text_bounds, Qt.AlignmentFlag.AlignVCenter, label)
         if selected:
             painter.setPen(QPen(accent, theme.STROKE_ICON, Qt.PenStyle.SolidLine,
@@ -771,6 +879,7 @@ class _DropdownPopup(QWidget):
             self.move(self._target_pos)
             self.setWindowOpacity(max(0.0, min(1.0, progress * 2.2)))
             self._apply_unfold_mask(progress)
+            self.update()
             self.list.viewport().update()
 
     def _on_anim_finished(self) -> None:
@@ -784,6 +893,7 @@ class _DropdownPopup(QWidget):
             self._open_progress = 1.0
             self.clearMask()
             self.setWindowOpacity(1.0)
+            self.update()
             self.list.viewport().update()
 
     def open_animated(self, card_x: int, card_y: int, card_w: int, card_h: int, *, open_below: bool) -> None:
@@ -799,6 +909,7 @@ class _DropdownPopup(QWidget):
         self.setWindowOpacity(0.0)
         self._apply_unfold_mask(0.0)
         self.show()
+        self.update()
         self._anim.setDuration(230)
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
@@ -862,14 +973,19 @@ class _DropdownPopup(QWidget):
 class LauncherComboBox(QComboBox):
     """Shared glass selector with content sizing and a field-width popup."""
 
+    ICON_SOURCE_ROLE = Qt.ItemDataRole.UserRole + 1
+
     def __init__(self, parent: QWidget | None = None, *, height: int = 48,
                  min_width: int = 100, max_width: int = 280, prefix: str = "",
-                 opacity: float = GLASS_OPACITY):
+                 opacity: float = GLASS_OPACITY, images: "ContentImages | None" = None):
         super().__init__(parent)
         self._prefix = prefix
         self._opacity = opacity
+        self._images = images
         self._popup: _DropdownPopup | None = None
         self._popup_owner: QWidget | None = None
+        if images is not None:
+            images.ready.connect(self._on_item_icon_ready)
         self.setFixedHeight(height)
         self.setMinimumWidth(min_width)
         self.setMaximumWidth(max_width)
@@ -884,11 +1000,37 @@ class LauncherComboBox(QComboBox):
         label_width = max((metrics.horizontalAdvance(self.itemText(i))
                            for i in range(self.count())), default=metrics.horizontalAdvance(self.placeholderText()))
         prefix_width = metrics.horizontalAdvance(self._prefix) + 8 if self._prefix else 0
-        width = min(self.maximumWidth(), max(self.minimumWidth(), label_width + prefix_width + 44))
+        icon_width = self.iconSize().width() + theme.TOOLBAR_GAP if self._images is not None else 0
+        width = min(self.maximumWidth(), max(self.minimumWidth(), label_width + prefix_width + icon_width + 44))
         return QSize(width, self.minimumHeight())
 
     def minimumSizeHint(self) -> QSize:
         return QSize(self.minimumWidth(), self.minimumHeight())
+
+    def _icon_limit(self) -> int:
+        size = self.iconSize()
+        return ceil(max(size.width(), size.height()) * self.devicePixelRatioF())
+
+    def _on_item_icon_ready(self, key: str) -> None:
+        if self.isVisible() and key.startswith(f"{self._icon_limit()}:"):
+            self.update()
+            if self._popup is not None and self._popup.isVisible():
+                self._popup.list.viewport().update()
+
+    def _paint_item_icon(self, painter: QPainter, row: int, text_bounds: QRect) -> QRect:
+        if self._images is None or not (source := self.itemData(row, self.ICON_SOURCE_ROLE)):
+            return text_bounds
+        size = self.iconSize()
+        limit = self._icon_limit()
+        image = self._images.get(source, limit) or self._images.fallback
+        target = QRect(QPoint(), image.size().scaled(size, Qt.AspectRatioMode.KeepAspectRatio))
+        target.moveCenter(QPoint(text_bounds.left() + size.width() // 2, text_bounds.center().y()))
+        painter.save()
+        # Preserve the edges of small pixel-art icons when enlarging them.
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, max(image.width(), image.height()) >= limit)
+        painter.drawPixmap(target, image)
+        painter.restore()
+        return text_bounds.adjusted(size.width() + theme.TOOLBAR_GAP, 0, 0, 0)
 
     def view(self) -> QListView:
         if self._popup is None:
@@ -989,15 +1131,8 @@ class LauncherComboBox(QComboBox):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         is_open = self._popup is not None and self._popup.isVisible()
-        paint_glass(self, painter, radius=theme.RADIUS_FIELD,
-                    opacity=self._opacity + (theme.SELECTOR_OPEN_OPACITY if is_open
-                                             else theme.SELECTOR_HOVER_OPACITY if self.underMouse() else 0))
+        paint_glass_control(self, painter, theme.RADIUS_FIELD, self._opacity, pressed=is_open)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        accent = self.window().palette().color(QPalette.ColorRole.Highlight)
-        if self.hasFocus() and self.property("keyboardFocus"):
-            painter.setPen(QPen(accent, theme.STROKE_FOCUS))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), theme.RADIUS_FIELD, theme.RADIUS_FIELD)
         painter.setFont(self.font())
         left = 12
         if self._prefix:
@@ -1007,9 +1142,11 @@ class LauncherComboBox(QComboBox):
             left += prefix_width + 8
         painter.setPen(QColor(TEXT if self.isEnabled() else MUTED))
         label_bounds = self.rect().adjusted(left, 0, -32, 0)
+        label_bounds = self._paint_item_icon(painter, self.currentIndex(), label_bounds)
         label = painter.fontMetrics().elidedText(self.currentText() or self.placeholderText(),
                                                 Qt.TextElideMode.ElideRight, max(0, label_bounds.width()))
         painter.drawText(label_bounds, Qt.AlignmentFlag.AlignVCenter, label)
+        accent = self.window().palette().color(QPalette.ColorRole.Highlight)
         painter.setPen(QPen(accent if is_open else QColor(MUTED), theme.STROKE_CHEVRON, Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         x, y = self.width() - 17, self.height() / 2
@@ -1050,13 +1187,25 @@ def blur_pixmap(pixmap: QPixmap, radius: float = 18.0) -> QPixmap:
     return _cached_blur_pixmap(pixmap.cacheKey(), pixmap.width(), pixmap.height(), radius, pixmap)
 
 
+def _profile_soft_source(artwork_path: str) -> tuple[str, bool]:
+    source = Path(artwork_path)
+    bundled = source.parent / "blurred" / source.name
+    return (str(bundled), False) if bundled.is_file() else (artwork_path, True)
+
+
+def profile_surface_image_keys(images: "ContentImages", artwork_path: str, icon_path: str) -> frozenset[str]:
+    frosted_path, needs_blur = _profile_soft_source(artwork_path)
+    return frozenset((
+        images.key(artwork_path, 480),
+        images.key(frosted_path, 480, blur=needs_blur),
+        images.key(icon_path, 32),
+    ))
+
+
 def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, scale: float,
                             images: "ContentImages | None" = None) -> QPixmap:
     """Artwork/caption surface shared by shelf widgets and virtual library cards."""
     bounds = QRectF(0, 0, w, h).adjusted(1, 1, -1, -1)
-    source = Path(artwork_path)
-    bundled = source.parent / "blurred" / source.name
-    frosted_path = str(bundled) if bundled.is_file() else artwork_path
     surface = QPixmap(ceil(w * scale), ceil(h * scale))
     surface.setDevicePixelRatio(scale)
     surface.fill(Qt.GlobalColor.transparent)
@@ -1071,10 +1220,11 @@ def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, s
         frosted = card_frosted_thumbnail(artwork_path)
         icon = artwork_image(icon_path)
     else:
+        frosted_path, needs_blur = _profile_soft_source(artwork_path)
         artwork = images.get(artwork_path, 480)
-        frosted = images.get(frosted_path, 480) if bundled.is_file() else None
+        frosted = images.get(frosted_path, 480, blur=needs_blur)
         icon = images.get(icon_path, 32)
-    if frosted is None and artwork is not None:
+    if images is None and frosted is None and artwork is not None:
         frosted = blur_pixmap(artwork, 18.0)
     if artwork is not None:
         draw_cover(p, artwork, bounds)
@@ -1298,13 +1448,8 @@ class ProfileCard(QAbstractButton):
         self.title, self.details = title, details
         self._artwork, self._icon = str(artwork), str(icon)
         self._images = images
-        source = Path(artwork)
-        bundled = source.parent / "blurred" / source.name
-        self._frosted_artwork = str(bundled) if bundled.is_file() else self._artwork
         if images is not None:
-            self._image_keys = {images.key(self._artwork, 480),
-                                images.key(self._frosted_artwork, 480),
-                                images.key(self._icon, 32)}
+            self._image_keys = profile_surface_image_keys(images, self._artwork, self._icon)
             images.ready.connect(self._image_ready)
         self._accent = accent
         self._actions_menu: QMenu | None = None
@@ -1343,9 +1488,6 @@ class ProfileCard(QAbstractButton):
             if artwork_str != self._artwork:
                 artwork_changed = True
                 self._artwork = artwork_str
-                source = Path(artwork)
-                bundled = source.parent / "blurred" / source.name
-                self._frosted_artwork = str(bundled) if bundled.is_file() else self._artwork
         self.title = title
         self.details = details
         self._icon = icon_str
@@ -1354,9 +1496,7 @@ class ProfileCard(QAbstractButton):
         self.setToolTip(f"{title}\n{details}")
         if icon_changed or artwork_changed:
             if self._images is not None:
-                self._image_keys = {self._images.key(self._artwork, 480),
-                                    self._images.key(self._frosted_artwork, 480),
-                                    self._images.key(self._icon, 32)}
+                self._image_keys = profile_surface_image_keys(self._images, self._artwork, self._icon)
             self._surface = None
         self.update()
 
@@ -1553,6 +1693,8 @@ class StaggeredReveal(QObject):
     def reveal(self, container: QWidget, *, origin: QPoint | None = None,
                targets: list[QWidget] | None = None) -> None:
         self.stop()
+        if reduced_motion(container):
+            return
         gen = self._generation
         QTimer.singleShot(0, lambda: self._start_wave(container, origin, targets, gen, 0))
 
@@ -1774,48 +1916,61 @@ class _RadialRevealOverlay(QWidget):
             for x in (0.0, w)
             for y in (0.0, h)
         )
-        dpr = max(1.0, float(pixmap.devicePixelRatio()))
-        self._new_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
-        self._new_buffer.setDevicePixelRatio(dpr)
-        self._new_buffer.fill(Qt.GlobalColor.transparent)
+        self._new_buffer: QImage | None = None
         self._old_buffer: QImage | None = None
-        if self._previous_pixmap is not None:
-            self._old_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
-            self._old_buffer.setDevicePixelRatio(dpr)
-            self._old_buffer.fill(Qt.GlobalColor.transparent)
+        self.set_pixmap(pixmap)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
 
-    def set_progress(self, progress: float) -> None:
-        self._progress = max(0.0, min(1.0, float(progress)))
-        self.update()
+    def set_pixmap(self, pixmap: QPixmap) -> None:
+        self._pixmap = pixmap
+        self._new_buffer = self._old_buffer = None
+        opaque_previous = self._previous_pixmap is not None and not self._previous_pixmap.hasAlphaChannel()
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque_previous and not pixmap.hasAlphaChannel())
+        if pixmap.isNull():
+            return
+        dpr = max(1.0, float(pixmap.devicePixelRatio()))
+        self._new_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
+        self._new_buffer.setDevicePixelRatio(dpr)
+        if pixmap.hasAlphaChannel() and self._previous_pixmap is not None:
+            self._old_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
+            self._old_buffer.setDevicePixelRatio(dpr)
 
+    def set_progress(self, progress: float) -> None:
+        following = max(0.0, min(1.0, float(progress)))
+        radius = self._radius(max(self._progress, following))
+        self._progress = following
+        self.update(self._reveal_rect(radius))
+
+    def _radius(self, progress: float) -> float:
+        # InOutQuad matches the expansion and settling of the original reveal.
+        eased = 2.0 * progress * progress if progress < 0.5 else 1.0 - ((-2.0 * progress + 2.0) ** 2) / 2.0
+        return max(1.0, self._min_r + (self._max_r + self._feather_px - self._min_r) * eased)
+
+    def _reveal_rect(self, radius: float) -> QRect:
+        return QRectF(self._origin.x() - radius, self._origin.y() - radius,
+                      radius * 2.0, radius * 2.0).toAlignedRect().intersected(self.rect())
+
+    def release(self) -> None:
+        self._pixmap = QPixmap()
+        self._previous_pixmap = None
+        self._new_buffer = self._old_buffer = None
+
+    @performance.timed("navigation.animation_paint")
     def paintEvent(self, event) -> None:
         t = self._progress
-        if self._pixmap.isNull():
-            return
-        if t <= 0.001:
+        if t <= 0.001 or self._new_buffer is None or self._new_buffer.isNull():
             if self._previous_pixmap is not None:
                 painter = QPainter(self)
                 painter.drawPixmap(0, 0, self._previous_pixmap)
             return
 
-        # InOutQuad: smooth, readable expansion out of the tab button and gentle settle at the corners.
-        eased = 2.0 * t * t if t < 0.5 else 1.0 - ((-2.0 * t + 2.0) ** 2) / 2.0
-        end_r = self._max_r + self._feather_px
-        outer_r = max(1.0, self._min_r + (end_r - self._min_r) * eased)
+        outer_r = self._radius(t)
         inner_r = max(0.0, outer_r - self._feather_px)
         inner_stop = min(0.95, inner_r / outer_r) if outer_r > 0.0 else 0.0
         center_alpha = round(255 * min(1.0, t / 0.12))
 
-        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
-        clip_rect = QRectF(
-            self._origin.x() - outer_r,
-            self._origin.y() - outer_r,
-            outer_r * 2.0,
-            outer_r * 2.0,
-        ).intersected(rect)
-        clip_i = clip_rect.toAlignedRect().intersected(self.rect())
+        clip_i = self._reveal_rect(outer_r).intersected(event.rect())
         if clip_i.isEmpty():
             if self._previous_pixmap is not None:
                 painter = QPainter(self)
@@ -1856,6 +2011,9 @@ class _RadialRevealOverlay(QWidget):
             painter.setClipRect(clip_i)
             painter.drawImage(0, 0, self._old_buffer)
         else:
+            if self._previous_pixmap is not None:
+                # Source-over gives the same blend for an opaque target under the radial mask.
+                painter.drawPixmap(0, 0, self._previous_pixmap)
             painter.setClipRect(clip_i)
             painter.drawImage(0, 0, self._new_buffer)
 
@@ -1869,6 +2027,7 @@ class RadialPageReveal(QObject):
         self._feather_px = feather_px
         self._container: QWidget | None = None
         self._target: QWidget | None = None
+        self._effect: QGraphicsOpacityEffect | None = None
         self._previous_pixmap: QPixmap | None = None
         self._overlay: _RadialRevealOverlay | None = None
         self._generation = 0
@@ -1901,13 +2060,15 @@ class RadialPageReveal(QObject):
         if self._overlay is not None:
             try:
                 self._overlay.hide()
+                self._overlay.release()
                 self._overlay.deleteLater()
             except RuntimeError:
                 pass
             self._overlay = None
         if self._target is not None:
             try:
-                self._target.setGraphicsEffect(None)
+                if self._effect is not None and self._target.graphicsEffect() is self._effect:
+                    self._target.setGraphicsEffect(None)
                 self._target.update()
                 for area in self._target.findChildren(QAbstractScrollArea):
                     vp = area.viewport()
@@ -1916,10 +2077,12 @@ class RadialPageReveal(QObject):
             except RuntimeError:
                 pass
             self._target = None
+        self._effect = None
         self._previous_pixmap = None
 
     @staticmethod
-    def capture_widget(container: QWidget, widget: QWidget | None) -> QPixmap | None:
+    def capture_widget(container: QWidget, widget: QWidget | None,
+                       *, backdrop: Callable[[QPainter], None] | None = None) -> QPixmap | None:
         if widget is None or not container.isVisible() or container.width() <= 0 or container.height() <= 0:
             return None
         try:
@@ -1930,14 +2093,24 @@ class RadialPageReveal(QObject):
             dpr = max(1.0, float(container.devicePixelRatioF()))
             pixmap = QPixmap(int(round(container.width() * dpr)), int(round(container.height() * dpr)))
             pixmap.setDevicePixelRatio(dpr)
-            pixmap.fill(Qt.GlobalColor.transparent)
+            pixmap.fill(QColor(SURFACE) if backdrop is not None else Qt.GlobalColor.transparent)
             prev_effect = widget.graphicsEffect()
             was_enabled = prev_effect.isEnabled() if prev_effect is not None else False
-            if prev_effect is not None and was_enabled:
+            if was_enabled:
                 prev_effect.setEnabled(False)
-            widget.render(pixmap, QPoint(0, 0), flags=QWidget.RenderFlag.DrawChildren)
-            if prev_effect is not None and was_enabled:
-                prev_effect.setEnabled(True)
+            try:
+                if backdrop is None:
+                    widget.render(pixmap, QPoint(), flags=QWidget.RenderFlag.DrawChildren)
+                else:
+                    painter = QPainter(pixmap)
+                    try:
+                        backdrop(painter)
+                        widget.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
+                    finally:
+                        painter.end()
+            finally:
+                if was_enabled:
+                    prev_effect.setEnabled(True)
             return pixmap
         except RuntimeError:
             return None
@@ -1950,6 +2123,7 @@ class RadialPageReveal(QObject):
         origin: QPoint | None = None,
         previous_pixmap: QPixmap | None = None,
         target_pixmap: QPixmap | None = None,
+        capture: Callable[[], QPixmap | None] | None = None,
     ) -> None:
         self.stop()
         if not container.isVisible() or container.width() <= 0 or container.height() <= 0:
@@ -1957,22 +2131,42 @@ class RadialPageReveal(QObject):
         self._container = container
         self._target = target
         self._previous_pixmap = previous_pixmap
-        effect = QGraphicsOpacityEffect(target)
-        effect.setOpacity(0.0)
-        target.setGraphicsEffect(effect)
         container.installEventFilter(self)
-        self._begin(self._generation, origin, target_pixmap=target_pixmap)
+        if capture is not None and previous_pixmap is not None and not previous_pixmap.hasAlphaChannel():
+            self._show_overlay(container, QPixmap(), origin)
+        else:
+            self._effect = QGraphicsOpacityEffect(target)
+            self._effect.setOpacity(0.0)
+            target.setGraphicsEffect(self._effect)
 
-    def _begin(self, gen: int, origin: QPoint | None, *, target_pixmap: QPixmap | None = None) -> None:
+        generation = self._generation
+        if capture is None:
+            self._begin(generation, origin, target_pixmap=target_pixmap)
+        else:
+            QTimer.singleShot(0, lambda: self._begin(generation, origin, capture=capture))
+
+    def _begin(self, gen: int, origin: QPoint | None, *, target_pixmap: QPixmap | None = None,
+               capture: Callable[[], QPixmap | None] | None = None) -> None:
         if gen != self._generation or self._container is None or self._target is None:
             return
         container = self._container
         target = self._target
-        pixmap = target_pixmap if target_pixmap is not None and not target_pixmap.isNull() else self.capture_widget(container, target)
-        if pixmap is None:
+        pixmap = target_pixmap
+        if pixmap is None or pixmap.isNull():
+            pixmap = capture() if capture is not None else self.capture_widget(container, target)
+        if gen != self._generation:
+            return
+        if pixmap is None or pixmap.isNull():
             self.stop()
             return
+        if self._overlay is not None:
+            self._overlay.set_pixmap(pixmap)
+        else:
+            self._show_overlay(container, pixmap, origin)
+        self._anim.setDuration(self._duration_ms)
+        self._anim.start()
 
+    def _show_overlay(self, container: QWidget, pixmap: QPixmap, origin: QPoint | None) -> None:
         origin_pt = QPointF(origin) if origin is not None else QPointF(container.rect().center())
         self._overlay = _RadialRevealOverlay(
             container,
@@ -1985,8 +2179,6 @@ class RadialPageReveal(QObject):
         self._overlay.setGeometry(container.rect())
         self._overlay.show()
         self._overlay.raise_()
-        self._anim.setDuration(self._duration_ms)
-        self._anim.start()
 
     def _on_step(self, value: object) -> None:
         if self._overlay is not None:
@@ -2009,11 +2201,18 @@ class _ScrollAxis:
 class SmoothScrollFilter(QObject):
     """Exponential-glide scroll filter with 1:1 touchpad passthrough and keyboard support."""
 
+    _default_step_px = SCROLL_DISTANCE_STEPS[DEFAULT_SCROLL_DISTANCE]
+
+    @classmethod
+    def set_scroll_distance(cls, distance: object) -> None:
+        name = distance if isinstance(distance, str) else DEFAULT_SCROLL_DISTANCE
+        cls._default_step_px = SCROLL_DISTANCE_STEPS.get(name, SCROLL_DISTANCE_STEPS[DEFAULT_SCROLL_DISTANCE])
+
     def __init__(
         self,
         area: QAbstractScrollArea,
         *,
-        step_px: float = 96.0,
+        step_px: float | None = None,
         decay: float = 20.0,
     ):
         super().__init__(area)
@@ -2210,6 +2409,7 @@ class SmoothScrollFilter(QObject):
                 return False
 
             angle = event.angleDelta()
+            step_px = self._default_step_px if self._step_px is None else self._step_px
             v_axis = self._axes[Qt.Orientation.Vertical]
             h_axis = self._axes[Qt.Orientation.Horizontal]
             handled = False
@@ -2219,13 +2419,13 @@ class SmoothScrollFilter(QObject):
                 and angle.x() == 0
                 and self._has_range(h_axis)
             ):
-                handled = self._glide_by(h_axis, (angle.y() / 120.0) * self._step_px)
+                handled = self._glide_by(h_axis, (angle.y() / 120.0) * step_px)
             else:
                 if angle.y() != 0:
                     target = v_axis if self._has_range(v_axis) else h_axis
-                    handled = self._glide_by(target, (angle.y() / 120.0) * self._step_px) or handled
+                    handled = self._glide_by(target, (angle.y() / 120.0) * step_px) or handled
                 if angle.x() != 0:
-                    handled = self._glide_by(h_axis, (angle.x() / 120.0) * self._step_px) or handled
+                    handled = self._glide_by(h_axis, (angle.x() / 120.0) * step_px) or handled
             if handled:
                 event.accept()
                 return True
@@ -2236,7 +2436,7 @@ class SmoothScrollFilter(QObject):
 def enable_smooth_scroll(
     area: QAbstractScrollArea,
     *,
-    step_px: float = 96.0,
+    step_px: float | None = None,
     decay: float = 20.0,
 ) -> SmoothScrollFilter:
     """Attach exponential-glide smooth scrolling to a QScrollArea, QListView, or QTextBrowser."""
@@ -2252,31 +2452,54 @@ def enable_smooth_scroll(
 
 
 class BottomFadeOverlay(QWidget):
-    """Softly fade the bottom edge of a scrollable viewport into the frosted backdrop."""
+    """Softly fade the bottom edge of a scrollable viewport into its background."""
 
     def __init__(self, area: QAbstractScrollArea):
         super().__init__(area)
         self._area = area
         self._viewport = area.viewport()
+        self._inset_source: ArtworkBackground | None = None
+        self._strip_key: tuple | None = None
+        self._strip_pixmap: QPixmap | None = None
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._viewport.installEventFilter(self)
         area.verticalScrollBar().rangeChanged.connect(self._sync_geometry)
         self._sync_geometry()
 
+    def _set_inset_source(self, source: ArtworkBackground | None) -> None:
+        if self._inset_source is not None:
+            self._inset_source.bottom_inset_changed.disconnect(self._sync_geometry)
+        self._inset_source = source
+        if source is not None:
+            source.bottom_inset_changed.connect(self._sync_geometry)
+
     def _sync_geometry(self, *_args) -> None:
         try:
             vp = self._area.viewport()
             if vp is None or vp.width() <= 0 or vp.height() <= 0:
                 return
-            if self._area.verticalScrollBar().maximum() <= 0:
+            if not vp.isVisible() or self._area.verticalScrollBar().maximum() <= 0:
+                self._set_inset_source(None)
                 self.hide()
                 return
+            if self._inset_source is None:
+                source = find_artwork_background(self)
+                if source is not None and source.isAncestorOf(self) and source.window() is self.window():
+                    self._set_inset_source(source)
             vp_geo = vp.geometry()
-            fade_h = max(40, min(64, round(vp_geo.height() * 0.14)))
+            bottom = vp_geo.y() + vp_geo.height()
+            source = self._inset_source
+            if source is not None and source.bottom_inset:
+                progress_top = self._area.mapFrom(source, QPoint(0, source.height() - source.bottom_inset)).y()
+                bottom = min(bottom, progress_top)
+            fade_h = min(bottom - vp_geo.y(), max(40, min(64, round(vp_geo.height() * 0.14))))
+            if fade_h <= 0:
+                self.hide()
+                return
             self.setGeometry(
                 vp_geo.x(),
-                vp_geo.y() + max(0, vp_geo.height() - fade_h),
+                bottom - fade_h,
                 vp_geo.width(),
                 fade_h,
             )
@@ -2286,44 +2509,70 @@ class BottomFadeOverlay(QWidget):
             return
 
     def eventFilter(self, watched, event) -> bool:
-        if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+        if watched is self._viewport:
             try:
-                if watched is self._viewport:
+                if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
                     self._sync_geometry()
+                elif event.type() == QEvent.Type.Hide:
+                    self._set_inset_source(None)
             except RuntimeError:
                 return False
         return False
 
+    def hideEvent(self, event) -> None:
+        self._strip_key = self._strip_pixmap = None
+        super().hideEvent(event)
+
     def paintEvent(self, event) -> None:
         if self.width() <= 0 or self.height() <= 0:
             return
-        source = self.parentWidget()
-        while source is not None and not isinstance(source, ArtworkBackground):
-            central_widget = getattr(source, "centralWidget", None)
-            if callable(central_widget) and isinstance(central_widget(), ArtworkBackground):
-                source = central_widget()
-                break
-            source = source.parentWidget()
+        source = find_artwork_background(self)
+        panel = self._area.parentWidget()
+        while panel is not None and not isinstance(panel, GlassPanel):
+            panel = None if panel.isWindow() else panel.parentWidget()
+        panel_key = None
+        if panel is not None:
+            panel_origin = self.mapTo(panel, QPoint())
+            appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
+            panel_key = (panel.rect(), panel_origin, panel._radius, panel._opacity,
+                         appearance.corner_scale, appearance.opacity_offset)
         dpr = self.devicePixelRatioF()
-        strip = QPixmap(max(1, ceil(self.width() * dpr)), max(1, ceil(self.height() * dpr)))
-        strip.setDevicePixelRatio(dpr)
-        strip.fill(Qt.GlobalColor.transparent)
-        p = QPainter(strip)
-        if source is not None:
-            origin = source.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
-            p.translate(-origin.x(), -origin.y())
-            source.paint_artwork(p, frosted=True)
-            p.translate(origin.x(), origin.y())
-        else:
-            p.fillRect(QRectF(self.rect()), QColor(SURFACE))
-        mask = QLinearGradient(0, 0, 0, self.height())
-        mask.setColorAt(0.0, QColor(0, 0, 0, 0))
-        mask.setColorAt(1.0, QColor(0, 0, 0, 255))
-        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        p.fillRect(QRectF(self.rect()), mask)
-        p.end()
+        origin = source.mapFromGlobal(self.mapToGlobal(QPoint(0, 0))) if source is not None else QPoint(0, 0)
+        art_key = (
+            (source.artwork_revision, source.width(), source.height(), source._home_shading)
+            if source is not None else None
+        )
+        fading = bool(source is not None and source.is_fading)
+        key = (self.width(), self.height(), dpr, origin.x(), origin.y(), art_key, panel_key)
+        if fading or key != self._strip_key or self._strip_pixmap is None:
+            size = (max(1, ceil(self.width() * dpr)), max(1, ceil(self.height() * dpr)), dpr)
+            strip = self._strip_pixmap
+            if strip is None or (strip.width(), strip.height(), strip.devicePixelRatio()) != size:
+                strip = QPixmap(size[0], size[1])
+                strip.setDevicePixelRatio(dpr)
+            strip.fill(Qt.GlobalColor.transparent)
+            p = QPainter(strip)
+            if panel is not None:
+                p.save()
+                p.translate(-panel_origin.x(), -panel_origin.y())
+                panel.paint_surface(p)
+                p.restore()
+            elif source is not None:
+                p.translate(-origin.x(), -origin.y())
+                source.paint_artwork(p, frosted=True)
+                p.translate(origin.x(), origin.y())
+            else:
+                p.fillRect(QRectF(self.rect()), QColor(SURFACE))
+            mask = QLinearGradient(0, 0, 0, self.height())
+            mask.setColorAt(0.0, QColor(0, 0, 0, 0))
+            mask.setColorAt(1.0, QColor(0, 0, 0, 255))
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+            p.fillRect(QRectF(self.rect()), mask)
+            p.end()
+            self._strip_key = None if fading else key
+            self._strip_pixmap = strip
         painter = QPainter(self)
-        painter.drawPixmap(0, 0, strip)
+        painter.drawPixmap(0, 0, self._strip_pixmap)
 
 
 def attach_bottom_fade(area: QAbstractScrollArea) -> BottomFadeOverlay:
@@ -2334,3 +2583,108 @@ def attach_bottom_fade(area: QAbstractScrollArea) -> BottomFadeOverlay:
     overlay = BottomFadeOverlay(area)
     area._bottom_fade_overlay = overlay
     return overlay
+
+
+class SlidingTabBar(QWidget):
+    """Horizontal tab strip with a SideRail-style sliding accent pill behind the active tab."""
+
+    def __init__(self, parent: QWidget | None = None, *, spacing: int = 2):
+        super().__init__(parent)
+        self._accent = theme.DEFAULT_ACCENT
+        self._active_button: QAbstractButton | None = None
+        self._pill_x = 0.0
+        self._pill_w = 0.0
+        self._start_x = 0.0
+        self._start_w = 0.0
+        self._target_x = 0.0
+        self._target_w = 0.0
+        self._pill_initialized = False
+
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(spacing)
+
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(220)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.valueChanged.connect(self._on_step)
+        self._anim.finished.connect(self._on_finished)
+
+    def add_tab(self, button: QAbstractButton) -> None:
+        button.setProperty("sliding", True)
+        button.toggled.connect(lambda checked, btn=button: self.set_active_button(btn) if checked else None)
+        self._layout.addWidget(button)
+        if button.isChecked():
+            self.set_active_button(button, animate=False)
+
+    def set_accent(self, accent: str) -> None:
+        if self._accent != accent:
+            self._accent = accent
+            self.update()
+
+    def apply_theme(self, colors: dict[str, str]) -> None:
+        self.set_accent(colors.get("btn_primary", theme.DEFAULT_ACCENT))
+
+    def _on_step(self, value: object) -> None:
+        t = float(value)
+        self._pill_x = self._start_x + (self._target_x - self._start_x) * t
+        self._pill_w = self._start_w + (self._target_w - self._start_w) * t
+        self.update()
+
+    def _on_finished(self) -> None:
+        self._pill_x = self._target_x
+        self._pill_w = self._target_w
+        self.update()
+
+    def set_active_button(self, button: QAbstractButton | None, *, animate: bool = True) -> None:
+        self._active_button = button
+        if button is None:
+            self.update()
+            return
+        tx, tw = float(button.x()), float(button.width())
+        if not animate or not self.isVisible() or not self._pill_initialized or tw <= 0:
+            self._anim.stop()
+            self._pill_x = self._target_x = tx
+            self._pill_w = self._target_w = tw
+            self._pill_initialized = tw > 0
+            self.update()
+            return
+        if abs(tx - self._pill_x) < 0.5 and abs(tw - self._pill_w) < 0.5:
+            return
+        self._anim.stop()
+        self._start_x, self._start_w = self._pill_x, self._pill_w
+        self._target_x, self._target_w = tx, tw
+        self._anim.start()
+
+    def sync_active(self) -> None:
+        if self._active_button is not None and self._anim.state() != QAbstractAnimation.State.Running:
+            self._pill_x = self._target_x = float(self._active_button.x())
+            self._pill_w = self._target_w = float(self._active_button.width())
+            self._pill_initialized = self._pill_w > 0
+            self.update()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._active_button is not None:
+            QTimer.singleShot(0, self.sync_active)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.sync_active()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        paint_glass(self, painter, radius=theme.RADIUS_BUTTON)
+        if self._active_button is None or not self._pill_initialized or self._pill_w <= 0:
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        tint = QColor(self._accent)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(tint)
+        painter.drawRoundedRect(
+            QRectF(self._pill_x, 0.0, self._pill_w, float(self.height())),
+            float(theme.RADIUS_BUTTON),
+            float(theme.RADIUS_BUTTON),
+        )

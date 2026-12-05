@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 from PyQt6.QtCore import QObject, QPointF, QRectF, QUrl, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from wisc.core.paths import ASSETS_DIR
 from wisc.core.storage import load_settings
@@ -16,6 +16,7 @@ from wisc.services import updates
 from wisc.ui import theme as theme
 from wisc.ui.components import GlassButton, GlassPanel, text_label
 from wisc.ui.content import ContentMarkdown
+from wisc.ui.icons import bind_button_icon, ui_pixmap
 from wisc.ui.tasks import ServiceRunner
 
 
@@ -58,9 +59,12 @@ class _DraggableGlassWindow(QWidget):
         header_row.addWidget(text_label(heading, theme.FONT_DIALOG_TITLE, bold=True))
         header_row.addStretch(1)
 
-        close_x = GlassButton("\u2715")
+        close_x = GlassButton("")
         close_x.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
+        close_x.setStyleSheet("padding: 0;")
+        bind_button_icon(close_x, "close", size=theme.ICON_BTN)
         close_x.setToolTip("Close")
+        close_x.setAccessibleName("Close")
         close_x.clicked.connect(self.close)
         header_row.addWidget(close_x)
         self._body.addWidget(self._header)
@@ -115,7 +119,9 @@ class _UpdateDialog(_DraggableGlassWindow):
         version_row.addWidget(
             text_label(f"Installed: {updates.version_label()}", theme.FONT_BODY, muted=True)
         )
-        version_row.addWidget(text_label("\u2192", theme.FONT_BODY, muted=True))
+        arrow_lbl = QLabel()
+        arrow_lbl.setPixmap(ui_pixmap("arrow-right", theme.MUTED, theme.ICON_SM))
+        version_row.addWidget(arrow_lbl)
         version_row.addWidget(
             text_label(f"New: v{release.version}", theme.FONT_BODY, bold=True)
         )
@@ -174,6 +180,7 @@ class _UpdateDialog(_DraggableGlassWindow):
         actions.setSpacing(8)
         gh_btn = GlassButton("View on GitHub")
         gh_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(gh_btn, "external-link", size=theme.ICON_BTN)
         gh_btn.clicked.connect(lambda: open_url(release.page_url))
         actions.addWidget(gh_btn)
         actions.addStretch(1)
@@ -186,17 +193,20 @@ class _UpdateDialog(_DraggableGlassWindow):
         if ready:
             apply_btn = GlassButton("Restart now", accented=True)
             apply_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+            bind_button_icon(apply_btn, "refresh", size=theme.ICON_BTN)
             apply_btn.setEnabled(can_apply)
             apply_btn.clicked.connect(self._apply)
             actions.addWidget(apply_btn)
         elif downloading:
             cancel_btn = GlassButton("Cancel download")
             cancel_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+            bind_button_icon(cancel_btn, "close", size=theme.ICON_BTN)
             cancel_btn.clicked.connect(self._cancel_download)
             actions.addWidget(cancel_btn)
         else:
             dl_btn = GlassButton("Download update", accented=True)
             dl_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+            bind_button_icon(dl_btn, "download", size=theme.ICON_BTN)
             dl_btn.setEnabled(can_apply)
             dl_btn.clicked.connect(self._download)
             actions.addWidget(dl_btn)
@@ -249,12 +259,14 @@ class _ReleaseNotesDialog(_DraggableGlassWindow):
         actions.setSpacing(8)
         gh_btn = GlassButton("Release Page")
         gh_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(gh_btn, "external-link", size=theme.ICON_BTN)
         gh_btn.clicked.connect(lambda: open_url(page_url))
         actions.addWidget(gh_btn)
         actions.addStretch(1)
 
         close_btn = GlassButton("Close", accented=True)
         close_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(close_btn, "close", size=theme.ICON_BTN)
         close_btn.clicked.connect(self.close)
         actions.addWidget(close_btn)
         body.addLayout(actions)
@@ -640,6 +652,7 @@ class UpdateReadyPage(QWidget):
         self._restart_btn.setFixedHeight(theme.BUTTON_HEIGHT)
         self._restart_btn.setMinimumWidth(156)
         self._restart_btn.setFont(QFont("Segoe UI", 10, QFont.Weight.DemiBold))
+        bind_button_icon(self._restart_btn, "refresh", size=theme.ICON_BTN)
         self._restart_btn.clicked.connect(self.restart_requested.emit)
         buttons.addWidget(self._restart_btn)
 

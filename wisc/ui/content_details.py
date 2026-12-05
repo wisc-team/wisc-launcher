@@ -6,7 +6,7 @@ from typing import Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
-    QButtonGroup, QCheckBox, QFrame, QHBoxLayout, QScrollArea,
+    QButtonGroup, QCheckBox, QFrame, QHBoxLayout, QPushButton, QScrollArea,
     QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -15,12 +15,13 @@ from wisc.core.credentials import redact_credentials
 from wisc.mods.manager import LocalMod, version_loader_compatible
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, enable_smooth_scroll, text_label,
+    ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, SlidingTabBar, enable_smooth_scroll, text_label,
 )
 from wisc.ui.content import (
     ContentAction, ContentImage, ContentImages, ContentItem, ContentList,
     ContentMarkdown, ContentPagination, format_downloads, format_size,
 )
+from wisc.ui.icons import bind_button_icon
 from wisc.ui.theme import ui_font
 
 
@@ -83,12 +84,15 @@ class ContentDetails(QWidget):
         hero_layout.addLayout(info, 1)
         self.install = GlassButton("Install", accented=True)
         self.install.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self.install, "download", size=theme.ICON_BTN)
         self.install.clicked.connect(self._install_latest)
         self.toggle = GlassButton("Disable")
         self.toggle.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self.toggle, "power", size=theme.ICON_BTN)
         self.toggle.clicked.connect(lambda: self.action_requested.emit(self.item, "toggle"))
         self.remove = GlassButton("Remove", accented=True)
         self.remove.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(self.remove, "trash", size=theme.ICON_BTN)
         self.remove.clicked.connect(lambda: self.action_requested.emit(self.item, "remove"))
         for button in (self.install, self.toggle, self.remove):
             hero_layout.addWidget(button)
@@ -97,18 +101,28 @@ class ContentDetails(QWidget):
         tabs = QHBoxLayout()
         tabs.setSpacing(8)
         self._tab_group = QButtonGroup(self)
-        self._tab_buttons: dict[str, GlassButton] = {}
-        for key, label in (("overview", "Overview"), ("versions", "Versions"), ("gallery", "Gallery")):
-            button = GlassButton(label)
+        self._tab_bar = SlidingTabBar(spacing=2)
+        self._tab_buttons: dict[str, QPushButton] = {}
+        for key, label, icon_name in (
+            ("overview", "Overview", "eye"),
+            ("versions", "Versions", "layers"),
+            ("gallery", "Gallery", "image"),
+        ):
+            button = QPushButton(label)
+            button.setObjectName("tab")
             button.setCheckable(True)
             button.setFixedHeight(theme.SEGMENT_HEIGHT)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            bind_button_icon(button, icon_name, size=theme.ICON_MD)
             button.clicked.connect(lambda checked=False, name=key: self._set_section(name))
             self._tab_group.addButton(button)
             self._tab_buttons[key] = button
-            tabs.addWidget(button)
+            self._tab_bar.add_tab(button)
+        tabs.addWidget(self._tab_bar)
         tabs.addStretch()
         self.retry = GlassButton("Retry")
         self.retry.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self.retry, "refresh", size=theme.ICON_BTN)
         self.retry.clicked.connect(self.retry_requested.emit)
         tabs.addWidget(self.retry)
         layout.addLayout(tabs)
@@ -207,13 +221,15 @@ class ContentDetails(QWidget):
         changelog.setContentsMargins(0, 0, 0, 0)
         changelog.setSpacing(8)
         change_header = QHBoxLayout()
-        versions_back = GlassButton("‹  Versions")
+        versions_back = GlassButton("Versions")
+        bind_button_icon(versions_back, "arrow-left", size=theme.ICON_BTN)
         versions_back.clicked.connect(lambda: self.body.setCurrentWidget(self.version_page))
         change_header.addWidget(versions_back)
         self.version_title = ElidedLabel()
         self.version_title.setFont(ui_font(theme.FONT_SUBHEADING, bold=True))
         change_header.addWidget(self.version_title, 1)
         self.version_install = GlassButton("Install", accented=True)
+        bind_button_icon(self.version_install, "download", size=theme.ICON_BTN)
         self.version_install.clicked.connect(lambda: self.install_requested.emit(self.project, self._selected_version))
         change_header.addWidget(self.version_install)
         changelog.addLayout(change_header)
@@ -235,6 +251,7 @@ class ContentDetails(QWidget):
         return document
 
     def apply_theme(self, colors: dict[str, str]) -> None:
+        self._tab_bar.apply_theme(colors)
         self.version_list.set_accent(colors["btn_primary"], colors["btn_primary_text"])
         for document in (self.description, self.changelog_body):
             document.set_accent(colors["btn_primary"])
@@ -483,6 +500,7 @@ class ContentDetails(QWidget):
                 description.setWordWrap(True)
                 content.addWidget(description)
             original = GlassButton("Open original")
+            bind_button_icon(original, "external-link", size=theme.ICON_BTN)
             original.clicked.connect(lambda checked=False, url=entry.get("url", ""): self.link_requested.emit(url))
             content.addWidget(original)
             self.gallery_layout.addWidget(panel)

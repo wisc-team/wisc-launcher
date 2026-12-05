@@ -13,6 +13,7 @@ import minecraft_launcher_lib
 
 from wisc.core.credentials import CredentialStore, _tokens
 from wisc.core.paths import RESOURCE_ROOT, launcher_data_dir
+from wisc.core.themes import DEFAULT_GLASS_PRESETS, DEFAULT_SCROLL_DISTANCE, GLASS_PRESETS, SCROLL_DISTANCE_STEPS
 
 LEGACY_DATA_DIR = RESOURCE_ROOT / ".data"
 
@@ -103,6 +104,10 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "launch_action": "Hide launcher",
     "capture_logs": True,
     "enable_orbs": True,
+    **DEFAULT_GLASS_PRESETS,
+    "scroll_distance": DEFAULT_SCROLL_DISTANCE,
+    "reduce_motion": False,
+    "live_review_glass": False,
     "offline_cosmetics": {},
     "enable_custom_skins": True,
     "discord_rpc": True,
@@ -126,6 +131,14 @@ def load_settings() -> dict[str, object]:
         return DEFAULT_SETTINGS.copy()
 
     settings = DEFAULT_SETTINGS.copy()
+    # Removed presets follow the defaults. Keep supported named alternatives.
+    for key, choices in GLASS_PRESETS.items():
+        value = saved.get(key)
+        if value in choices:
+            settings[key] = value
+    scroll_distance = saved.get("scroll_distance")
+    if isinstance(scroll_distance, str) and scroll_distance in SCROLL_DISTANCE_STEPS:
+        settings["scroll_distance"] = scroll_distance
     # Existing settings predate onboarding; keep established launchers on Home.
     if "onboarding_completed" not in saved:
         settings["onboarding_completed"] = True
@@ -150,6 +163,8 @@ def load_settings() -> dict[str, object]:
         "fullscreen",
         "capture_logs",
         "enable_orbs",
+        "reduce_motion",
+        "live_review_glass",
         "enable_custom_skins",
         "discord_rpc",
         "discord_rpc_show_skin",

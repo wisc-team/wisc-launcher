@@ -3,6 +3,22 @@ Minecraft Launcher Theme Tokens
 Matte, high-contrast, premium dark mode palettes.
 """
 
+GLASS_PRESETS = {
+    "glass_opacity": ("Clearer", "Balanced", "More opaque"),
+    "artwork_blur": ("Soft", "Strong", "Extra strong"),
+    "glass_corners": ("Compact", "Rounded", "Rounder"),
+}
+
+DEFAULT_GLASS_PRESETS = {
+    "glass_opacity": "More opaque",
+    "artwork_blur": "Strong",
+    "glass_corners": "Rounder",
+}
+
+SCROLL_DISTANCE_STEPS = {"Short": 48, "Medium": 72, "Long": 96}
+DEFAULT_SCROLL_DISTANCE = "Short"
+
+
 THEMES = {
     # 1. Redstone (Burnt crimson base, unlit wire surfaces, energized ruby accents)
     "Redstone": {

@@ -19,15 +19,15 @@ from wisc.services import launcher
 from wisc.services import profiles as profile_service
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox,
+    GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, PageHeader,
     ProfileCard, enable_smooth_scroll, resolve_profile_icon_path, text_label,
 )
 from wisc.ui.components import build_profile_actions_menu as build_profile_actions_menu
+from wisc.ui.icons import bind_button_icon
 from wisc.ui.options import GlassSwitch
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 
 LOADERS = ("Vanilla", "Fabric", "Forge", "Quilt", "NeoForge")
-NESTED_GLASS_OPACITY = 0.80
 
 
 def bundled_profile_icons() -> list[tuple[str, Path]]:
@@ -77,15 +77,9 @@ class ProfileEditorPage(QWidget):
         root.setSpacing(theme.PAGE_SPACING)
 
         # --- Header bar ---
-        header_bar = QWidget()
-        header_bar.setFixedHeight(theme.HEADER_HEIGHT)
-        header = QHBoxLayout(header_bar)
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(12)
-        self.page_title = text_label("New profile", theme.FONT_PAGE_TITLE, bold=True)
-        header.addWidget(self.page_title)
-        header.addStretch(1)
-        root.addWidget(header_bar)
+        header = PageHeader("New profile")
+        self.page_title = header.title
+        root.addWidget(header)
 
         # --- Scrollable centered body ---
         scroll = QScrollArea()
@@ -138,7 +132,7 @@ class ProfileEditorPage(QWidget):
         self._icon_group = QButtonGroup(self)
         self._icon_group.setExclusive(True)
         for idx, (label, path) in enumerate(bundled_profile_icons()[:16]):
-            btn = GlassButton(radius=theme.RADIUS_BUTTON, opacity=NESTED_GLASS_OPACITY)
+            btn = GlassButton()
             btn.setObjectName("profileIconTile")
             btn.setFixedSize(48, 48)
             pixmap = QPixmap(str(path)).scaled(
@@ -158,19 +152,22 @@ class ProfileEditorPage(QWidget):
             icon_grid.addWidget(btn, idx // 4, idx % 4)
         icon_layout.addLayout(icon_grid)
 
-        custom_icon_btn = GlassButton("Custom image\u2026", opacity=NESTED_GLASS_OPACITY)
+        custom_icon_btn = GlassButton("Custom image\u2026")
         custom_icon_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(custom_icon_btn, "image", size=theme.ICON_BTN)
         custom_icon_btn.clicked.connect(self._browse_custom_icon)
         icon_layout.addWidget(custom_icon_btn)
 
         banner_row = QHBoxLayout()
         banner_row.setSpacing(6)
-        custom_banner_btn = GlassButton("Custom banner\u2026", opacity=NESTED_GLASS_OPACITY)
+        custom_banner_btn = GlassButton("Custom banner\u2026")
         custom_banner_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(custom_banner_btn, "image", size=theme.ICON_BTN)
         custom_banner_btn.clicked.connect(self._browse_custom_banner)
         banner_row.addWidget(custom_banner_btn, 1)
-        self.clear_banner_btn = GlassButton("Reset", opacity=NESTED_GLASS_OPACITY)
+        self.clear_banner_btn = GlassButton("Reset")
         self.clear_banner_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(self.clear_banner_btn, "rotate-ccw", size=theme.ICON_BTN)
         self.clear_banner_btn.clicked.connect(self._clear_custom_banner)
         self.clear_banner_btn.setVisible(False)
         banner_row.addWidget(self.clear_banner_btn)
@@ -199,7 +196,7 @@ class ProfileEditorPage(QWidget):
         name_group = QVBoxLayout()
         name_group.setSpacing(6)
         name_group.addWidget(text_label("Profile name", theme.FONT_DETAIL, muted=True))
-        self.name_edit = GlassLineEdit(opacity=NESTED_GLASS_OPACITY)
+        self.name_edit = GlassLineEdit()
         self.name_edit.setFixedHeight(theme.FIELD_HEIGHT)
         self.name_edit.setPlaceholderText("Defaults to the selected version")
         self.name_edit.textEdited.connect(self._on_name_edited)
@@ -216,7 +213,7 @@ class ProfileEditorPage(QWidget):
         self._loader_group.setExclusive(True)
         self._loader_buttons: dict[str, GlassButton] = {}
         for name in LOADERS:
-            btn = GlassButton(name, radius=theme.RADIUS_BUTTON, opacity=NESTED_GLASS_OPACITY)
+            btn = GlassButton(name)
             btn.setCheckable(True)
             btn.setFixedHeight(theme.COMPACT_HEIGHT)
             btn.clicked.connect(lambda checked=False, l=name: self._select_loader(l))
@@ -237,7 +234,6 @@ class ProfileEditorPage(QWidget):
             height=theme.FIELD_HEIGHT,
             min_width=160,
             max_width=16777215,
-            opacity=NESTED_GLASS_OPACITY,
         )
         self.mc_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.mc_combo.currentTextChanged.connect(self._on_mc_version_changed)
@@ -253,7 +249,6 @@ class ProfileEditorPage(QWidget):
             height=theme.FIELD_HEIGHT,
             min_width=160,
             max_width=16777215,
-            opacity=NESTED_GLASS_OPACITY,
         )
         self.loader_version_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         lv_col.addWidget(self.loader_version_combo)
@@ -274,7 +269,7 @@ class ProfileEditorPage(QWidget):
         f_col.setContentsMargins(0, 0, 0, 0)
         f_col.setSpacing(6)
         f_col.addWidget(text_label("Instance folder name", theme.FONT_DETAIL, muted=True))
-        self.folder_edit = GlassLineEdit(opacity=NESTED_GLASS_OPACITY)
+        self.folder_edit = GlassLineEdit()
         self.folder_edit.setFixedHeight(theme.FIELD_HEIGHT)
         self.folder_edit.setPlaceholderText("Auto-generated from profile name")
         self.folder_edit.textEdited.connect(self._on_folder_edited)
@@ -290,8 +285,9 @@ class ProfileEditorPage(QWidget):
         form.addWidget(self.instance_hint)
 
         # Advanced (Collapsible)
-        self.advanced_toggle = GlassButton("Advanced options  \u25be", opacity=NESTED_GLASS_OPACITY)
+        self.advanced_toggle = GlassButton("Advanced options  \u25be")
         self.advanced_toggle.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(self.advanced_toggle, "sliders", size=theme.ICON_BTN)
         self.advanced_toggle.clicked.connect(self._toggle_advanced)
         form.addWidget(self.advanced_toggle, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -303,7 +299,7 @@ class ProfileEditorPage(QWidget):
         mem_col = QVBoxLayout()
         mem_col.setSpacing(6)
         mem_col.addWidget(text_label("Memory (MB, optional)", theme.FONT_DETAIL, muted=True))
-        self.memory_edit = GlassLineEdit(opacity=NESTED_GLASS_OPACITY)
+        self.memory_edit = GlassLineEdit()
         self.memory_edit.setFixedHeight(theme.FIELD_HEIGHT)
         self.memory_edit.setPlaceholderText("Global default")
         mem_col.addWidget(self.memory_edit)
@@ -312,7 +308,7 @@ class ProfileEditorPage(QWidget):
         jvm_col = QVBoxLayout()
         jvm_col.setSpacing(6)
         jvm_col.addWidget(text_label("JVM arguments (optional)", theme.FONT_DETAIL, muted=True))
-        self.jvm_edit = GlassLineEdit(opacity=NESTED_GLASS_OPACITY)
+        self.jvm_edit = GlassLineEdit()
         self.jvm_edit.setFixedHeight(theme.FIELD_HEIGHT)
         self.jvm_edit.setPlaceholderText("e.g. -XX:+UseG1GC")
         jvm_col.addWidget(self.jvm_edit)
@@ -331,13 +327,15 @@ class ProfileEditorPage(QWidget):
         footer = QHBoxLayout()
         footer.setSpacing(10)
         footer.addStretch(1)
-        self.cancel_btn = GlassButton("Cancel", opacity=NESTED_GLASS_OPACITY)
+        self.cancel_btn = GlassButton("Cancel")
         self.cancel_btn.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(self.cancel_btn, "close", size=theme.ICON_BTN)
         self.cancel_btn.clicked.connect(self.back_requested.emit)
         footer.addWidget(self.cancel_btn)
         self.save_btn = QPushButton("Create profile")
         self.save_btn.setProperty("primary", True)
         self.save_btn.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(self.save_btn, "check", size=theme.ICON_BTN)
         self.save_btn.clicked.connect(self._save)
         footer.addWidget(self.save_btn)
         form.addLayout(footer)
@@ -776,11 +774,13 @@ def confirm_delete_profile(
     footer.addStretch(1)
     cancel_btn = GlassButton("Cancel")
     cancel_btn.setFixedHeight(theme.BUTTON_HEIGHT)
+    bind_button_icon(cancel_btn, "close", size=theme.ICON_BTN)
     cancel_btn.clicked.connect(dialog.reject)
     footer.addWidget(cancel_btn)
     delete_btn = QPushButton("Delete")
     delete_btn.setProperty("primary", True)
     delete_btn.setFixedHeight(theme.BUTTON_HEIGHT)
+    bind_button_icon(delete_btn, "trash", size=theme.ICON_BTN, colors=colors)
     delete_btn.clicked.connect(dialog.accept)
     footer.addWidget(delete_btn)
     layout.addLayout(footer)

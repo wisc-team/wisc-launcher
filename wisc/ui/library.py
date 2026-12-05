@@ -7,8 +7,9 @@ from PyQt6.QtWidgets import QHBoxLayout, QPushButton, QStackedWidget, QVBoxLayou
 
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, played_ago, text_label,
+    GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, PageHeader, played_ago, text_label,
 )
+from wisc.ui.icons import bind_button_icon, empty_state_icon
 from wisc.ui.images import ContentImages
 from wisc.ui.content import ContentItem, ProfileGrid
 from wisc.ui.home import HomeProfile
@@ -30,25 +31,20 @@ class LibraryPage(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*theme.PAGE_MARGINS)
         layout.setSpacing(theme.PAGE_SPACING)
-        header_bar = QWidget()
-        header_bar.setFixedHeight(theme.HEADER_HEIGHT)
-        heading = QHBoxLayout(header_bar)
-        heading.setContentsMargins(0, 0, 0, 0)
-        heading.setSpacing(12)
-        heading.addWidget(text_label("Library", theme.FONT_PAGE_TITLE, bold=True))
+        heading = PageHeader("Library")
         self.count = text_label("", theme.FONT_DETAIL, muted=True)
-        heading.addWidget(self.count)
-        heading.addStretch(1)
+        self.count.setFixedHeight(theme.RESULT_STATUS_HEIGHT)
         create = QPushButton("New profile")
         create.setProperty("primary", True)
         create.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(create, "plus", size=theme.ICON_BTN, colors=colors)
         create.clicked.connect(self.create_requested.emit)
-        heading.addWidget(create)
+        heading.add_action(create)
         self.create_button = create
-        layout.addWidget(header_bar)
+        layout.addWidget(heading)
 
         filters = QHBoxLayout()
-        filters.setSpacing(8)
+        filters.setSpacing(theme.TOOLBAR_GAP)
         self.search = GlassLineEdit(search_icon=True)
         self.search.setPlaceholderText("Search profiles")
         self.search.setAccessibleName("Search profiles")
@@ -67,8 +63,6 @@ class LibraryPage(QWidget):
         self.sort.setAccessibleName("Sort profiles")
         self.sort.currentTextChanged.connect(self._filter_changed)
         filters.addWidget(self.sort)
-        layout.addLayout(filters)
-
         self.results = QStackedWidget()
         self.scroll = ProfileGrid(self._images)
         self.scroll.setAccessibleName("Profile library")
@@ -85,6 +79,7 @@ class LibraryPage(QWidget):
         card_layout = QVBoxLayout(empty_card)
         card_layout.setContentsMargins(28, 24, 28, 24)
         card_layout.setSpacing(10)
+        card_layout.addWidget(empty_state_icon("package"))
         self.empty_title = text_label("No profiles yet", theme.FONT_DIALOG_TITLE, bold=True)
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         card_layout.addWidget(self.empty_title)
@@ -94,12 +89,18 @@ class LibraryPage(QWidget):
         card_layout.addWidget(self.empty_note)
         self.empty_create = GlassButton("New profile", accented=True)
         self.empty_create.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(self.empty_create, "plus", size=theme.ICON_BTN, colors=colors)
         self.empty_create.clicked.connect(self.create_requested.emit)
         card_layout.addWidget(self.empty_create, 0, Qt.AlignmentFlag.AlignHCenter)
         empty_layout.addWidget(empty_card, 0, Qt.AlignmentFlag.AlignHCenter)
         empty_layout.addStretch(1)
         self.results.addWidget(self.empty_host)
-        layout.addWidget(self.results, 1)
+        body = QVBoxLayout()
+        body.setSpacing(theme.TOOLBAR_GAP)
+        body.addLayout(filters)
+        body.addWidget(self.count)
+        body.addWidget(self.results, 1)
+        layout.addLayout(body, 1)
         self._reflow()
 
     def _action_requested(self, item: ContentItem, action: str) -> None:

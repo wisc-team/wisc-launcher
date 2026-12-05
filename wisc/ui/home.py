@@ -77,7 +77,7 @@ class HomePage(QWidget):
 
         account_row = QHBoxLayout()
         account_row.addStretch(1)
-        self.account_button = GlassButton("", opacity=theme.GLASS_CARD_OPACITY)
+        self.account_button = GlassButton("", opacity=theme.GLASS_OPACITY)
         self.account_button.setIconSize(QSize(24, 24))
         self.account_button.setFixedHeight(theme.SEGMENT_HEIGHT)
         self.account_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -115,7 +115,7 @@ class HomePage(QWidget):
         title_row.addWidget(self.title, 100)
 
         seg_radius = 10.0
-        self.switch_profile_button = GlassButton("", radius=theme.RADIUS_BUTTON)
+        self.switch_profile_button = GlassButton("", opacity=theme.HOME_CONTROL_OPACITY)
         self.switch_profile_button.setFixedSize(36, 36)
         self.switch_profile_button.setIconSize(QSize(18, 18))
         self.switch_profile_button.setToolTip("Switch profile")
@@ -154,7 +154,7 @@ class HomePage(QWidget):
         self.play_button.clicked.connect(self._play)
         actions.addWidget(self.play_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.edit_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0))
+        self.edit_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0), opacity=theme.HOME_CONTROL_OPACITY)
         self.edit_button.setFixedSize(pill_h, pill_h)
         self.edit_button.setIconSize(QSize(18, 18))
         self.edit_button.setToolTip("Edit")
@@ -163,7 +163,7 @@ class HomePage(QWidget):
         self.edit_button.clicked.connect(lambda: self._request(self.edit_requested))
         actions.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.folder_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0))
+        self.folder_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0), opacity=theme.HOME_CONTROL_OPACITY)
         self.folder_button.setFixedSize(pill_h, pill_h)
         self.folder_button.setIconSize(QSize(18, 18))
         self.folder_button.setToolTip("Open folder")
@@ -172,7 +172,7 @@ class HomePage(QWidget):
         self.folder_button.clicked.connect(lambda: self._request(self.folder_requested))
         actions.addWidget(self.folder_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.logs_button = GlassButton("", radius=(0.0, seg_radius, seg_radius, 0.0))
+        self.logs_button = GlassButton("", radius=(0.0, seg_radius, seg_radius, 0.0), opacity=theme.HOME_CONTROL_OPACITY)
         self.logs_button.setFixedSize(pill_h, pill_h)
         self.logs_button.setIconSize(QSize(18, 18))
         self.logs_button.setToolTip("Logs")

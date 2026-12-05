@@ -15,6 +15,7 @@ from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
 from wisc.ui.components import GlassButton, GlassLineEdit, text_label
+from wisc.ui.icons import bind_button_icon, refresh_themed_icons
 from wisc.ui.skins import StatusDot
 from wisc.ui.theme import MUTED, TEXT
 
@@ -82,11 +83,13 @@ class GameLogsWindow(QWidget):
         self._auto_btn.setCheckable(True)
         self._auto_btn.setChecked(True)
         self._auto_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(self._auto_btn, "arrow-down-to-line", size=theme.ICON_BTN)
         self._auto_btn.toggled.connect(self._set_auto_scroll)
         header.addWidget(self._auto_btn)
 
         copy_btn = GlassButton("Copy")
         copy_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(copy_btn, "copy", size=theme.ICON_BTN)
         copy_btn.clicked.connect(self.copy_logs)
         header.addWidget(copy_btn)
 
@@ -94,11 +97,13 @@ class GameLogsWindow(QWidget):
             export_btn = GlassButton("Export Zip")
             export_btn.setToolTip("Export a redacted diagnostic bundle for troubleshooting")
             export_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+            bind_button_icon(export_btn, "archive", size=theme.ICON_BTN)
             export_btn.clicked.connect(self._on_export_bundle)
             header.addWidget(export_btn)
 
         clear_btn = GlassButton("Clear")
         clear_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(clear_btn, "trash", size=theme.ICON_BTN)
         clear_btn.clicked.connect(self.clear_logs)
         header.addWidget(clear_btn)
         panel_layout.addWidget(self._header)
@@ -128,10 +133,12 @@ class GameLogsWindow(QWidget):
         self._errors_btn.setCheckable(True)
         self._errors_btn.setToolTip("Show error lines only")
         self._errors_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(self._errors_btn, "alert-triangle", size=theme.ICON_BTN)
         self._errors_btn.toggled.connect(lambda _on: self._render())
         filters.addWidget(self._errors_btn)
         self._jump_btn = GlassButton("First error")
         self._jump_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        bind_button_icon(self._jump_btn, "alert-circle", size=theme.ICON_BTN)
         self._jump_btn.clicked.connect(self.jump_to_first_error)
         filters.addWidget(self._jump_btn)
         panel_layout.addLayout(filters)

@@ -5,6 +5,7 @@ selectable Minecraft palettes remain shared with the classic frontend.
 """
 
 import sys
+from dataclasses import dataclass
 from functools import lru_cache
 
 from PyQt6.QtCore import QEvent, QObject, Qt
@@ -12,7 +13,7 @@ from PyQt6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from wisc.core.paths import ASSETS_DIR
-from wisc.core.themes import DEFAULT_THEME, THEMES, get_theme
+from wisc.core.themes import DEFAULT_GLASS_PRESETS, DEFAULT_THEME, THEMES, get_theme
 
 
 SURFACE = "#0B0D0A"
@@ -52,10 +53,18 @@ STROKE_FOCUS = 1
 STROKE_SELECTION = 2
 STROKE_ICON = 1.6
 STROKE_CHEVRON = 1.5
+ICON_SM = 14
+ICON_BTN = 16
+ICON_MD = 18
+ICON_LG = 24
+ICON_XL = 36
 
 PAGE_MARGINS = (28, 20, 28, 16)
 PAGE_SPACING = 16
-HEADER_HEIGHT = 44
+TOOLBAR_GAP = 8
+RESULT_STATUS_HEIGHT = 28
+CONTENT_ROW_GAP = 8
+HEADER_HEIGHT = 48
 FIELD_HEIGHT = 48
 PRIMARY_BUTTON_HEIGHT = 44
 BUTTON_HEIGHT = 40
@@ -69,21 +78,21 @@ PROFILE_TILE_HEIGHT = 150
 WINDOW_MIN_WIDTH = 1100
 WINDOW_MIN_HEIGHT = 650
 
-GLASS_OPACITY = 0.54          # rail / title bar surfaces
-GLASS_CARD_OPACITY = 0.30     # panels / cards on the already-dark frosted page backdrop
+GLASS_OPACITY = 0.30
+HOME_CONTROL_OPACITY = 0.54
+GLASS_INSET_OPACITY = 0.055
 GLASS_PRESSED_OPACITY = 0.20
 GLASS_HOVER_OPACITY = 0.11
 GLASS_FOCUS_OPACITY = 0.08
-SELECTOR_OPEN_OPACITY = 0.10
-ROW_HOVER_OPACITY = SELECTOR_HOVER_OPACITY = 0.06
+GLASS_FOCUS_HIGHLIGHT_OPACITY = 0.055
+ROW_HOVER_OPACITY = 0.06
 DISABLED_CARD_OPACITY = 0.55
-ARTWORK_BLUR_RADIUS = 18
+ARTWORK_BLUR_RADIUS = 15
 ARTWORK_BLUR_LIMIT = 1200
 FROSTED_BACKDROP_WASH = 0.68  # extra dark wash baked into frosted backdrop frames
 VIGNETTE_HORIZONTAL = ((0, 199), (0.16, 97), (0.34, 20), (0.50, 0), (0.66, 20), (0.84, 97), (1, 199))
 VIGNETTE_VERTICAL = ((0, 158), (0.18, 46), (0.38, 0), (0.54, 0), (0.76, 77), (1, 209))
 FEATURE_VIGNETTE_STRENGTH = 0.48
-BUTTON_FOCUS_FILL = (255, 255, 255, 14)
 SWITCH_ON_ALPHA = 100
 SWITCH_OFF_ALPHA = 180
 SWITCH_DISABLED_ALPHA = 65
@@ -95,14 +104,49 @@ CARD_SHADE_BOTTOM_ALPHA = 160
 WINDOW_PRESSED_ALPHA = 36
 WINDOW_HOVER_ALPHA = 20
 
+_GLASS_OPACITY_OFFSETS = {"Clearer": -0.12, "Balanced": 0.0, "More opaque": 0.17}
+_ARTWORK_BLUR_RADII = {"Soft": 5, "Strong": ARTWORK_BLUR_RADIUS, "Extra strong": 45}
+_GLASS_CORNER_SCALES = {"Compact": 0.72, "Rounded": 1.0, "Rounder": 1.32}
+
+
+@dataclass(frozen=True)
+class GlassAppearance:
+    opacity_offset: float = _GLASS_OPACITY_OFFSETS[DEFAULT_GLASS_PRESETS["glass_opacity"]]
+    blur_radius: int = _ARTWORK_BLUR_RADII[DEFAULT_GLASS_PRESETS["artwork_blur"]]
+    corner_scale: float = _GLASS_CORNER_SCALES[DEFAULT_GLASS_PRESETS["glass_corners"]]
+    reduce_motion: bool = False
+    live_review_glass: bool = False
+
+    @classmethod
+    def from_settings(cls, settings: dict[str, object]) -> "GlassAppearance":
+        return cls(
+            opacity_offset=_GLASS_OPACITY_OFFSETS.get(str(settings.get("glass_opacity")), cls.opacity_offset),
+            blur_radius=_ARTWORK_BLUR_RADII.get(str(settings.get("artwork_blur")), cls.blur_radius),
+            corner_scale=_GLASS_CORNER_SCALES.get(str(settings.get("glass_corners")), cls.corner_scale),
+            reduce_motion=settings.get("reduce_motion") is True,
+            live_review_glass=settings.get("live_review_glass") is True,
+        )
+
+    def radius(self, radius: float | tuple[float, float, float, float]):
+        if isinstance(radius, tuple):
+            return tuple(value * self.corner_scale for value in radius)
+        return radius * self.corner_scale
+
+    def opacity(self, opacity: float) -> float:
+        return min(1.0, max(0.0, opacity + self.opacity_offset))
+
+
+DEFAULT_APPEARANCE = GlassAppearance()
+
 # Preserve local stylesheet scope rather than changing Qt's inheritance rules.
 DIVIDER_STYLESHEET = "background: rgba(255, 255, 255, 18); border: none;"
+TAB_DIVIDER_STYLESHEET = "background: rgba(241, 245, 236, 102); border: none;"
 ACCOUNT_BADGE_STYLESHEET = (
     f"background: rgba(255, 255, 255, 16); border-radius: {RADIUS_FIELD}px; padding: 3px 9px;"
 )
 AVATAR_STYLESHEET = f"background: rgba(255, 255, 255, 10); border-radius: {RADIUS_BUTTON}px;"
 DROPDOWN_STYLESHEET = """
-            QListView, QListView > QWidget { background: transparent; border: 0; padding: 0; outline: 0; }
+            QListView, QListView > QWidget, QListView::item { background: transparent; border: 0; padding: 0; outline: 0; }
             QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
             QScrollBar::handle:vertical { background: rgba(241, 245, 236, 65); border-radius: 3px; min-height: 24px; }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
@@ -266,10 +310,15 @@ def stylesheet(colors: dict[str, str]) -> str:
         QPushButton#nav {{ background: transparent; color: {MUTED}; padding: 0; }}
         QPushButton#nav:hover {{ background: transparent; color: {TEXT}; }}
         QPushButton#nav:checked {{ background: transparent; color: {accent}; }}
-        QPushButton#tab {{ background: transparent; color: {MUTED}; padding: 6px 14px; border-radius: {RADIUS_BUTTON}px; }}
-        QPushButton#tab:hover {{ background: rgba(255, 255, 255, 10); color: {TEXT}; }}
+        QPushButton#tab {{ background: transparent; color: {MUTED}; padding: 6px 11px; border-radius: {RADIUS_BUTTON}px; }}
+        QPushButton#tab[keyboardFocus="true"]:focus {{ background: rgba(255, 255, 255, 18); color: {TEXT}; }}
         QPushButton#tab:checked {{ background: {selection_fill}; color: #FFFFFF; }}
-        QPushButton#tab:checked:hover {{ background: {selection_fill}; color: #FFFFFF; }}
+        QPushButton#tab[sliding="true"]:checked {{
+            background: transparent; color: {colors['btn_primary_text']};
+        }}
+        QPushButton#tab[sliding="true"]:checked[keyboardFocus="true"]:focus {{
+            background: rgba(255, 255, 255, 18); color: {colors['btn_primary_text']};
+        }}
         QPushButton#quiet {{ background: transparent; color: {MUTED}; padding: 6px 10px; }}
         QPushButton#quiet:hover {{ background: rgba(255, 255, 255, 10); color: {TEXT}; }}
         QPushButton#newProfile {{ background: transparent; border-radius: {RADIUS_CARD}px; padding: 12px; }}

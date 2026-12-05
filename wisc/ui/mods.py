@@ -8,16 +8,17 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
-    QButtonGroup, QFileDialog, QHBoxLayout,
+    QButtonGroup, QFileDialog, QFrame, QHBoxLayout,
     QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from wisc.core.credentials import redact_credentials
 from wisc.mods.content import ContentPackManager, LocalContentPack
-from wisc.ui import theme as theme
+from wisc.ui import performance, theme
+from wisc.ui.icons import bind_button_icon, empty_state_icon, refresh_themed_icons
 from wisc.mods.manager import (
     InstallPlan, LocalMod, ModManager, ModUpdate, SUPPORTED_LOADERS, UpdateCheck,
     jar_base_name, newer_compatible_version, primary_content_file, primary_file,
@@ -25,7 +26,10 @@ from wisc.mods.manager import (
 )
 from wisc.mods.modpacks import PackInstaller, PackPlan
 from wisc.mods.platform import ModPlatformClient
-from wisc.ui.components import ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, StaggeredReveal, text_label
+from wisc.ui.components import (
+    ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, PageHeader, SlidingTabBar,
+    StaggeredReveal, resolve_profile_icon_path, text_label,
+)
 from wisc.ui.content import (
     ContentAction, ContentImages, ContentItem, ContentList, ContentPagination,
     SkeletonList, format_downloads, format_size,
@@ -78,22 +82,9 @@ class BrowseState:
 
 
 class _RefreshButton(GlassButton):
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        color = QColor(theme.TEXT if self.isEnabled() else theme.DISABLED_TEXT)
-        painter.setPen(QPen(color, theme.STROKE_ICON, Qt.PenStyle.SolidLine,
-                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        cx, cy = self.width() / 2, self.height() / 2
-        arc_rect = QRectF(cx - 7, cy - 7, 14, 14)
-        painter.drawArc(arc_rect, 45 * 16, 280 * 16)
-        head = QPainterPath()
-        head.moveTo(cx + 2.5, cy - 7.5)
-        head.lineTo(cx + 6.5, cy - 6.5)
-        head.lineTo(cx + 5.5, cy - 2.5)
-        painter.drawPath(head)
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__("", parent, radius=theme.RADIUS_FIELD)
+        bind_button_icon(self, "refresh", size=theme.ICON_MD)
 
 
 class ModsPage(QWidget):
@@ -177,6 +168,7 @@ class ModsPage(QWidget):
         self._notice_timer = QTimer(self)
         self._notice_timer.setSingleShot(True)
         self._notice_timer.timeout.connect(lambda: self._notify(""))
+        self._colors = colors
         self._build_ui()
         self.apply_theme(colors)
 
@@ -206,54 +198,83 @@ class ModsPage(QWidget):
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
         layout.setContentsMargins(*theme.PAGE_MARGINS)
-        layout.setSpacing(12)
-        header_bar = QWidget()
-        header_bar.setFixedHeight(theme.HEADER_HEIGHT)
-        header = QHBoxLayout(header_bar)
-        header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(12)
-        self.heading = text_label("Mods", theme.FONT_PAGE_TITLE, bold=True)
-        header.addWidget(self.heading)
-        self.content_selector = LauncherComboBox(height=theme.BUTTON_HEIGHT, min_width=155, max_width=200)
-        self.content_selector.setAccessibleName("Content type")
-        for key, label in CONTENT_OPTIONS:
-            self.content_selector.addItem(label, key)
-        self.content_selector.currentIndexChanged.connect(self._kind_changed)
-        header.addWidget(self.content_selector)
-        header.addStretch()
-        self.profile_selector = LauncherComboBox(height=theme.BUTTON_HEIGHT, min_width=240, max_width=320)
+        layout.setSpacing(theme.PAGE_SPACING)
+        profile_height = theme.FIELD_HEIGHT + 4
+        header = PageHeader("Mods", height=profile_height)
+        self.heading = header.title
+        self.profile_selector = LauncherComboBox(
+            height=profile_height, min_width=240, max_width=352, images=self.images,
+        )
+        self.profile_selector.setIconSize(QSize(theme.ICON_LG, theme.ICON_LG))
         self.profile_selector.setAccessibleName("Target profile; independent of Play selection")
         self.profile_selector.setPlaceholderText("Choose a profile")
         self.profile_selector.currentIndexChanged.connect(self._profile_selected)
-        header.addWidget(self.profile_selector)
-        layout.addWidget(header_bar)
+        self._profile_label = text_label("Profile:", theme.FONT_BODY, muted=True)
+        self._profile_label.setBuddy(self.profile_selector)
+        header.add_action(self._profile_label)
+        header.add_action(self.profile_selector)
+        layout.addWidget(header)
         self.body = QStackedWidget()
         self._reveal = StaggeredReveal(self)
         layout.addWidget(self.body, 1)
         self.listing = QWidget()
         listing = QVBoxLayout(self.listing)
         listing.setContentsMargins(0, 0, 0, 0)
-        listing.setSpacing(12)
+        listing.setSpacing(theme.TOOLBAR_GAP)
         tabs = QHBoxLayout()
-        tabs.setSpacing(8)
+        # Match the header gap below the tab row.
+        tabs.setContentsMargins(0, 0, 0, theme.PAGE_SPACING - theme.TOOLBAR_GAP)
+        tabs.setSpacing(theme.TOOLBAR_GAP)
+        tabs.addStretch(1)
+        self._kind_group = QButtonGroup(self)
+        self._kind_buttons: dict[str, QPushButton] = {}
+        self._kind_bar = SlidingTabBar(spacing=2)
+        kind_icons = {
+            "mods": "mods",
+            "modpacks": "package",
+            "shader": "sparkles",
+            "resourcepack": "image",
+        }
+        for key, label in CONTENT_OPTIONS:
+            btn = QPushButton(label)
+            btn.setObjectName("tab")
+            btn.setCheckable(True)
+            btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._kind_group.addButton(btn)
+            self._kind_buttons[key] = btn
+            bind_button_icon(btn, kind_icons.get(key, "mods"), size=theme.ICON_MD)
+            btn.clicked.connect(lambda checked=False, k=key: self._kind_changed(k))
+            self._kind_bar.add_tab(btn)
+        self._kind_buttons["mods"].setChecked(True)
+        tabs.addWidget(self._kind_bar)
+        separator = QFrame()
+        separator.setFixedSize(1, 28)
+        separator.setStyleSheet(theme.TAB_DIVIDER_STYLESHEET)
+        tabs.addWidget(separator, alignment=Qt.AlignmentFlag.AlignVCenter)
+
         self._tab_group = QButtonGroup(self)
+        self._view_bar = SlidingTabBar(spacing=2)
         self.discover = QPushButton("Discover")
         self.installed = QPushButton("Installed")
-        for button, view in ((self.discover, "browse"), (self.installed, "installed")):
+        # Leave room for three digits without shifting the centered tab groups.
+        self.installed.setFixedWidth(134)
+        for button, view, icon_name in ((self.discover, "browse", "compass"), (self.installed, "installed", "package")):
             button.setObjectName("tab")
             button.setCheckable(True)
             button.setFixedHeight(theme.SEGMENT_HEIGHT)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             self._tab_group.addButton(button)
             button.clicked.connect(lambda checked=False, name=view: self.set_view(name))
-            tabs.addWidget(button)
+            self._view_bar.add_tab(button)
         self.discover.setChecked(True)
-        tabs.addStretch()
-        self.attribution = text_label("Powered by Modrinth", theme.FONT_DETAIL, muted=True)
-        tabs.addWidget(self.attribution)
+        bind_button_icon(self.discover, "compass", size=theme.ICON_MD)
+        bind_button_icon(self.installed, "package", size=theme.ICON_MD)
+        tabs.addWidget(self._view_bar)
+        tabs.addStretch(1)
         listing.addLayout(tabs)
         tools = QHBoxLayout()
-        tools.setSpacing(8)
+        tools.setSpacing(theme.TOOLBAR_GAP)
         self.search = GlassLineEdit(search_icon=True)
         self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("Search content")
@@ -288,11 +309,13 @@ class ModsPage(QWidget):
         tools.addWidget(self.release_filter)
         self.add = GlassButton("Add JARs")
         self.add.setFixedHeight(theme.FIELD_HEIGHT)
+        bind_button_icon(self.add, "file-plus", size=theme.ICON_BTN)
         self.add.clicked.connect(self._add_files)
         tools.addWidget(self.add)
         self.updates = GlassButton("Check updates")
         self.updates.setFixedHeight(theme.FIELD_HEIGHT)
         self.updates.setMinimumWidth(132)
+        bind_button_icon(self.updates, "download", size=theme.ICON_BTN)
         self.updates.clicked.connect(self._updates_action)
         tools.addWidget(self.updates)
         self.refresh_button = _RefreshButton()
@@ -307,8 +330,10 @@ class ModsPage(QWidget):
         status_bar.setSpacing(12)
         self.status = ElidedLabel()
         self.status.setProperty("muted", True)
-        self.status.setFixedHeight(28)
+        self.status.setFixedHeight(theme.RESULT_STATUS_HEIGHT)
         status_bar.addWidget(self.status, 1)
+        self.attribution = text_label("Powered by Modrinth", theme.FONT_DETAIL, muted=True)
+        status_bar.addWidget(self.attribution)
         self.pagination = ContentPagination()
         self.pagination.requested.connect(self._paginate)
         status_bar.addWidget(self.pagination)
@@ -320,26 +345,28 @@ class ModsPage(QWidget):
         self.list.action_requested.connect(self._row_action)
         self.list.verticalScrollBar().valueChanged.connect(self._remember_scroll)
         self.results.addWidget(self.list)
-        self.skeleton = SkeletonList()
+        self.skeleton = SkeletonList(scrollbar=self.list.verticalScrollBar())
         self.results.addWidget(self.skeleton)
         self.empty = QWidget()
         empty = QVBoxLayout(self.empty)
         empty.setContentsMargins(32, 32, 32, 32)
         empty.addStretch()
+        empty.addWidget(empty_state_icon("package"))
         self.empty_title = text_label("Choose an instance", theme.FONT_DIALOG_TITLE, bold=True)
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_note = text_label("", theme.FONT_BODY, muted=True)
         self.empty_note.setWordWrap(True)
         self.empty_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.empty_note.setMaximumWidth(620)
-        empty.addWidget(self.empty_title, 0, Qt.AlignmentFlag.AlignHCenter)
-        empty.addWidget(self.empty_note, 0, Qt.AlignmentFlag.AlignHCenter)
+        empty.addWidget(self.empty_title)
+        empty.addWidget(self.empty_note)
         self.empty_retry = GlassButton("Refresh profiles")
         self.empty_retry.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(self.empty_retry, "refresh", size=theme.ICON_BTN)
         self.empty_retry.clicked.connect(self.refresh)
         empty.addWidget(self.empty_retry, 0, Qt.AlignmentFlag.AlignHCenter)
         self.empty_clear = GlassButton("Clear search")
         self.empty_clear.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(self.empty_clear, "x-circle", size=theme.ICON_BTN)
         self.empty_clear.clicked.connect(self._clear_search)
         self.empty_clear.hide()
         empty.addWidget(self.empty_clear, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -351,6 +378,9 @@ class ModsPage(QWidget):
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._colors = colors
+        self._kind_bar.apply_theme(colors)
+        self._view_bar.apply_theme(colors)
+        refresh_themed_icons(self, colors)
         self.list.set_accent(colors["btn_primary"], colors["btn_primary_text"])
         if self._details is not None:
             self._details.apply_theme(colors)
@@ -378,9 +408,10 @@ class ModsPage(QWidget):
         self.sort.setCurrentIndex(max(0, self.sort.findData(state.sort)))
         self.sort.blockSignals(False)
 
-    def _kind_changed(self) -> None:
-        kind = self.content_selector.currentData()
-        if kind == self.kind or self._busy or self._review:
+    def _kind_changed(self, kind: str | None = None) -> None:
+        if kind is None or kind == self.kind or self._busy or self._review:
+            if kind != self.kind:
+                self._kind_buttons[self.kind].setChecked(True)
             return
         self._save_view_state()
         self._invalidate_reads()
@@ -390,6 +421,7 @@ class ModsPage(QWidget):
         self._load_error = ""
         self._restore_fields()
         self._load_context(self.profile)
+        self._reveal.reveal(self.results)
 
     def _provider_changed(self) -> None:
         provider = self.provider_selector.currentData()
@@ -414,6 +446,7 @@ class ModsPage(QWidget):
         self._load_error = ""
         self._restore_fields()
         self._render()
+        self._reveal.reveal(self.results)
         if view == "browse":
             self._load_browse()
         elif self.kind == "mods":
@@ -467,9 +500,7 @@ class ModsPage(QWidget):
                 self._invalidate_reads()
                 self.kind = "mods"
                 self.view = self._modes["mods"]
-                self.content_selector.blockSignals(True)
-                self.content_selector.setCurrentIndex(self.content_selector.findData("mods"))
-                self.content_selector.blockSignals(False)
+                self._kind_buttons["mods"].setChecked(True)
                 self._restore_fields()
             self.close_details()
         if self._active:
@@ -481,13 +512,17 @@ class ModsPage(QWidget):
         self._loading_profiles = True
         self._render()
 
-        def operation():
+        def operation() -> list[tuple[dict, str]]:
             if fresh:
                 self.client.clear_cache()
-            return [dict(profile) for profile in self._get_profiles()]
+            return [
+                (dict(profile), str(resolve_profile_icon_path(profile.get("icon"))))
+                for profile in self._get_profiles()
+            ]
 
-        def ready(profiles: list[dict]) -> None:
+        def ready(entries: list[tuple[dict, str]]) -> None:
             self._loading_profiles = False
+            profiles = [profile for profile, _ in entries]
             self._profiles = profiles
             desired = self._desired_id or (self.profile or {}).get("id") or self._selected_profile()
             target = next((profile for profile in profiles if profile.get("id") == desired), None)
@@ -500,8 +535,12 @@ class ModsPage(QWidget):
             self._explicit_profile = False
             self.profile_selector.blockSignals(True)
             self.profile_selector.clear()
-            for profile in profiles:
-                self.profile_selector.addItem(f"{profile.get('name', 'Profile')} · {profile.get('minecraft_version', '')} / {profile.get('loader', '')}", profile["id"])
+            for row, (profile, icon_source) in enumerate(entries):
+                self.profile_selector.addItem(
+                    f"{profile.get('name', 'Profile')} · {profile.get('minecraft_version', '')} / {profile.get('loader', '')}",
+                    profile["id"],
+                )
+                self.profile_selector.setItemData(row, icon_source, LauncherComboBox.ICON_SOURCE_ROLE)
             self.profile_selector.setCurrentIndex(self.profile_selector.findData(target["id"]) if target else -1)
             self.profile_selector.blockSignals(False)
             self._loaded_profiles = True
@@ -683,8 +722,10 @@ class ModsPage(QWidget):
         state.hits, state.total = [], 0
         profile, kind, provider = dict(self.profile or {}), self.kind, self.provider
         query, sort, offset = state.query.strip(), state.sort, state.offset
+        performance.action("browse." + kind)
         self._render()
 
+        @performance.timed("browse.fetch")
         def operation():
             args = {"provider": provider, "index": sort, "offset": offset, "limit": self.PAGE_SIZE}
             if kind == "modpacks":
@@ -693,6 +734,7 @@ class ModsPage(QWidget):
                 return self.client.search_content(query, profile["minecraft_version"], kind, **args)
             return self.client.search(query, profile["minecraft_version"], profile["loader"].lower(), **args)
 
+        @performance.timed("browse.apply")
         def ready(data: dict) -> None:
             if key != self._search_key() or self.view != "browse":
                 return
@@ -771,11 +813,11 @@ class ModsPage(QWidget):
 
     def _empty_state(self) -> tuple[str, str]:
         if self._loading_profiles or self._scanning:
-            return "Loading profiles…" if self._loading_profiles else "Reading installed content…", "Your launcher stays responsive while this loads."
+            return ("Loading profiles…" if self._loading_profiles else "Reading installed content…"), ""
         if self._profile_error:
             return "Instance unavailable", self._profile_error
         if self.kind != "modpacks" and not self.profile:
-            return "Choose a profile", "Select an existing profile above. Create and install profiles in the existing launcher, then refresh here."
+            return "Choose a profile", "Select a profile above to find compatible content."
         if self.kind == "mods" and self.profile and not self.profile.get("is_instance"):
             return "Use a separate instance", "This profile uses the global Minecraft folder. Create a separate instance in the launcher to keep its mods isolated from other profiles."
         if self.kind == "mods" and not self._compatible():
@@ -793,15 +835,21 @@ class ModsPage(QWidget):
             return
         browse, mods, packs = self.view == "browse", self.kind == "mods", self.kind == "modpacks"
         self.heading.setText(dict(CONTENT_OPTIONS)[self.kind])
+        self._profile_label.setVisible(not packs)
         self.profile_selector.setVisible(not packs)
         locked = self._busy or self._review is not None
-        for field in (self.content_selector, self.profile_selector, self.search, self.provider_selector, self.sort,
+        for field in (*self._kind_buttons.values(), self.profile_selector, self.search, self.provider_selector, self.sort,
                       self.state_filter, self.release_filter, self.discover, self.installed, self.add, self.refresh_button):
             field.setEnabled(not locked)
+        for key, btn in self._kind_buttons.items():
+            btn.setChecked(key == self.kind)
         self.discover.setChecked(browse)
         self.installed.setChecked(not browse)
         count = len(self.local_mods) if mods else len(self._installed_profiles()) if packs else len(self.local_packs)
-        self.installed.setText(f"Installed ({count})")
+        installed_label = f"Installed ({count})"
+        self.installed.setText(installed_label)
+        self.installed.setToolTip(installed_label if self.installed.sizeHint().width() > self.installed.width() else "")
+        self._view_bar.sync_active()
         self.attribution.setVisible(browse)
         self.attribution.setText("Powered by " + ("CurseForge" if self.provider == "curseforge" else "Modrinth"))
         self.provider_selector.setVisible(browse)
@@ -850,6 +898,9 @@ class ModsPage(QWidget):
         self._render_feedback()
 
     def _render_feedback(self) -> None:
+        if self.results.currentWidget() is self.empty:
+            self.status.clear()
+            return
         if self._loading:
             message = "Searching…"
         elif self._scanning or self._loading_profiles:
@@ -921,7 +972,7 @@ class ModsPage(QWidget):
         self._detail_loaded = False
         self.body.setCurrentWidget(self.listing)
         self._render()
-        self._reveal.reveal(self.listing)
+        self._reveal.reveal(self.results)
 
     def _details_payload(self, item: ContentItem, profile: dict, kind: str, manager: ModManager | None,
                          release: str) -> dict:

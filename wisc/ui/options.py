@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
 
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
+from wisc.ui.icons import bind_button_icon
 from wisc.core.storage import (
     DATA_DIR,
     DEFAULT_SETTINGS,
@@ -48,6 +49,8 @@ from wisc.core.storage import (
 )
 from wisc.core.themes import (
     DEFAULT_THEME,
+    GLASS_PRESETS,
+    SCROLL_DISTANCE_STEPS,
     get_theme_names,
 )
 from wisc.services import java as java_runtimes
@@ -60,8 +63,9 @@ from wisc.ui.components import (
     GlassLineEdit,
     GlassPanel,
     LauncherComboBox,
+    PageHeader,
     StaggeredReveal,
-    paint_glass,
+    paint_glass_control,
     paint_switch,
     text_label,
 )
@@ -201,7 +205,8 @@ class GlassSwitch(QAbstractButton):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         cy = (self.height() - self._track_height) / 2.0
         track = QRectF(0, cy, self._track_width, self._track_height)
-        paint_switch(painter, track, self.isChecked(), QColor(self._accent), enabled=self.isEnabled())
+        focused = self.hasFocus() and bool(self.property("keyboardFocus"))
+        paint_switch(painter, track, self.isChecked(), QColor(self._accent), enabled=self.isEnabled(), focused=focused)
         if self.text():
             painter.setPen(QColor(theme.TEXT if self.isEnabled() else theme.DISABLED_TEXT))
             painter.setFont(theme.ui_font(theme.FONT_BODY))
@@ -213,10 +218,10 @@ class OptionCard(QAbstractButton):
     """Clickable frosted category card on the Settings dashboard."""
 
     def __init__(self, category_id: str, title: str, art_name: str,
-                 accent: str, parent: QWidget | None = None):
+                 colors: dict[str, str], parent: QWidget | None = None):
         super().__init__(parent)
         self.category_id = category_id
-        self._accent = accent
+        self._colors = colors
         self._badge_text = ""
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumSize(196, 146)
@@ -226,16 +231,16 @@ class OptionCard(QAbstractButton):
         layout.setSpacing(12)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.art = SettingsArt(art_name, accent, size=34, parent=self)
+        self.art = SettingsArt(art_name, colors["btn_primary"], size=34, parent=self)
         layout.addWidget(self.art, 0, Qt.AlignmentFlag.AlignHCenter)
 
         title_lbl = text_label(title, theme.FONT_SUBHEADING, bold=True)
         title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(title_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
-    def apply_accent(self, accent: str) -> None:
-        self._accent = accent
-        self.art.set_accent(accent)
+    def apply_theme(self, colors: dict[str, str]) -> None:
+        self._colors = colors
+        self.art.set_accent(colors["btn_primary"])
         if self._badge_text:
             self.update()
 
@@ -247,18 +252,7 @@ class OptionCard(QAbstractButton):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        focused = self.hasFocus() and bool(self.property("keyboardFocus"))
-        interaction = (
-            theme.GLASS_PRESSED_OPACITY if self.isDown()
-            else theme.GLASS_HOVER_OPACITY if self.underMouse()
-            else theme.GLASS_FOCUS_OPACITY if focused else 0.0
-        )
-        paint_glass(
-            self,
-            painter,
-            radius=theme.RADIUS_CARD,
-            opacity=min(1.0, theme.GLASS_OPACITY + interaction),
-        )
+        paint_glass_control(self, painter, theme.RADIUS_CARD, pressed=self.isDown())
         if self._badge_text:
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -268,12 +262,10 @@ class OptionCard(QAbstractButton):
             pill_w = metrics.horizontalAdvance(self._badge_text) + 16
             pill_h = 20
             pill_rect = QRectF(self.width() - pill_w - 12, 12, pill_w, pill_h)
-            bg = QColor(self._accent)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(bg)
+            painter.setBrush(QColor(self._colors["btn_primary"]))
             painter.drawRoundedRect(pill_rect, pill_h / 2.0, pill_h / 2.0)
-            luminance = (0.299 * bg.red() + 0.587 * bg.green() + 0.114 * bg.blue()) / 255.0
-            painter.setPen(QColor("#111318" if luminance > 0.62 else "#ffffff"))
+            painter.setPen(QColor(self._colors["btn_primary_text"]))
             painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, self._badge_text)
             painter.restore()
 
@@ -309,9 +301,11 @@ class _GlassInputDialog(QDialog):
         actions.addStretch(1)
         cancel_btn = GlassButton("Cancel")
         cancel_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(cancel_btn, "close", size=theme.ICON_BTN)
         cancel_btn.clicked.connect(self.reject)
         ok_btn = GlassButton("Save", accented=True)
         ok_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(ok_btn, "check", size=theme.ICON_BTN)
         ok_btn.clicked.connect(self.accept)
         actions.addWidget(cancel_btn)
         actions.addWidget(ok_btn)
@@ -391,6 +385,7 @@ class _ElyLoginDialog(QDialog):
         actions.setSpacing(8)
         register_btn = GlassButton("Register")
         register_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(register_btn, "user-plus", size=theme.ICON_BTN)
         register_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl("https://account.ely.by/register"))
         )
@@ -399,11 +394,13 @@ class _ElyLoginDialog(QDialog):
 
         self._cancel_btn = GlassButton("Cancel")
         self._cancel_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self._cancel_btn, "close", size=theme.ICON_BTN)
         self._cancel_btn.clicked.connect(self._cancel)
         actions.addWidget(self._cancel_btn)
 
         self._sign_in_btn = GlassButton("Sign In", accented=True)
         self._sign_in_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self._sign_in_btn, "log-in", size=theme.ICON_BTN)
         self._sign_in_btn.clicked.connect(self._submit)
         actions.addWidget(self._sign_in_btn)
         body.addLayout(actions)
@@ -469,7 +466,7 @@ def _setting_row(
 ) -> GlassPanel:
     panel = GlassPanel(radius=theme.RADIUS_CARD)
     outer = QVBoxLayout(panel)
-    outer.setContentsMargins(18, 14, 18, 14)
+    outer.setContentsMargins(16, 12, 16, 12)
     outer.setSpacing(12)
 
     top = QHBoxLayout()
@@ -492,6 +489,12 @@ def _setting_row(
     return panel
 
 
+def _settings_section(content: QVBoxLayout, title: str) -> None:
+    if content.count():
+        content.addSpacing(theme.TOOLBAR_GAP)
+    content.addWidget(text_label(title, theme.FONT_SECTION_HEADING, bold=True))
+
+
 def _make_scroll_area() -> tuple[QScrollArea, QVBoxLayout]:
     scroll = QScrollArea()
     scroll.setObjectName("optionsScroll")
@@ -504,7 +507,7 @@ def _make_scroll_area() -> tuple[QScrollArea, QVBoxLayout]:
     body.setObjectName("optionsContent")
     layout = QVBoxLayout(body)
     layout.setContentsMargins(0, 0, 8, 12)
-    layout.setSpacing(12)
+    layout.setSpacing(theme.CONTENT_ROW_GAP)
     scroll.setWidget(body)
     return scroll, layout
 
@@ -636,18 +639,16 @@ class OptionsPage(QWidget):
         container = QWidget()
         outer = QVBoxLayout(container)
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(14)
+        outer.setSpacing(theme.PAGE_SPACING)
 
-        header = QHBoxLayout()
-        header.setSpacing(12)
-        header.addWidget(text_label(title, theme.FONT_PAGE_TITLE, bold=True))
-        header.addStretch(1)
+        header = PageHeader(title)
         if on_reset is not None:
             reset_btn = GlassButton("Reset to defaults")
-            reset_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+            reset_btn.setFixedHeight(theme.BUTTON_HEIGHT)
+            bind_button_icon(reset_btn, "rotate-ccw", size=theme.ICON_BTN)
             reset_btn.clicked.connect(on_reset)
-            header.addWidget(reset_btn)
-        outer.addLayout(header)
+            header.add_action(reset_btn)
+        outer.addWidget(header)
 
         scroll, content = _make_scroll_area()
         outer.addWidget(scroll, 1)
@@ -656,23 +657,17 @@ class OptionsPage(QWidget):
         return content
 
     def _build_dashboard(self) -> None:
-        scroll, content = _make_scroll_area()
-        self._subpages["options"] = scroll
-        self.stack.addWidget(scroll)
+        content = self._build_subpage_shell("options", "Settings")
+        content.setContentsMargins(0, 0, 0, 0)
 
-        content.addStretch(1)
-
-        center_row = QHBoxLayout()
-        center_row.addStretch(1)
-
-        center_box = QWidget()
-        center_box.setMaximumWidth(740)
-        center_col = QVBoxLayout(center_box)
-        center_col.setContentsMargins(0, 0, 0, 0)
-        center_col.setSpacing(24)
+        dashboard = QWidget()
+        dashboard.setMaximumWidth(960)
+        dashboard_layout = QVBoxLayout(dashboard)
+        dashboard_layout.setContentsMargins(0, 0, 0, 0)
+        dashboard_layout.setSpacing(theme.PAGE_SPACING)
 
         categories = [
-            ("options_ui", "UI", "palette"),
+            ("options_ui", "Appearance", "palette"),
             ("options_java", "Java", "core"),
             ("options_game", "Game", "game"),
             ("options_accounts", "Accounts", "account"),
@@ -680,15 +675,15 @@ class OptionsPage(QWidget):
             ("options_about", "About", "info"),
         ]
         grid = QGridLayout()
-        grid.setSpacing(16)
+        grid.setSpacing(theme.PAGE_SPACING)
         for index, (cat_id, title, art) in enumerate(categories):
-            card = OptionCard(cat_id, title, art, self._colors["btn_primary"])
+            card = OptionCard(cat_id, title, art, self._colors)
             card.clicked.connect(lambda checked=False, target=cat_id: self.show_subpage(target))
             self._cards.append(card)
             grid.addWidget(card, index // 3, index % 3)
         for col in range(3):
             grid.setColumnStretch(col, 1)
-        center_col.addLayout(grid)
+        dashboard_layout.addLayout(grid)
 
         self._current_thought = random.choice(_DASHBOARD_THOUGHTS)
         quote = text_label(
@@ -702,19 +697,23 @@ class OptionsPage(QWidget):
         quote.setAlignment(Qt.AlignmentFlag.AlignCenter)
         quote.setWordWrap(True)
         self._quote_label = quote
-        center_col.addWidget(quote)
+        dashboard_layout.addWidget(quote)
 
-        center_row.addWidget(center_box, 1)
-        center_row.addStretch(1)
-        content.addLayout(center_row)
+        centered = QHBoxLayout()
+        centered.addStretch(1)
+        centered.addWidget(dashboard, 8)
+        centered.addStretch(1)
+        content.addStretch(1)
+        content.addLayout(centered)
         content.addStretch(1)
 
     # ── UI / Appearance ─────────────────────────────────────────────────────
     def _build_appearance_page(self) -> None:
-        content = self._build_subpage_shell("options_ui", "UI", self._reset_appearance)
+        content = self._build_subpage_shell("options_ui", "Appearance", self._reset_appearance)
 
-        self._theme_combo = LauncherComboBox()
-        self._theme_combo.setMinimumWidth(220)
+        _settings_section(content, "Theme and glass")
+        self._theme_combo = LauncherComboBox(min_width=220, max_width=220)
+        self._theme_combo.setAccessibleName("Minecraft palette")
         for name in get_theme_names():
             self._theme_combo.addItem(name, name)
         current_theme = load_theme_choice(get_theme_names())
@@ -730,16 +729,50 @@ class OptionsPage(QWidget):
             )
         )
 
+        self._appearance_combos = {}
+
+        def add_preset(key: str, title: str, description: str, choices: tuple[str, ...]) -> None:
+            combo = LauncherComboBox(min_width=220, max_width=220)
+            combo.setAccessibleName(title)
+            combo.addItems(choices)
+            combo.setCurrentText(str(self._settings.get(key, DEFAULT_SETTINGS[key])))
+            combo.currentTextChanged.connect(lambda value, name=key: self._persist(name, value))
+            self._appearance_combos[key] = combo
+            content.addWidget(_setting_row(title, description, control=combo))
+
+        for key, title, description in (
+            ("glass_opacity", "Glass opacity", "Choose how much artwork shows through the glass."),
+            ("artwork_blur", "Artwork blur", "Adjust the softness of the shared backdrop."),
+            ("glass_corners", "Glass corners", "Choose how rounded the glass surfaces are."),
+        ):
+            add_preset(key, title, description, GLASS_PRESETS[key])
+
+        _settings_section(content, "Motion and effects")
+        add_preset("scroll_distance", "Scroll distance", "Choose how far each mouse-wheel step scrolls.",
+                   tuple(SCROLL_DISTANCE_STEPS))
+        self._appearance_switches = {}
+        for key, title, description in (
+            ("reduce_motion", "Reduce motion", "Show pages and results without the large reveal animations."),
+            ("live_review_glass", "Live blur on install reviews", "Soften the launcher content behind install review windows."),
+        ):
+            switch = GlassSwitch("", bool(self._settings.get(key, DEFAULT_SETTINGS[key])), self._colors["btn_primary"])
+            switch.setAccessibleName(title)
+            switch.toggled.connect(lambda value, name=key: self._persist(name, value))
+            self._switches.append(switch)
+            self._appearance_switches[key] = switch
+            content.addWidget(_setting_row(title, description, control=switch))
+
         self._orbs_switch = GlassSwitch(
-            "Enable background orbs",
+            "",
             bool(self._settings.get("enable_orbs", True)),
             self._colors["btn_primary"],
         )
+        self._orbs_switch.setAccessibleName("Background orbs")
         self._orbs_switch.toggled.connect(lambda v: self._persist("enable_orbs", v))
         self._switches.append(self._orbs_switch)
         content.addWidget(
             _setting_row(
-                "Ambient Background Orbs",
+                "Background orbs",
                 "Display subtle animated gradient orbs in the background of screens.",
                 control=self._orbs_switch,
             )
@@ -754,8 +787,17 @@ class OptionsPage(QWidget):
         self.theme_requested.emit(name)
 
     def _reset_appearance(self) -> None:
-        self._persist("enable_orbs", DEFAULT_SETTINGS["enable_orbs"])
-        self._orbs_switch.setChecked(bool(DEFAULT_SETTINGS["enable_orbs"]))
+        def refresh() -> None:
+            for key, combo in self._appearance_combos.items():
+                blocked = combo.blockSignals(True)
+                combo.setCurrentText(str(self._settings[key]))
+                combo.blockSignals(blocked)
+            for key, switch in {"enable_orbs": self._orbs_switch, **self._appearance_switches}.items():
+                blocked = switch.blockSignals(True)
+                switch.setChecked(bool(self._settings[key]))
+                switch.blockSignals(blocked)
+
+        self._reset_fields(("enable_orbs", *self._appearance_combos, *self._appearance_switches), refresh)
         save_theme_choice(DEFAULT_THEME)
         idx = self._theme_combo.findData(DEFAULT_THEME)
         if idx >= 0:
@@ -783,6 +825,7 @@ class OptionsPage(QWidget):
             ),
         )
 
+        _settings_section(content, "Memory")
         ram_row = QWidget()
         ram_layout = QHBoxLayout(ram_row)
         ram_layout.setContentsMargins(0, 0, 0, 0)
@@ -809,6 +852,7 @@ class OptionsPage(QWidget):
             )
         )
 
+        _settings_section(content, "Java runtime")
         java_row = QWidget()
         java_layout = QHBoxLayout(java_row)
         java_layout.setContentsMargins(0, 0, 0, 0)
@@ -819,9 +863,11 @@ class OptionsPage(QWidget):
         self._java_input.textChanged.connect(lambda text: self._persist("java_path", text.strip()))
         self._detect_java_btn = GlassButton("Auto-Detect")
         self._detect_java_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self._detect_java_btn, "search", size=theme.ICON_BTN)
         self._detect_java_btn.clicked.connect(self._auto_detect_java)
         browse_btn = GlassButton("Browse")
         browse_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(browse_btn, "folder", size=theme.ICON_BTN)
         browse_btn.clicked.connect(self._browse_java)
         java_layout.addWidget(self._java_input, 1)
         java_layout.addWidget(self._detect_java_btn)
@@ -842,9 +888,11 @@ class OptionsPage(QWidget):
         runtime_layout.setSpacing(8)
         self._java_runtime_download_btn = GlassButton("Download Java", accented=True)
         self._java_runtime_download_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self._java_runtime_download_btn, "download", size=theme.ICON_BTN)
         self._java_runtime_download_btn.clicked.connect(self._download_java_runtime)
         self._java_use_auto_btn = GlassButton("Use Automatic")
         self._java_use_auto_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self._java_use_auto_btn, "sparkles", size=theme.ICON_BTN)
         self._java_use_auto_btn.clicked.connect(lambda: self._java_input.setText(""))
         runtime_layout.addWidget(self._java_runtime_download_btn)
         runtime_layout.addWidget(self._java_use_auto_btn)
@@ -864,6 +912,7 @@ class OptionsPage(QWidget):
             )
         )
 
+        _settings_section(content, "Launch options")
         self._jvm_preset_combo = LauncherComboBox()
         self._jvm_preset_combo.setMinimumWidth(220)
         for preset_name in JVM_OPTIMIZATION_PRESETS:
@@ -1197,6 +1246,7 @@ class OptionsPage(QWidget):
         self._prune_status = text_label("", theme.FONT_DETAIL, muted=True)
         self._prune_btn = GlassButton("Prune Cache")
         self._prune_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(self._prune_btn, "trash", size=theme.ICON_BTN)
         self._prune_btn.clicked.connect(self._prune_skin_cache)
         content.addWidget(
             _setting_row(
@@ -1256,10 +1306,12 @@ class OptionsPage(QWidget):
         btn_row.setSpacing(8)
         ely_btn = GlassButton("Add Ely.by Account", accented=True)
         ely_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(ely_btn, "user-plus", size=theme.ICON_BTN)
         ely_btn.clicked.connect(self._add_ely_account)
         btn_row.addWidget(ely_btn)
         add_btn = GlassButton("Add Offline Account")
         add_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
+        bind_button_icon(add_btn, "user-plus", size=theme.ICON_BTN)
         add_btn.clicked.connect(self._add_offline_account)
         btn_row.addWidget(add_btn)
 
@@ -1424,6 +1476,7 @@ class OptionsPage(QWidget):
                 self._sync_launcher_fields,
             ),
         )
+        _settings_section(content, "Game launch")
         self._launch_combo = LauncherComboBox()
         self._launch_combo.setMinimumWidth(220)
         for key, text in (
@@ -1458,6 +1511,7 @@ class OptionsPage(QWidget):
             )
         )
 
+        _settings_section(content, "Discord")
         self._discord_switch = GlassSwitch(
             "Share activity",
             bool(self._settings.get("discord_rpc", True)),
@@ -1518,6 +1572,7 @@ class OptionsPage(QWidget):
             )
         )
 
+        _settings_section(content, "Content providers")
         content.addWidget(self._curseforge_key_row())
         content.addStretch(1)
         self._sync_launcher_fields()
@@ -1615,6 +1670,7 @@ class OptionsPage(QWidget):
 
         content = self._build_subpage_shell("options_about", "About")
 
+        _settings_section(content, "Launcher updates")
         self._update_status_label = ElidedLabel(
             self._updater.status_message if self._updater else "Check for the latest launcher release."
         )
@@ -1691,6 +1747,7 @@ class OptionsPage(QWidget):
             )
         )
 
+        _settings_section(content, "Support and diagnostics")
         links_widget = QWidget()
         links_row = QHBoxLayout(links_widget)
         links_row.setContentsMargins(0, 0, 0, 0)
@@ -1896,7 +1953,7 @@ class OptionsPage(QWidget):
         self._colors = colors
         accent = colors["btn_primary"]
         for card in self._cards:
-            card.apply_accent(accent)
+            card.apply_theme(colors)
         for switch in self._switches:
             switch.set_accent(accent)
         self.update()
