@@ -1182,7 +1182,14 @@ class OptionsPage(QWidget):
             "options_game",
             "Game",
             lambda: self._reset_fields(
-                ("window_width", "window_height", "fullscreen", "enable_custom_skins"),
+                (
+                    "window_width",
+                    "window_height",
+                    "fullscreen",
+                    "enable_custom_skins",
+                    "skin_idle_animations",
+                    "skin_cursor_tracking",
+                ),
                 self._sync_game_fields,
             ),
         )
@@ -1243,6 +1250,36 @@ class OptionsPage(QWidget):
             )
         )
 
+        self._skin_anim_switch = GlassSwitch(
+            "Animate 3D skin preview",
+            bool(self._settings.get("skin_idle_animations", True)),
+            self._colors["btn_primary"],
+        )
+        self._skin_anim_switch.toggled.connect(lambda v: self._persist("skin_idle_animations", v))
+        self._switches.append(self._skin_anim_switch)
+        content.addWidget(
+            _setting_row(
+                "3D Skin Idle Animations",
+                "Add breathing, weight shifts, idle glances, and cape movement in the 3D view.",
+                control=self._skin_anim_switch,
+            )
+        )
+
+        self._skin_cursor_switch = GlassSwitch(
+            "Follow mouse cursor on hover",
+            bool(self._settings.get("skin_cursor_tracking", False)),
+            self._colors["btn_primary"],
+        )
+        self._skin_cursor_switch.toggled.connect(lambda v: self._persist("skin_cursor_tracking", v))
+        self._switches.append(self._skin_cursor_switch)
+        content.addWidget(
+            _setting_row(
+                "3D Skin Cursor Tracking",
+                "Gently turn the character’s head toward the pointer in the 3D view.",
+                control=self._skin_cursor_switch,
+            )
+        )
+
         self._prune_status = text_label("", theme.FONT_DETAIL, muted=True)
         self._prune_btn = GlassButton("Prune Cache")
         self._prune_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
@@ -1284,6 +1321,8 @@ class OptionsPage(QWidget):
         self._height_input.setText(str(self._settings.get("window_height", DEFAULT_SETTINGS["window_height"])))
         self._fullscreen_switch.setChecked(bool(self._settings.get("fullscreen", False)))
         self._skins_switch.setChecked(bool(self._settings.get("enable_custom_skins", True)))
+        self._skin_anim_switch.setChecked(bool(self._settings.get("skin_idle_animations", True)))
+        self._skin_cursor_switch.setChecked(bool(self._settings.get("skin_cursor_tracking", False)))
 
     def _commit_positive_int(self, field: GlassLineEdit, key: str) -> None:
         try:

@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
+from wisc.core.storage import load_settings
 from wisc.ui import theme as theme
 from wisc.ui.components import ElidedLabel, GlassButton, GlassPanel, PageHeader, enable_smooth_scroll, text_label
 from wisc.ui.icons import bind_button_icon
@@ -89,7 +90,7 @@ def _load_skin_state(expected: dict[str, Any] | None = None) -> _SkinState:
             warning = "The saved cape could not be opened."
 
     return _SkinState(
-        account, choice, skins.SkinRenderer(skin, model, "hero", cape=cape), status,
+        account, choice, skins.SkinRenderer(skin, model, "standing", cape=cape), status,
         warning, skins.render_head_avatar_bytes(skin, scale=6),
     )
 
@@ -208,10 +209,11 @@ class SkinsPage(QWidget):
         scroll_content = QWidget()
         scroll_content.setObjectName("skinsContent")
         scroll_layout = QVBoxLayout(scroll_content)
-        scroll_layout.setContentsMargins(0, 0, 0, 0)
+        scroll_layout.setContentsMargins(0, 8, 0, 16)
         scroll_layout.setSpacing(0)
 
         workspace = QWidget()
+        workspace.setMaximumWidth(1060)
         workspace.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         workspace_layout = QHBoxLayout(workspace)
         workspace_layout.setContentsMargins(0, 0, 0, 0)
@@ -229,6 +231,7 @@ class SkinsPage(QWidget):
         preview_layout.addLayout(preview_header)
 
         self.preview = SkinPreview(runner)
+        self.apply_settings(load_settings())
         self.preview.setMinimumHeight(350)
         self.preview.render_failed.connect(self._error_message)
         self.preview.rotated.connect(lambda: self._select_view("3d"))
@@ -297,7 +300,7 @@ class SkinsPage(QWidget):
         self.skin_hint = text_label("Change your skin on Ely.by, then refresh here.", theme.FONT_BODY, muted=True)
         self.skin_hint.setWordWrap(True)
         details_layout.addWidget(self.skin_hint)
-        details_layout.addSpacing(12)
+        details_layout.addStretch(1)
 
         self.manage = GlassButton("Manage on Ely.by", accented=True)
         self.manage.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
@@ -370,10 +373,17 @@ class SkinsPage(QWidget):
         self.message.setSizePolicy(policy)
         self.message.hide()
         details_layout.addWidget(self.message)
-        details_layout.addStretch(1)
         workspace_layout.addWidget(details_panel, 1)
 
-        scroll_layout.addWidget(workspace)
+        workspace_row = QHBoxLayout()
+        workspace_row.setContentsMargins(0, 0, 0, 0)
+        workspace_row.setSpacing(0)
+        workspace_row.addStretch(1)
+        workspace_row.addWidget(workspace, 10)
+        workspace_row.addStretch(1)
+
+        scroll_layout.addStretch(1)
+        scroll_layout.addLayout(workspace_row)
         scroll_layout.addStretch(1)
         self.scroll.setWidget(scroll_content)
 
@@ -446,13 +456,20 @@ class SkinsPage(QWidget):
         if self._state is not None:
             self._update_status_indicator(self._state)
 
+    def apply_settings(self, settings: dict) -> None:
+        self.preview.set_animation_options(
+            idle_animations=bool(settings.get("skin_idle_animations", True)),
+            cursor_tracking=bool(settings.get("skin_cursor_tracking", False)),
+            reduce_motion=bool(settings.get("reduce_motion", False)),
+        )
+
     def _select_view(self, name: str) -> None:
         if name in self._view_buttons:
             self._view_buttons[name].setChecked(True)
 
     def _set_view(self, name: str, yaw: float, pitch: float) -> None:
         self._select_view(name)
-        self.preview.set_view(yaw, pitch)
+        self.preview.set_view(yaw, pitch, inspect=name != "3d")
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy

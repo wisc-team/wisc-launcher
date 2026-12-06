@@ -119,6 +119,14 @@ jobs:
       - name: Capture launcher screenshot
         run: python tools/capture_screenshot.py --output dist/wisc-home.png
 
+      - name: Capture additional tab screenshots
+        run: |
+          python tools/capture_screenshot.py --route installations --output dist/wisc-library.png
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/capture_screenshot.py --route mods --output dist/wisc-mods.png
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/capture_screenshot.py --route skins --output dist/wisc-skins.png
+
       - name: Upload preview screenshot
         if: >-
           github.event_name == 'push' &&
@@ -126,7 +134,11 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-screenshot
-          path: dist/wisc-home.png
+          path: |
+            dist/wisc-home.png
+            dist/wisc-library.png
+            dist/wisc-mods.png
+            dist/wisc-skins.png
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -236,6 +248,12 @@ jobs:
           SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
         run: python tools/publish_screenshot.py preview
+
+      - name: Trigger Wisc-web rebuild
+        if: ${{ secrets.VERCEL_DEPLOY_HOOK_URL != '' }}
+        env:
+          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+        run: curl -fsSL -X POST "$VERCEL_DEPLOY_HOOK_URL"
 
   release:
     if: >-

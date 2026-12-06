@@ -382,7 +382,12 @@ def _find_affine_coeffs(dst_pts, src_pts):
     return (a, b, c, d, e, f)
 
 
-def _rotate_pt_euler(x, y, z, rx, ry, rz):
+SkinPose = dict[str, tuple[float, float, float, float, float, float]]
+
+
+def rotate_skin_point(
+    x: float, y: float, z: float, rx: float, ry: float, rz: float,
+) -> tuple[float, float, float]:
     """Rotates a 3D point by pitch (rx), yaw (ry), and roll (rz) radians."""
     if rz != 0:
         cz, sz = math.cos(rz), math.sin(rz)
@@ -396,8 +401,8 @@ def _rotate_pt_euler(x, y, z, rx, ry, rz):
     return x, y, z
 
 
-def _prepare_skin_faces(skin: Image.Image, model: str, pose: str, cape: Image.Image | None = None):
-    """Prepare skin textures and posed vertices once, outside the frame loop."""
+def _prepare_skin_rig(skin: Image.Image, model: str, pose: str, cape: Image.Image | None = None):
+    """Prepare unbaked part-local geometry, pivots, and base pose angles for GPU animation."""
     if skin.mode != "RGBA":
         skin = skin.convert("RGBA")
     if skin.size[1] == 32:
@@ -409,8 +414,8 @@ def _prepare_skin_faces(skin: Image.Image, model: str, pose: str, cape: Image.Im
         poses = {
             "head": (0.0, -5.0, 0.0),
             "torso": (0.0, 0.0, 0.0),
-            "right_arm": (14.0, 0.0, 2.0),
-            "left_arm": (-14.0, 0.0, -2.0),
+            "right_arm": (14.0, 0.0, -3.0),
+            "left_arm": (-14.0, 0.0, 3.0),
             "right_leg": (-10.0, 0.0, 0.0),
             "left_leg": (10.0, 0.0, 0.0),
         }
@@ -427,15 +432,15 @@ def _prepare_skin_faces(skin: Image.Image, model: str, pose: str, cape: Image.Im
         poses = {
             "head": (0.0, 0.0, 0.0),
             "torso": (0.0, 0.0, 0.0),
-            "right_arm": (0.0, 0.0, 0.0),
-            "left_arm": (0.0, 0.0, 0.0),
+            "right_arm": (0.0, 0.0, -4.0),
+            "left_arm": (0.0, 0.0, 4.0),
             "right_leg": (0.0, 0.0, 0.0),
             "left_leg": (0.0, 0.0, 0.0),
         }
 
     pivots = {
         "head": (0.0, 8.0, 0.0),
-        "torso": (0.0, 0.0, 0.0),
+        "torso": (0.0, -4.0, 0.0),
         "right_arm": (-4.0 - arm_w / 2.0, 6.0, 0.0),
         "left_arm": (4.0 + arm_w / 2.0, 6.0, 0.0),
         "right_leg": (-2.0, -4.0, 0.0),
@@ -582,11 +587,10 @@ def _prepare_skin_faces(skin: Image.Image, model: str, pose: str, cape: Image.Im
                    "top": (1, 0, 11, 1), "bottom": (11, 0, 21, 1)},
         })
 
-    faces = []
+    local_faces = []
     for b_info in boxes:
         part_name = b_info["name"]
         pivot = pivots[part_name]
-        rotation = tuple(math.radians(angle) for angle in poses[part_name])
         for is_overlay in ((False, True) if "overlay" in b_info else (False,)):
             exp = b_info["expand"] if is_overlay else 0.0
             x0, x1, y0, y1, z0, z1 = b_info["bounds"]
@@ -625,21 +629,45 @@ def _prepare_skin_faces(skin: Image.Image, model: str, pose: str, cape: Image.Im
                 texture = (cape if part_name == "cape" else skin).crop(uv_dict[face_name])
                 if texture.getextrema()[3][1] == 0:
                     continue
-                points = []
-                for point in f_info["pts"]:
-                    local = tuple(value - origin for value, origin in zip(point, pivot))
-                    rotated = _rotate_pt_euler(*local, *rotation)
-                    points.append(tuple(value + origin for value, origin in zip(rotated, pivot)))
-                normal = _rotate_pt_euler(*f_info["normal"], *rotation)
-                faces.append((points, normal, texture, face_name, is_overlay, part_name))
+                local_points = [
+                    tuple(value - origin for value, origin in zip(point, pivot))
+                    for point in f_info["pts"]
+                ]
+                local_faces.append((local_points, f_info["normal"], texture, face_name, is_overlay, part_name))
+    return local_faces, pivots, poses
+
+
+def _bake_skin_faces(local_faces: list, pose: SkinPose) -> list:
+    """Apply the same joint transforms as the OpenGL renderer."""
+    transforms = {
+        name: (values[:3], tuple(math.radians(angle) for angle in values[3:]))
+        for name, values in pose.items()
+    }
+    faces = []
+    for local_points, local_normal, texture, face_name, is_overlay, part_name in local_faces:
+        pivot, rotation = transforms[part_name]
+        points = []
+        for local in local_points:
+            rotated = rotate_skin_point(*local, *rotation)
+            points.append(tuple(value + origin for value, origin in zip(rotated, pivot)))
+        normal = rotate_skin_point(*local_normal, *rotation)
+        faces.append((points, normal, texture, face_name, is_overlay, part_name))
     return faces
+
+
+def _prepare_skin_faces(skin: Image.Image, model: str, pose: str, cape: Image.Image | None = None):
+    """Prepare skin textures and posed vertices once, outside the frame loop."""
+    local_faces, pivots, poses = _prepare_skin_rig(skin, model, pose, cape)
+    return _bake_skin_faces(local_faces, {name: (*pivot, *poses[name]) for name, pivot in pivots.items()})
 
 
 class SkinRenderer:
     """Reusable software renderer with prepared geometry and bounded shading cache."""
 
-    def __init__(self, skin: Image.Image, model: str = "classic", pose: str = "hero", cape: Image.Image | None = None):
-        self.faces = _prepare_skin_faces(skin, model, pose, cape)
+    def __init__(self, skin: Image.Image, model: str = "classic", pose: str = "standing", cape: Image.Image | None = None):
+        self.rig_faces, self.rig_pivots, self.rig_poses = _prepare_skin_rig(skin, model, pose, cape)
+        self.rest_pose: SkinPose = {name: (*pivot, *self.rig_poses[name]) for name, pivot in self.rig_pivots.items()}
+        self.faces = _bake_skin_faces(self.rig_faces, self.rest_pose)
         self._shaded = OrderedDict()
         self._shade_lock = threading.Lock()
 
@@ -664,6 +692,7 @@ class SkinRenderer:
         self, yaw_deg=-25.0, pitch_deg=10.0,
         width=240, height=340, scale=8.5,
         head_yaw_deg=0.0, head_pitch_deg=0.0,
+        *, part_poses: SkinPose | None = None,
     ) -> Image.Image:
         yaw_rad, pitch_rad = math.radians(yaw_deg), math.radians(pitch_deg)
         cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
@@ -678,16 +707,18 @@ class SkinRenderer:
             return rotated_x, y * cp - rotated_z * sp, y * sp + rotated_z * cp
 
         head_rotation = (math.radians(head_pitch_deg), math.radians(head_yaw_deg), 0.0)
+        head_x, head_y, head_z = (self.rest_pose if part_poses is None else part_poses)["head"][:3]
 
         def turn_head(point):
-            x, y, z = _rotate_pt_euler(point[0], point[1] - 8.0, point[2], *head_rotation)
-            return x, y + 8.0, z
+            x, y, z = rotate_skin_point(point[0] - head_x, point[1] - head_y, point[2] - head_z, *head_rotation)
+            return x + head_x, y + head_y, z + head_z
 
         visible = []
-        for index, (points, normal, texture, face_name, overlay, part_name) in enumerate(self.faces):
+        faces = self.faces if part_poses is None else _bake_skin_faces(self.rig_faces, part_poses)
+        for index, (points, normal, texture, face_name, overlay, part_name) in enumerate(faces):
             if part_name == "head" and (head_yaw_deg or head_pitch_deg):
                 points = [turn_head(point) for point in points]
-                normal = _rotate_pt_euler(*normal, *head_rotation)
+                normal = rotate_skin_point(*normal, *head_rotation)
             nx, ny, nz = camera(normal)
             if nz <= 0.001:
                 continue

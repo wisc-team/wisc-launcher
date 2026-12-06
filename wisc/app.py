@@ -755,6 +755,8 @@ class QtLauncherWindow(FramelessWindow):
                 show_details=bool(settings.get("discord_rpc_show_details", True)),
                 show_buttons=bool(settings.get("discord_rpc_show_buttons", True)),
             )
+        if self._skins is not None:
+            self._skins.apply_settings(settings)
 
     def _install_shortcuts(self) -> None:
         """Bind the launcher's global keyboard shortcuts once Home exists."""
