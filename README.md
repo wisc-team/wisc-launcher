@@ -1,7 +1,7 @@
 <div align="center">
   <img src=".assets/icons/wisc.png" alt="Wisc logo" width="140">
   <h1>Wisc · Minecraft Java Edition Launcher</h1>
-  <p><strong>Your worlds, your profiles, your style.</strong></p>
+  <p><strong>The quietest way into Minecraft.</strong></p>
   <p>
     <a href="https://wisc.is-a.software"><img src="https://img.shields.io/badge/Website-wisc.is--a.software-182842?style=for-the-badge" alt="Visit the official Wisc website"></a>
     <a href="https://github.com/wisc-launcher/wisc/releases/latest"><img src="https://img.shields.io/github/v/release/wisc-launcher/wisc?label=Download&style=for-the-badge&logo=github&logoColor=white&color=182842" alt="Download the latest Wisc release"></a>
