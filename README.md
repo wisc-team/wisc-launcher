@@ -3,12 +3,14 @@
   <h1>Wisc · Minecraft Java Edition Launcher</h1>
   <p><strong>Your worlds, your profiles, your style.</strong></p>
   <p>
+    <a href="https://wisc.is-a.software"><img src="https://img.shields.io/badge/Website-wisc.is--a.software-182842?style=for-the-badge" alt="Visit the official Wisc website"></a>
     <a href="https://github.com/wisc-launcher/wisc/releases/latest"><img src="https://img.shields.io/github/v/release/wisc-launcher/wisc?label=Download&style=for-the-badge&logo=github&logoColor=white&color=182842" alt="Download the latest Wisc release"></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-f5de9a?style=for-the-badge" alt="Licensed under GNU GPL v3"></a>
     <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Built with Python 3.10 or newer"></a>
     <a href="https://flet.dev/"><img src="https://img.shields.io/badge/UI-Flet-182842?style=for-the-badge" alt="User interface built with Flet"></a>
   </p>
   <p>
+    <a href="https://wisc.is-a.software">Website</a> ·
     <a href="#features">Features</a> ·
     <a href="#download-wisc">Download</a> ·
     <a href="#run-from-source">Run from source</a> ·
@@ -17,7 +19,7 @@
   </p>
 </div>
 
-**Wisc** is a free, open-source **Minecraft Java Edition launcher** built with Python and [Flet](https://flet.dev/). Install vanilla releases and snapshots, create modded profiles with **Fabric, Forge, NeoForge, or Quilt**, and sync **Ely.by skins** from a Minecraft-inspired desktop interface.
+**Wisc** is a free, open-source **Minecraft Java Edition launcher** built with Python and [Flet](https://flet.dev/). Visit the [official Wisc website](https://wisc.is-a.software) for downloads and details, install vanilla releases and snapshots, create modded profiles with **Fabric, Forge, NeoForge, or Quilt**, and sync **Ely.by skins** from a Minecraft-inspired desktop interface.
 
 ## Launcher preview
 
@@ -40,7 +42,7 @@
 
 ## Download Wisc
 
-**[Download the latest release →](https://github.com/wisc-launcher/wisc/releases/latest)**
+**[Download the latest release →](https://github.com/wisc-launcher/wisc/releases/latest)** · **[Official website →](https://wisc.is-a.software)**
 
 Windows x64 release builds support a **portable ZIP** and a **Windows installer (`*-setup.exe`)**. Extract the ZIP and run `Wisc.exe`, or run the installer. You do not need Python for the packaged build; Minecraft still needs a Java runtime appropriate for the version you want to play.
 
@@ -162,7 +164,7 @@ python -B -m unittest temp.test_release_plan temp.test_release_tag temp.test_pub
 
 Bug reports, improvements, and documentation contributions are welcome. [Open an issue](https://github.com/wisc-launcher/wisc/issues) with your launcher version, operating system, Minecraft version, mod loader, and relevant logs, or [submit a pull request](https://github.com/wisc-launcher/wisc/pulls).
 
-Join the [launcher community on Discord](https://dsc.gg/_gr8) to discuss the launcher and share feedback.
+Join the [launcher community on Discord](https://dsc.gg/_gr8) to discuss the launcher and share feedback, or visit the [official website](https://wisc.is-a.software).
 
 ## License
 
