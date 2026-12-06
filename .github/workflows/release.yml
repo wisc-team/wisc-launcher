@@ -42,6 +42,7 @@ jobs:
         run: python3 tools/release_plan.py
 
   build:
+    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: windows-2022
     timeout-minutes: 30
     needs: plan
@@ -160,6 +161,7 @@ jobs:
           compression-level: 0
 
   build-linux:
+    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: plan
@@ -218,7 +220,8 @@ jobs:
 
   preview:
     if: >-
-      needs.build.result == 'success' && github.event_name == 'push' &&
+      needs.build.result == 'success' && needs.plan.outputs.publish == 'true' &&
+      github.event_name == 'push' &&
       github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: [plan, build]
     runs-on: ubuntu-latest
