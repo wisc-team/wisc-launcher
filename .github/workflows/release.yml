@@ -250,10 +250,12 @@ jobs:
         run: python tools/publish_screenshot.py preview
 
       - name: Trigger Wisc-web rebuild
-        if: ${{ secrets.VERCEL_DEPLOY_HOOK_URL != '' }}
         env:
           VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
-        run: curl -fsSL -X POST "$VERCEL_DEPLOY_HOOK_URL"
+        run: |
+          if [[ -n "$VERCEL_DEPLOY_HOOK_URL" ]]; then
+            curl -fsSL -X POST "$VERCEL_DEPLOY_HOOK_URL"
+          fi
 
   release:
     if: >-
