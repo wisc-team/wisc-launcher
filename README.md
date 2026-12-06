@@ -140,8 +140,6 @@ Wisc/
 ├── .assets/                # Minecraft artwork, fonts, skins, and licenses
 ├── tools/                  # Build, release, screenshots, and Java skin bridge
 ├── packaging/              # Windows installer configuration
-├── web/                    # Website source
-├── api/                    # Website deployment API functions
 ├── docs/                   # Feature docs, code map, and release notes
 ├── temp/                   # Ignored local regression tests and scratch work
 └── requirements.txt        # Runtime dependencies

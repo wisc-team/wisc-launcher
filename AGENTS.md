@@ -11,7 +11,7 @@
 | `wisc/mods/` | Mod providers, compatibility, downloads, metadata, and modpacks |
 | `wisc/core/` | Shared state, settings/profiles, native credentials, palette definitions, and resource paths |
 
-Bundled artwork/fonts live in `.assets/`, local tests/scratch work in ignored `temp/`, build/release utilities and the Java skin bridge in `tools/`, installer configuration in `packaging/`, documentation in `docs/`, and the website in `web/` with deployment API functions in `api/`.
+Bundled artwork/fonts live in `.assets/`, local tests/scratch work in ignored `temp/`, build/release utilities and the Java skin bridge in `tools/`, installer configuration in `packaging/`, and documentation in `docs/`.
 
 ## Agent Navigation
 
