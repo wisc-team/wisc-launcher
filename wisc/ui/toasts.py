@@ -135,10 +135,11 @@ class _ToastCard(QWidget):
         top = TOAST_SHADOW_PAD_TOP
         width = max(0, self.width() - TOAST_SHADOW_PAD_X * 2)
         height = max(0, self.height() - TOAST_SHADOW_PAD_TOP - TOAST_SHADOW_PAD_BOTTOM)
+        base_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
         for spread, y_off, alpha in ((6, 5, 22), (4, 4, 36), (2, 2, 54), (1, 1, 72)):
             painter.setBrush(QColor(0, 0, 0, alpha))
             rect = QRectF(left - spread * 0.6, top + y_off - spread * 0.3, width + spread * 1.2, height + spread * 0.9)
-            painter.drawRoundedRect(rect, theme.RADIUS_BUTTON + spread * 0.5, theme.RADIUS_BUTTON + spread * 0.5)
+            painter.drawRoundedRect(rect, base_radius + spread * 0.5, base_radius + spread * 0.5)
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:

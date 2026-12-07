@@ -266,7 +266,7 @@ class SkinsPage(QWidget):
         account_header.addWidget(text_label("Account", theme.FONT_DETAIL, muted=True))
         account_header.addStretch(1)
         self.account_badge = text_label("", theme.FONT_SMALL, bold=True)
-        self.account_badge.setStyleSheet(theme.ACCOUNT_BADGE_STYLESHEET)
+        self.account_badge.setObjectName("accountBadge")
         account_header.addWidget(self.account_badge)
         details_layout.addLayout(account_header)
 
@@ -275,7 +275,7 @@ class SkinsPage(QWidget):
         self.avatar = QLabel()
         self.avatar.setFixedSize(56, 56)
         self.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.avatar.setStyleSheet(theme.AVATAR_STYLESHEET)
+        self.avatar.setObjectName("skinAvatar")
         identity.addWidget(self.avatar)
         player_details = QVBoxLayout()
         player_details.setSpacing(4)

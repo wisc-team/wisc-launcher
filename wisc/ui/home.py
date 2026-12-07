@@ -5,7 +5,7 @@ from math import ceil
 from pathlib import Path
 from typing import Sequence
 
-from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient,
 )
@@ -18,7 +18,7 @@ from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
 from wisc.ui.components import (
     ElidedLabel, GlassButton,
-    artwork_image, asset_icon, draw_edge_glow, played_ago,
+    artwork_image, asset_icon, draw_edge_glow, paint_glass_border, played_ago,
 )
 from wisc.ui.images import ContentImages
 from wisc.ui.theme import ui_font
@@ -34,6 +34,53 @@ class HomeProfile:
     icon: Path
     installed: bool = True
     last_played: float | None = None
+
+
+class _ActionPillOverlay(QWidget):
+    """Draw one unified outer border and subtle internal dividers over the play pill."""
+
+    def __init__(self, pill: "_ActionPill"):
+        super().__init__(pill)
+        self._pill = pill
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event) -> None:
+        if theme.BORDER_WIDTH <= 0.0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        inset = theme.BORDER_WIDTH * 0.5
+        painter.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+        for button in self._pill.divider_buttons:
+            x = float(button.x())
+            if x > 0:
+                painter.drawLine(QPointF(x, inset + 4.0), QPointF(x, float(self.height()) - inset - 4.0))
+        paint_glass_border(painter, QRectF(self.rect()), theme.scaled_radius(10.0))
+
+
+class _ActionPill(QWidget):
+    """United segmented action pill for Play + Edit + Folder + Logs."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.divider_buttons: list[QWidget] = []
+        self._row = QHBoxLayout(self)
+        self._row.setContentsMargins(0, 0, 0, 0)
+        self._row.setSpacing(0)
+        self._overlay = _ActionPillOverlay(self)
+
+    def add_button(self, button: QWidget, *, divider_before: bool = False) -> None:
+        if divider_before:
+            self.divider_buttons.append(button)
+        self._row.addWidget(button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._overlay.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._overlay.setGeometry(self.rect())
+        self._overlay.raise_()
 
 
 class HomePage(QWidget):
@@ -133,9 +180,7 @@ class HomePage(QWidget):
         identity.addWidget(self.details)
         bottom_bar.addWidget(self.identity_container, 1, Qt.AlignmentFlag.AlignVCenter)
 
-        actions = QHBoxLayout()
-        actions.setContentsMargins(0, 0, 0, 0)
-        actions.setSpacing(1)
+        self._action_pill = _ActionPill()
 
         pill_h = theme.PRIMARY_BUTTON_HEIGHT + 6
         self.play_button = QPushButton()
@@ -145,43 +190,43 @@ class HomePage(QWidget):
         self.play_button.setFixedHeight(pill_h)
         self.play_button.setIconSize(QSize(18, 18))
         self.play_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.play_button.setStyleSheet(
-            f"border-top-left-radius: {int(seg_radius)}px;"
-            f"border-bottom-left-radius: {int(seg_radius)}px;"
-            "border-top-right-radius: 0px;"
-            "border-bottom-right-radius: 0px;"
-        )
         self.play_button.clicked.connect(self._play)
-        actions.addWidget(self.play_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._action_pill.add_button(self.play_button)
 
-        self.edit_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0), opacity=theme.HOME_CONTROL_OPACITY)
+        self.edit_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0), opacity=theme.HOME_CONTROL_OPACITY, border=False)
         self.edit_button.setFixedSize(pill_h, pill_h)
         self.edit_button.setIconSize(QSize(18, 18))
         self.edit_button.setToolTip("Edit")
         self.edit_button.setAccessibleName("Edit")
         self.edit_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.edit_button.clicked.connect(lambda: self._request(self.edit_requested))
-        actions.addWidget(self.edit_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._action_pill.add_button(self.edit_button)
 
-        self.folder_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0), opacity=theme.HOME_CONTROL_OPACITY)
+        self.folder_button = GlassButton("", radius=(0.0, 0.0, 0.0, 0.0), opacity=theme.HOME_CONTROL_OPACITY, border=False)
         self.folder_button.setFixedSize(pill_h, pill_h)
         self.folder_button.setIconSize(QSize(18, 18))
         self.folder_button.setToolTip("Open folder")
         self.folder_button.setAccessibleName("Folder")
         self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.folder_button.clicked.connect(lambda: self._request(self.folder_requested))
-        actions.addWidget(self.folder_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._action_pill.add_button(self.folder_button, divider_before=True)
 
-        self.logs_button = GlassButton("", radius=(0.0, seg_radius, seg_radius, 0.0), opacity=theme.HOME_CONTROL_OPACITY)
+        self.logs_button = GlassButton(
+            "",
+            radius=(0.0, seg_radius, seg_radius, 0.0),
+            opacity=theme.HOME_CONTROL_OPACITY,
+            border=False,
+        )
         self.logs_button.setFixedSize(pill_h, pill_h)
         self.logs_button.setIconSize(QSize(18, 18))
         self.logs_button.setToolTip("Logs")
         self.logs_button.setAccessibleName("Logs")
         self.logs_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.logs_button.clicked.connect(self.logs_requested.emit)
-        actions.addWidget(self.logs_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._action_pill.add_button(self.logs_button, divider_before=True)
 
-        bottom_bar.addLayout(actions)
+        self.sync_appearance()
+        bottom_bar.addWidget(self._action_pill, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(bottom_bar)
 
         self.status = ElidedLabel("", self)
@@ -279,6 +324,17 @@ class HomePage(QWidget):
         self._refresh_actions()
         self._restore_status()
         self.profile_selected.emit(profile)
+
+    def sync_appearance(self) -> None:
+        radius = round(float(theme.scaled_radius(10.0)), 2)
+        self.play_button.setStyleSheet(
+            "border: 0;"
+            f"border-top-left-radius: {radius:g}px;"
+            f"border-bottom-left-radius: {radius:g}px;"
+            "border-top-right-radius: 0px;"
+            "border-bottom-right-radius: 0px;"
+        )
+        self._action_pill.update()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._accent = colors["btn_primary"]

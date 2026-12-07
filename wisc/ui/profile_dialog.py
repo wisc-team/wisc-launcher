@@ -365,7 +365,7 @@ class ProfileEditorPage(QWidget):
         """)
         self.form_panel.setStyleSheet(f"""
             QWidget#profileFormPanel QLineEdit {{
-                border-radius: {theme.RADIUS_FIELD}px;
+                border-radius: {theme.scaled_radius(theme.RADIUS_FIELD):g}px;
                 padding: 0 12px;
             }}
             QWidget#profileFormPanel QPushButton[checkable="true"]:checked {{

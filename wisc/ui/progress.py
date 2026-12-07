@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRectF, QSignalBlocker, Qt, QVariantAnimation, pyqtSignal
-from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import QProgressBar, QVBoxLayout, QWidget
 
 from wisc.ui import theme as theme
@@ -152,7 +152,7 @@ class _SplitTextProgressBar(QProgressBar):
         rect = QRectF(self.rect())
         if rect.width() <= 0 or rect.height() <= 0:
             return
-        radius = min(3.0 if self.property("thin") else 6.0, rect.height() / 2.0)
+        radius = min(3.0 if self.property("thin") else float(theme.scaled_radius(6.0)), rect.height() / 2.0)
         span = self.maximum() - self.minimum()
 
         painter = QPainter(self)
@@ -190,6 +190,18 @@ class _SplitTextProgressBar(QProgressBar):
             grad.setColorAt(1.0, QColor(255, 255, 255, 0))
             painter.setBrush(grad)
             painter.drawRect(chunk_rect)
+
+        if not self.property("thin") and theme.BORDER_WIDTH > 0.0:
+            inset = theme.BORDER_WIDTH * 0.5
+            painter.setClipping(False)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(theme.glass_border_color(), theme.BORDER_WIDTH))
+            painter.drawRoundedRect(
+                rect.adjusted(inset, inset, -inset, -inset),
+                max(0.0, radius - inset),
+                max(0.0, radius - inset),
+            )
+            painter.setClipPath(clip)
 
         if self._label_text:
             painter.setClipping(False)

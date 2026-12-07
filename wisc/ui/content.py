@@ -27,7 +27,8 @@ from wisc.ui import performance, theme
 from wisc.ui.icons import ui_icon
 from wisc.ui.components import (
     REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, build_profile_actions_menu, compose_profile_surface,
-    enable_smooth_scroll, paint_glass, paint_inset_glass, paint_profile_actions, paint_profile_caption, paint_switch,
+    enable_smooth_scroll, paint_glass, paint_glass_border, paint_inset_glass, paint_profile_actions,
+    paint_profile_caption, paint_switch,
     profile_surface_image_keys,
     reduced_motion, reveal_wave_sample, reveal_wave_window, text_label,
 )
@@ -267,8 +268,15 @@ class ContentItemDelegate(QStyledItemDelegate):
                 continue
             painter.setPen(Qt.PenStyle.NoPen)
             if action.primary and enabled:
+                btn_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
                 painter.setBrush(accent)
-                painter.drawRoundedRect(QRectF(rect), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+                painter.drawRoundedRect(QRectF(rect), btn_radius, btn_radius)
+                paint_glass_border(
+                    painter,
+                    QRectF(rect),
+                    btn_radius,
+                    color=theme.glass_border_color(theme.GLASS_PRIMARY_BORDER_ALPHA),
+                )
             else:
                 paint_inset_glass(self.view.viewport(), painter, radius=theme.RADIUS_BUTTON, bounds=QRectF(rect))
             if action.key == "install" and action.label == "Install":
@@ -535,7 +543,7 @@ class ProfileCardDelegate(ContentItemDelegate):
         w, h = option.rect.width(), option.rect.height()
         scale = painter.device().devicePixelRatioF()
         artwork, icon = str(profile.artwork), str(profile.icon)
-        key = (item.key, artwork, icon, w, h, scale)
+        key = (item.key, artwork, icon, w, h, scale, theme.CORNER_SCALE)
         cached = self.surfaces.get(key)
         if cached is None:
             surface = compose_profile_surface(artwork, icon, w, h, scale, self.images)
@@ -562,7 +570,10 @@ class ProfileCardDelegate(ContentItemDelegate):
         painter.setPen(QColor(theme.TEXT))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(theme.with_alpha(theme.SURFACE, 170))
-        painter.drawRoundedRect(QRectF(w - 42, 10, 30, 30), theme.RADIUS_FIELD, theme.RADIUS_FIELD)
+        action_rect = QRectF(w - 42, 10, 30, 30)
+        action_radius = float(theme.scaled_radius(theme.RADIUS_FIELD))
+        painter.drawRoundedRect(action_rect, action_radius, action_radius)
+        paint_glass_border(painter, action_rect, action_radius)
         paint_profile_actions(painter, QPoint(w - 27, 25))
         painter.restore()
 

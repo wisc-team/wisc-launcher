@@ -44,13 +44,15 @@ FONT_ADD_PROFILE = 32
 FONT_HERO = 48
 
 RADIUS_SQUARE = 0
-RADIUS_FIELD = 5
+RADIUS_FIELD = 8
 RADIUS_BUTTON = 8
 RADIUS_CARD = 12
 RADIUS_PANEL = 14
 PILL_RADIUS_RATIO = 0.5
 STROKE_FOCUS = 1
 STROKE_SELECTION = 2
+STROKE_BORDER = 1.5
+BORDER_WIDTH = STROKE_BORDER
 STROKE_ICON = 1.6
 STROKE_CHEVRON = 1.5
 ICON_SM = 14
@@ -79,6 +81,9 @@ WINDOW_MIN_WIDTH = 1100
 WINDOW_MIN_HEIGHT = 650
 
 GLASS_OPACITY = 0.30
+GLASS_BORDER_ALPHA = 26
+GLASS_INSET_BORDER_ALPHA = 28
+GLASS_PRIMARY_BORDER_ALPHA = 38
 HOME_CONTROL_OPACITY = 0.54
 GLASS_INSET_OPACITY = 0.055
 GLASS_PRESSED_OPACITY = 0.20
@@ -107,6 +112,31 @@ WINDOW_HOVER_ALPHA = 20
 _GLASS_OPACITY_OFFSETS = {"Clearer": -0.12, "Balanced": 0.0, "More opaque": 0.17}
 _ARTWORK_BLUR_RADII = {"Soft": 5, "Strong": ARTWORK_BLUR_RADIUS, "Extra strong": 45}
 _GLASS_CORNER_SCALES = {"Compact": 0.72, "Rounded": 1.0, "Rounder": 1.32}
+_GLASS_BORDER_WIDTHS = {"Off": 0.0, "Thin": 1.0, "Medium": 1.5, "Thick": 2.0}
+CORNER_SCALE = _GLASS_CORNER_SCALES[DEFAULT_GLASS_PRESETS["glass_corners"]]
+
+
+def set_border_width(width: float) -> None:
+    """Update the active border width used by painted controls and QSS."""
+    global BORDER_WIDTH
+    BORDER_WIDTH = max(0.0, float(width))
+
+
+def set_corner_scale(scale: float) -> None:
+    """Update the active corner scale used by painted controls and QSS."""
+    global CORNER_SCALE
+    CORNER_SCALE = max(0.0, float(scale))
+
+
+def scaled_radius(
+    radius: float | tuple[float, float, float, float],
+    corner_scale: float | None = None,
+) -> float | tuple[float, float, float, float]:
+    """Scale a corner radius or 4-corner tuple by the active corner preset."""
+    scale = CORNER_SCALE if corner_scale is None else corner_scale
+    if isinstance(radius, tuple):
+        return tuple(value * scale for value in radius)
+    return radius * scale
 
 
 @dataclass(frozen=True)
@@ -114,6 +144,7 @@ class GlassAppearance:
     opacity_offset: float = _GLASS_OPACITY_OFFSETS[DEFAULT_GLASS_PRESETS["glass_opacity"]]
     blur_radius: int = _ARTWORK_BLUR_RADII[DEFAULT_GLASS_PRESETS["artwork_blur"]]
     corner_scale: float = _GLASS_CORNER_SCALES[DEFAULT_GLASS_PRESETS["glass_corners"]]
+    border_width: float = _GLASS_BORDER_WIDTHS[DEFAULT_GLASS_PRESETS["glass_border"]]
     reduce_motion: bool = False
     live_review_glass: bool = False
 
@@ -123,6 +154,7 @@ class GlassAppearance:
             opacity_offset=_GLASS_OPACITY_OFFSETS.get(str(settings.get("glass_opacity")), cls.opacity_offset),
             blur_radius=_ARTWORK_BLUR_RADII.get(str(settings.get("artwork_blur")), cls.blur_radius),
             corner_scale=_GLASS_CORNER_SCALES.get(str(settings.get("glass_corners")), cls.corner_scale),
+            border_width=_GLASS_BORDER_WIDTHS.get(str(settings.get("glass_border")), cls.border_width),
             reduce_motion=settings.get("reduce_motion") is True,
             live_review_glass=settings.get("live_review_glass") is True,
         )
@@ -142,9 +174,13 @@ DEFAULT_APPEARANCE = GlassAppearance()
 DIVIDER_STYLESHEET = "background: rgba(255, 255, 255, 18); border: none;"
 TAB_DIVIDER_STYLESHEET = "background: rgba(241, 245, 236, 102); border: none;"
 ACCOUNT_BADGE_STYLESHEET = (
-    f"background: rgba(255, 255, 255, 16); border-radius: {RADIUS_FIELD}px; padding: 3px 9px;"
+    f"background: rgba(255, 255, 255, 16); border: 1px solid rgba(255, 255, 255, {GLASS_BORDER_ALPHA}); "
+    f"border-radius: {RADIUS_FIELD}px; padding: 3px 9px;"
 )
-AVATAR_STYLESHEET = f"background: rgba(255, 255, 255, 10); border-radius: {RADIUS_BUTTON}px;"
+AVATAR_STYLESHEET = (
+    f"background: rgba(255, 255, 255, 10); border: 1px solid rgba(255, 255, 255, {GLASS_BORDER_ALPHA}); "
+    f"border-radius: {RADIUS_BUTTON}px;"
+)
 DROPDOWN_STYLESHEET = """
             QListView, QListView > QWidget, QListView::item { background: transparent; border: 0; padding: 0; outline: 0; }
             QScrollBar:vertical { background: transparent; width: 6px; margin: 2px 0; }
@@ -159,6 +195,11 @@ def with_alpha(color: str | QColor, alpha: int) -> QColor:
     result = QColor(color)
     result.setAlpha(alpha)
     return result
+
+
+def glass_border_color(alpha: int = GLASS_BORDER_ALPHA) -> QColor:
+    """Subtle light border for glass surfaces and controls."""
+    return QColor(255, 255, 255, alpha)
 
 
 class FocusCues(QObject):
@@ -273,23 +314,47 @@ def dark_palette(colors: dict[str, str]) -> QPalette:
     return palette
 
 
-def stylesheet(colors: dict[str, str]) -> str:
+def stylesheet(
+    colors: dict[str, str],
+    *,
+    border_width: float | None = None,
+    corner_scale: float | None = None,
+) -> str:
     accent = colors["btn_primary"]
     selection = QColor(accent)
     selection_fill = f"rgba({selection.red()}, {selection.green()}, {selection.blue()}, 46)"
+    width = BORDER_WIDTH if border_width is None else max(0.0, float(border_width))
+    scale = CORNER_SCALE if corner_scale is None else max(0.0, float(corner_scale))
+    r_field = round(RADIUS_FIELD * scale, 2)
+    r_button = round(RADIUS_BUTTON * scale, 2)
+    r_card = round(RADIUS_CARD * scale, 2)
+    r_tabs = round(11 * scale, 2)
+    border_rule = f"{width:g}px solid rgba(255, 255, 255, {GLASS_BORDER_ALPHA})" if width > 0 else "0"
+    primary_border_rule = f"{width:g}px solid rgba(255, 255, 255, {GLASS_PRIMARY_BORDER_ALPHA})" if width > 0 else "0"
     return f"""
         QWidget {{ color: {TEXT}; }}
-        QWidget#tabs {{ background: rgba(255, 255, 255, 4); border-radius: 11px; }}
+        QWidget#tabs {{ background: rgba(255, 255, 255, 4); border-radius: {r_tabs:g}px; }}
         QLabel {{ background: transparent; }}
         QLabel[muted="true"] {{ color: {MUTED}; }}
+        QLabel#accountBadge {{
+            background: rgba(255, 255, 255, 16);
+            border: {border_rule};
+            border-radius: {r_field:g}px;
+            padding: 3px 9px;
+        }}
+        QLabel#skinAvatar {{
+            background: rgba(255, 255, 255, 10);
+            border: {border_rule};
+            border-radius: {r_button:g}px;
+        }}
         QPushButton, QToolButton {{
-            background: {SURFACE}; border: 0; border-radius: {RADIUS_BUTTON}px;
+            background: {SURFACE}; border: {border_rule}; border-radius: {r_button:g}px;
             padding: 8px 14px; font-weight: 600;
         }}
         QPushButton:hover, QToolButton:hover {{ background: #161815; }}
         QPushButton:pressed, QToolButton:pressed {{ background: {SURFACE}; }}
         QPushButton[glass="true"], QPushButton[glass="true"]:hover,
-        QPushButton[glass="true"]:pressed, QPushButton[glass="true"]:disabled {{ background: transparent; }}
+        QPushButton[glass="true"]:pressed, QPushButton[glass="true"]:disabled {{ background: transparent; border: 0; }}
         QPushButton[keyboardFocus="true"]:focus, QToolButton[keyboardFocus="true"]:focus {{
             border: 0;
         }}
@@ -297,6 +362,7 @@ def stylesheet(colors: dict[str, str]) -> str:
         QPushButton[glass="true"]:disabled {{ color: {DISABLED_TEXT}; background: transparent; }}
         QPushButton#launch, QPushButton[primary="true"], QPushButton[glass="true"]:checked {{
             background: {accent}; color: {colors['btn_primary_text']};
+            border: {primary_border_rule};
         }}
         QPushButton#launch, QPushButton[primary="true"] {{
             padding: 8px 22px;
@@ -307,10 +373,10 @@ def stylesheet(colors: dict[str, str]) -> str:
         QPushButton[glass="true"]:checked:pressed {{ background: {colors['btn_primary_active']}; }}
         QPushButton#launch:disabled, QPushButton[primary="true"]:disabled,
         QPushButton[glass="true"]:checked:disabled {{ background: {SURFACE}; color: {DISABLED_TEXT}; }}
-        QPushButton#nav {{ background: transparent; color: {MUTED}; padding: 0; }}
+        QPushButton#nav {{ background: transparent; border: 0; color: {MUTED}; padding: 0; }}
         QPushButton#nav:hover {{ background: transparent; color: {TEXT}; }}
         QPushButton#nav:checked {{ background: transparent; color: {accent}; }}
-        QPushButton#tab {{ background: transparent; color: {MUTED}; padding: 6px 11px; border-radius: {RADIUS_BUTTON}px; }}
+        QPushButton#tab {{ background: transparent; border: 0; color: {MUTED}; padding: 6px 11px; border-radius: {r_button:g}px; }}
         QPushButton#tab[keyboardFocus="true"]:focus {{ background: rgba(255, 255, 255, 18); color: {TEXT}; }}
         QPushButton#tab:checked {{ background: {selection_fill}; color: #FFFFFF; }}
         QPushButton#tab[sliding="true"]:checked {{
@@ -319,12 +385,12 @@ def stylesheet(colors: dict[str, str]) -> str:
         QPushButton#tab[sliding="true"]:checked[keyboardFocus="true"]:focus {{
             background: rgba(255, 255, 255, 18); color: {colors['btn_primary_text']};
         }}
-        QPushButton#quiet {{ background: transparent; color: {MUTED}; padding: 6px 10px; }}
+        QPushButton#quiet {{ background: transparent; border: 0; color: {MUTED}; padding: 6px 10px; }}
         QPushButton#quiet:hover {{ background: rgba(255, 255, 255, 10); color: {TEXT}; }}
-        QPushButton#newProfile {{ background: transparent; border-radius: {RADIUS_CARD}px; padding: 12px; }}
+        QPushButton#newProfile {{ background: transparent; border: 0; border-radius: {r_card:g}px; padding: 12px; }}
         QPushButton#newProfile:hover {{ background: transparent; }}
         QComboBox {{ background: transparent; border: 0; }}
-        QLineEdit {{ background: transparent; border: 0; border-radius: {RADIUS_FIELD}px; padding: 8px 14px; }}
+        QLineEdit {{ background: transparent; border: 0; border-radius: {r_field:g}px; padding: 8px 14px; }}
         QScrollArea#libraryScroll, QWidget#libraryContent,
         QScrollArea#skinsScroll, QWidget#skinsContent,
         QScrollArea#optionsScroll, QWidget#optionsContent,
@@ -343,15 +409,26 @@ def stylesheet(colors: dict[str, str]) -> str:
         QScrollBar::handle:vertical:hover {{ background: rgba(177, 186, 173, 160); }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
-        QToolButton#cardActions {{ background: rgba(11, 13, 10, 170); padding: 0; border-radius: {RADIUS_FIELD}px; }}
+        QToolButton#cardActions {{
+            background: rgba(11, 13, 10, 170);
+            border: {border_rule};
+            padding: 0;
+            border-radius: {r_field:g}px;
+        }}
         QToolButton#cardActions::menu-indicator {{ image: none; }}
         QMenu {{ background: transparent; border: 0; padding: 6px; }}
-        QMenu::item {{ padding: 7px 14px; border-radius: {RADIUS_FIELD}px; }}
+        QMenu::item {{ padding: 7px 14px; border-radius: {r_field:g}px; }}
         QMenu::icon {{ padding-left: 8px; }}
         QMenu::item:selected {{ background: {selection_fill}; }}
-        QProgressBar {{ background: rgba(255, 255, 255, 12); border: 0; border-radius: 6px; color: {TEXT}; text-align: center; }}
-        QProgressBar::chunk {{ background: {accent}; border-radius: 6px; }}
-        QProgressBar[thin="true"] {{ border-radius: 3px; }}
+        QProgressBar {{
+            background: rgba(255, 255, 255, 12);
+            border: {border_rule};
+            border-radius: {round(6 * scale, 2):g}px;
+            color: {TEXT};
+            text-align: center;
+        }}
+        QProgressBar::chunk {{ background: {accent}; border-radius: {round(6 * scale, 2):g}px; }}
+        QProgressBar[thin="true"] {{ border: 0; border-radius: 3px; }}
         QProgressBar[thin="true"]::chunk {{ border-radius: 3px; }}
         QSlider::groove:horizontal {{ background: rgba(255, 255, 255, 22); height: 6px; border-radius: 3px; }}
         QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 3px; }}
@@ -360,5 +437,5 @@ def stylesheet(colors: dict[str, str]) -> str:
         }}
         QSlider::handle:horizontal:hover {{ background: {colors['btn_primary_hover']}; }}
         QLabel[progressStatus="true"] {{ color: {MUTED}; }}
-        QToolTip {{ background: #171C14; color: {TEXT}; border: 0; padding: 8px; }}
+        QToolTip {{ background: #171C14; color: {TEXT}; border: {border_rule}; padding: 8px; }}
     """

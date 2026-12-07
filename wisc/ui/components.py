@@ -422,15 +422,49 @@ def reduced_motion(widget: QWidget) -> bool:
     return background is not None and background.appearance.reduce_motion
 
 
+def _inset_radius(
+    radius: float | tuple[float, float, float, float],
+    inset: float,
+) -> float | tuple[float, float, float, float]:
+    if isinstance(radius, tuple):
+        return tuple(max(0.0, float(value) - inset) for value in radius)
+    return max(0.0, float(radius) - inset)
+
+
+def paint_glass_border(
+    painter: QPainter,
+    bounds: QRectF,
+    radius: float | tuple[float, float, float, float],
+    *,
+    color: QColor | None = None,
+    width: float | None = None,
+) -> None:
+    """Draw a crisp inner border along a rounded glass surface."""
+    stroke_width = theme.BORDER_WIDTH if width is None else float(width)
+    if stroke_width <= 0.0 or bounds.width() <= stroke_width or bounds.height() <= stroke_width:
+        return
+    inset = stroke_width * 0.5
+    border_bounds = bounds.adjusted(inset, inset, -inset, -inset)
+    border_path = _rounded_rect_path(border_bounds, _inset_radius(radius, inset))
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setBrush(Qt.BrushStyle.NoBrush)
+    painter.setPen(QPen(color or theme.glass_border_color(), stroke_width))
+    painter.drawPath(border_path)
+    painter.restore()
+
+
 def paint_glass(widget: QWidget, painter: QPainter, *,
                 radius: float | tuple[float, float, float, float] = theme.RADIUS_BUTTON,
                 opacity: float = GLASS_OPACITY, bounds: QRectF | None = None,
-                layer: tuple[QImage, QRect] | None = None) -> None:
+                layer: tuple[QImage, QRect] | None = None,
+                border: bool = True) -> None:
     """Sample the shared backdrop in window coordinates; keep children sharp."""
     source = find_artwork_background(widget)
     appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
     bounds = QRectF(widget.rect()) if bounds is None else bounds
-    clip = _rounded_rect_path(bounds, appearance.radius(radius))
+    scaled_radius = appearance.radius(radius) if source is not None else theme.scaled_radius(radius)
+    clip = _rounded_rect_path(bounds, scaled_radius)
     painter.save()
     painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
     painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
@@ -447,21 +481,35 @@ def paint_glass(widget: QWidget, painter: QPainter, *,
     tint.setAlphaF(appearance.opacity(opacity))
     painter.fillRect(bounds, tint)
     painter.restore()
+    if border:
+        border_width = source.appearance.border_width if source is not None else theme.BORDER_WIDTH
+        paint_glass_border(painter, bounds, scaled_radius, width=border_width)
 
 
 def paint_inset_glass(widget: QWidget, painter: QPainter, *,
                       radius: float | tuple[float, float, float, float],
-                      opacity: float = theme.GLASS_INSET_OPACITY, bounds: QRectF | None = None) -> None:
+                      opacity: float = theme.GLASS_INSET_OPACITY, bounds: QRectF | None = None,
+                      border: bool = True) -> None:
     """Give a control contrast over the glass its parent has already painted."""
     source = find_artwork_background(widget)
     appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
     bounds = QRectF(widget.rect()) if bounds is None else bounds
+    scaled_radius = appearance.radius(radius) if source is not None else theme.scaled_radius(radius)
     tint = QColor(TEXT)
     tint.setAlphaF(opacity)
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.fillPath(_rounded_rect_path(bounds, appearance.radius(radius)), tint)
+    painter.fillPath(_rounded_rect_path(bounds, scaled_radius), tint)
     painter.restore()
+    if border:
+        border_width = source.appearance.border_width if source is not None else theme.BORDER_WIDTH
+        paint_glass_border(
+            painter,
+            bounds,
+            scaled_radius,
+            color=theme.glass_border_color(theme.GLASS_INSET_BORDER_ALPHA),
+            width=border_width,
+        )
 
 
 def draw_edge_glow(
@@ -499,13 +547,14 @@ def draw_edge_glow(
 class GlassPanel(QWidget):
     def __init__(self, parent: QWidget | None = None, *,
                  radius: float | tuple[float, float, float, float] = theme.RADIUS_PANEL,
-                 opacity: float = GLASS_OPACITY):
+                 opacity: float = GLASS_OPACITY,
+                 border: bool = True):
         super().__init__(parent)
-        self._radius, self._opacity = radius, opacity
+        self._radius, self._opacity, self._border = radius, opacity, border
         self.setProperty("insetGlassControls", True)
 
     def paint_surface(self, painter: QPainter) -> None:
-        paint_glass(self, painter, radius=self._radius, opacity=self._opacity)
+        paint_glass(self, painter, radius=self._radius, opacity=self._opacity, border=self._border)
 
     def paintEvent(self, event) -> None:
         self.paint_surface(QPainter(self))
@@ -530,7 +579,8 @@ class PageHeader(QWidget):
 
 def paint_glass_control(widget: QWidget, painter: QPainter,
                         radius: float | tuple[float, float, float, float],
-                        opacity: float = GLASS_OPACITY, *, pressed: bool = False) -> None:
+                        opacity: float = GLASS_OPACITY, *, pressed: bool = False,
+                        border: bool = True) -> None:
     enabled = widget.isEnabled()
     focused = enabled and widget.hasFocus() and bool(widget.property("keyboardFocus"))
     interaction = (
@@ -541,13 +591,14 @@ def paint_glass_control(widget: QWidget, painter: QPainter,
     parent = widget.parentWidget()
     while parent is not None and not isinstance(parent, ArtworkBackground):
         if parent.property("insetGlassControls"):
-            paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_INSET_OPACITY + interaction / 2)
+            paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_INSET_OPACITY + interaction / 2,
+                              border=border)
             break
         parent = parent.parentWidget()
     else:
-        paint_glass(widget, painter, radius=radius, opacity=opacity + interaction)
+        paint_glass(widget, painter, radius=radius, opacity=opacity + interaction, border=border)
     if focused:
-        paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_FOCUS_HIGHLIGHT_OPACITY)
+        paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_FOCUS_HIGHLIGHT_OPACITY, border=False)
 
 
 class GlassButton(QPushButton):
@@ -555,9 +606,10 @@ class GlassButton(QPushButton):
 
     def __init__(self, text: str = "", parent: QWidget | None = None, *,
                  radius: float | tuple[float, float, float, float] = theme.RADIUS_BUTTON,
-                 opacity: float = GLASS_OPACITY, accented: bool = False):
+                 opacity: float = GLASS_OPACITY, accented: bool = False,
+                 border: bool = True):
         super().__init__(text, parent)
-        self._radius, self._opacity, self._accented = radius, opacity, accented
+        self._radius, self._opacity, self._accented, self._border = radius, opacity, accented, border
         self.setProperty("glass", True)
         self.setProperty("primary", accented)
 
@@ -566,7 +618,7 @@ class GlassButton(QPushButton):
             super().paintEvent(event)
             return
         painter = QPainter(self)
-        paint_glass_control(self, painter, self._radius, self._opacity, pressed=self.isDown())
+        paint_glass_control(self, painter, self._radius, self._opacity, pressed=self.isDown(), border=self._border)
         painter.end()
         super().paintEvent(event)
 
@@ -585,6 +637,13 @@ def paint_switch(painter: QPainter, bounds: QRectF, checked: bool, accent: QColo
     painter.setBrush(track)
     radius = bounds.height() * theme.PILL_RADIUS_RATIO
     painter.drawRoundedRect(bounds, radius, radius)
+    if theme.BORDER_WIDTH > 0.0:
+        inset = theme.BORDER_WIDTH * 0.5
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(theme.glass_border_color(), theme.BORDER_WIDTH))
+        painter.drawRoundedRect(bounds.adjusted(inset, inset, -inset, -inset),
+                                max(0.0, radius - inset), max(0.0, radius - inset))
+        painter.setPen(Qt.PenStyle.NoPen)
     thumb = QColor(accent) if checked else QColor(MUTED)
     if not enabled:
         thumb.setAlpha(theme.SWITCH_DISABLED_THUMB_ALPHA)
@@ -771,7 +830,11 @@ class _DropdownItemDelegate(QStyledItemDelegate):
             tint.setAlpha(theme.DROPDOWN_HOVER_ALPHA if enabled else 0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(tint)
-            painter.drawRoundedRect(bounds, theme.RADIUS_FIELD, theme.RADIUS_FIELD)
+            painter.drawRoundedRect(
+                bounds,
+                theme.scaled_radius(theme.RADIUS_FIELD),
+                theme.scaled_radius(theme.RADIUS_FIELD),
+            )
         painter.setFont(self.selector.font())
         painter.setPen(QColor(TEXT if enabled else MUTED))
         text_bounds = option.rect.adjusted(10, 0, -30, 0)
@@ -1212,7 +1275,8 @@ def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, s
     p = QPainter(surface)
     p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
     clip = QPainterPath()
-    clip.addRoundedRect(bounds, theme.RADIUS_CARD, theme.RADIUS_CARD)
+    card_radius = theme.scaled_radius(theme.RADIUS_CARD)
+    clip.addRoundedRect(bounds, card_radius, card_radius)
     p.setClipPath(clip)
     p.fillRect(bounds, QColor(SURFACE))
     if images is None:
@@ -1255,7 +1319,8 @@ def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, s
         p.setBrush(shadow_grad)
         p.drawEllipse(shadow_center, shadow_radius, shadow_radius)
         icon_clip = QPainterPath()
-        icon_clip.addRoundedRect(icon_rect, theme.RADIUS_FIELD, theme.RADIUS_FIELD)
+        icon_radius = float(theme.scaled_radius(theme.RADIUS_FIELD))
+        icon_clip.addRoundedRect(icon_rect, icon_radius, icon_radius)
         p.save()
         p.setClipPath(icon_clip)
         p.drawPixmap(icon_rect, icon, QRectF(icon.rect()))
@@ -1290,10 +1355,13 @@ def paint_profile_caption(painter: QPainter, title: str, details: str, w: int, h
         check.lineTo(marker + 8, 25)
         check.lineTo(marker + 13, 19)
         painter.drawPath(check)
+    card_radius = theme.scaled_radius(theme.RADIUS_CARD)
     if selected or highlighted:
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(accent), theme.STROKE_SELECTION))
-        painter.drawRoundedRect(bounds, theme.RADIUS_CARD, theme.RADIUS_CARD)
+        painter.drawRoundedRect(bounds, card_radius, card_radius)
+    else:
+        paint_glass_border(painter, bounds, card_radius)
 
 
 def paint_profile_actions(painter: QPainter, center: QPoint) -> None:
@@ -1549,7 +1617,7 @@ class ProfileCard(QAbstractButton):
         if not self.isEnabled():
             painter.setOpacity(theme.DISABLED_CARD_OPACITY)
         bounds = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        key = (self.width(), self.height(), self.devicePixelRatioF())
+        key = (self.width(), self.height(), self.devicePixelRatioF(), theme.CORNER_SCALE)
         if self._surface is None or self._surface_size != key:
             self._surface = self._compose_surface(bounds)
             self._surface_size = key
@@ -2683,8 +2751,9 @@ class SlidingTabBar(QWidget):
         tint = QColor(self._accent)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(tint)
+        pill_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
         painter.drawRoundedRect(
             QRectF(self._pill_x, 0.0, self._pill_w, float(self.height())),
-            float(theme.RADIUS_BUTTON),
-            float(theme.RADIUS_BUTTON),
+            pill_radius,
+            pill_radius,
         )

@@ -66,7 +66,8 @@ class WindowButton(QAbstractButton):
             tint.setAlpha(theme.WINDOW_PRESSED_ALPHA if self.isDown() else theme.WINDOW_HOVER_ALPHA)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(tint)
-            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+            btn_radius = theme.scaled_radius(theme.RADIUS_BUTTON)
+            painter.drawRoundedRect(QRectF(self.rect()), btn_radius, btn_radius)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(self._accent if self.action == "close" else TEXT), theme.STROKE_ICON))
         if self.action == "minimize":
@@ -185,7 +186,8 @@ class _NavTabButton(QPushButton):
             alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
-            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+            btn_radius = theme.scaled_radius(theme.RADIUS_BUTTON)
+            painter.drawRoundedRect(QRectF(self.rect()), btn_radius, btn_radius)
 
         dpr = self.devicePixelRatioF()
         muted_px = self._pixmap_for(MUTED, dpr)
@@ -262,7 +264,8 @@ class _SideRailBackButton(QPushButton):
             alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
-            painter.drawRoundedRect(QRectF(self.rect()), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+            btn_radius = theme.scaled_radius(theme.RADIUS_BUTTON)
+            painter.drawRoundedRect(QRectF(self.rect()), btn_radius, btn_radius)
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
@@ -302,7 +305,47 @@ class ChromeJoin(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setClipPath(corner)
-        paint_glass(self, painter, radius=0)
+        paint_glass(self, painter, radius=0, border=False)
+
+
+class ChromeBorderOverlay(QWidget):
+    """Single continuous inner-edge border across TitleBar, ChromeJoin, and SideRail."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setGeometry(parent.rect())
+        parent.installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(watched.rect())
+        return super().eventFilter(watched, event)
+
+    def paintEvent(self, event) -> None:
+        width = theme.BORDER_WIDTH
+        if width <= 0.0 or self.width() <= SIDE_RAIL_WIDTH or self.height() <= TITLE_BAR_HEIGHT:
+            return
+        inset = width * 0.5
+        radius = float(theme.scaled_radius(theme.RADIUS_CARD))
+        path = QPainterPath()
+        top_y = float(TITLE_BAR_HEIGHT) - inset
+        left_x = float(SIDE_RAIL_WIDTH) - inset
+        path.moveTo(float(self.width()), top_y)
+        path.lineTo(float(SIDE_RAIL_WIDTH) + radius, top_y)
+        if radius > 0.0:
+            arc_diam = (radius + inset) * 2.0
+            path.arcTo(QRectF(left_x, top_y, arc_diam, arc_diam), 90.0, 90.0)
+        else:
+            path.lineTo(left_x, top_y)
+        path.lineTo(left_x, float(self.height()))
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(theme.glass_border_color(), width))
+        painter.drawPath(path)
 
 
 class SideRail(GlassPanel):
@@ -323,7 +366,7 @@ class SideRail(GlassPanel):
     ]
 
     def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent, radius=theme.RADIUS_SQUARE)
+        super().__init__(parent, radius=theme.RADIUS_SQUARE, border=False)
         self.setFixedWidth(SIDE_RAIL_WIDTH)
 
         self._accent = theme.DEFAULT_ACCENT
@@ -442,10 +485,11 @@ class SideRail(GlassPanel):
             pill.setAlpha(46)
             painter.setBrush(pill)
             pill_x = (self.width() - SIDE_RAIL_BTN_W) / 2.0
+            pill_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
             painter.drawRoundedRect(
                 QRectF(pill_x, self._pill_y, SIDE_RAIL_BTN_W, self._pill_height),
-                float(theme.RADIUS_BUTTON),
-                float(theme.RADIUS_BUTTON),
+                pill_radius,
+                pill_radius,
             )
 
     def showEvent(self, event) -> None:
@@ -467,7 +511,7 @@ class TitleBar(GlassPanel):
     navigation_requested = pyqtSignal(str)  # kept for compatibility; not emitted
 
     def __init__(self, window: QMainWindow):
-        super().__init__(radius=theme.RADIUS_SQUARE)
+        super().__init__(radius=theme.RADIUS_SQUARE, border=False)
         self._window = window
         self.setFixedHeight(TITLE_BAR_HEIGHT)
         row = QHBoxLayout(self)

@@ -7,12 +7,14 @@ GLASS_PRESETS = {
     "glass_opacity": ("Clearer", "Balanced", "More opaque"),
     "artwork_blur": ("Soft", "Strong", "Extra strong"),
     "glass_corners": ("Compact", "Rounded", "Rounder"),
+    "glass_border": ("Off", "Thin", "Medium", "Thick"),
 }
 
 DEFAULT_GLASS_PRESETS = {
     "glass_opacity": "More opaque",
     "artwork_blur": "Strong",
     "glass_corners": "Rounder",
+    "glass_border": "Medium",
 }
 
 SCROLL_DISTANCE_STEPS = {"Short": 48, "Medium": 72, "Long": 96}

@@ -181,10 +181,10 @@ class ReviewDialog(QDialog):
         super().paintEvent(event)
         if self._live_backdrop is not None and self._live_backdrop.sample is not None:
             painter = QPainter(self)
-            paint_glass(self, painter, radius=0, opacity=0.66, layer=self._live_backdrop.sample)
+            paint_glass(self, painter, radius=0, opacity=0.66, layer=self._live_backdrop.sample, border=False)
         else:
             painter = QPainter(self)
-            paint_glass(self, painter, radius=0)
+            paint_glass(self, painter, radius=0, border=False)
 
     def _finished(self, result: int) -> None:
         self._closed = True

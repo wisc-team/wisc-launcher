@@ -744,6 +744,7 @@ class OptionsPage(QWidget):
             ("glass_opacity", "Glass opacity", "Choose how much artwork shows through the glass."),
             ("artwork_blur", "Artwork blur", "Adjust the softness of the shared backdrop."),
             ("glass_corners", "Glass corners", "Choose how rounded the glass surfaces are."),
+            ("glass_border", "Glass borders", "Choose the border thickness on glass surfaces and controls."),
         ):
             add_preset(key, title, description, GLASS_PRESETS[key])
 

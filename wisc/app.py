@@ -40,7 +40,7 @@ from wisc.ui.theme import (
 )
 from wisc.ui.toasts import ToastHost
 from wisc.ui.updates import UpdateController
-from wisc.ui.window import ChromeJoin, FramelessWindow, SideRail, TitleBar
+from wisc.ui.window import ChromeBorderOverlay, ChromeJoin, FramelessWindow, SideRail, TitleBar
 
 if TYPE_CHECKING:
     from wisc.mods.curseforge import CurseForgeClient
@@ -386,7 +386,10 @@ class QtLauncherWindow(FramelessWindow):
         self._background_images = ContentImages(self.services, self, priority=1)
         self._background_images.set_visible(True)
         self.background = ArtworkBackground(artwork, images=self._background_images)
-        self.background.set_appearance(theme.GlassAppearance.from_settings(data.settings))
+        appearance = theme.GlassAppearance.from_settings(data.settings)
+        theme.set_border_width(appearance.border_width)
+        theme.set_corner_scale(appearance.corner_scale)
+        self.background.set_appearance(appearance)
         self.setCentralWidget(self.background)
         layout = QVBoxLayout(self.background)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -419,10 +422,13 @@ class QtLauncherWindow(FramelessWindow):
         )
         self.pages.addWidget(self.home)
         self._chrome_join = ChromeJoin(content_container, self.background.appearance)
+        self._chrome_border = ChromeBorderOverlay(self.background)
         self.progress_host = ProgressHost(content_container)
         self.progress_host.cancel_requested.connect(self._cancel_operation)
         self.progress_host.bottom_inset_changed.connect(self.background.set_bottom_inset)
         self.toasts = ToastHost(self.background, self._colors["btn_primary"])
+        self._chrome_border.raise_()
+        self.toasts.raise_()
         self.progress_host.bottom_inset_changed.connect(
             lambda inset: self.toasts.set_bottom_offset(inset + min(inset, 8))
         )
@@ -739,9 +745,19 @@ class QtLauncherWindow(FramelessWindow):
     def _on_settings_changed(self, settings: dict) -> None:
         SmoothScrollFilter.set_scroll_distance(settings.get("scroll_distance"))
         appearance = theme.GlassAppearance.from_settings(settings)
+        border_changed = appearance.border_width != theme.BORDER_WIDTH
+        corner_changed = appearance.corner_scale != theme.CORNER_SCALE
+        if border_changed or corner_changed:
+            theme.set_border_width(appearance.border_width)
+            theme.set_corner_scale(appearance.corner_scale)
+            self.setStyleSheet(stylesheet(self._colors))
+            self.home.sync_appearance()
         if self._home_ready and appearance != self.background.appearance:
             self.background.set_appearance(appearance)
             self._chrome_join.apply_appearance(appearance)
+            self._chrome_border.update()
+            if border_changed or corner_changed:
+                self.update()
             if appearance.reduce_motion:
                 self._tab_reveal.stop()
                 self.progress_host.finish_transition()

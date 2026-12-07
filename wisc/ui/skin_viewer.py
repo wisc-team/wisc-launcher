@@ -487,8 +487,9 @@ class SkinPreview(QWidget):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(self.palette().color(QPalette.ColorRole.Highlight), theme.STROKE_FOCUS))
             painter.setBrush(Qt.BrushStyle.NoBrush)
+            focus_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
             painter.drawRoundedRect(
                 QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5),
-                theme.RADIUS_BUTTON,
-                theme.RADIUS_BUTTON,
+                focus_radius,
+                focus_radius,
             )

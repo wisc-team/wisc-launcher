@@ -113,7 +113,7 @@ class GameLogsWindow(QWidget):
         self._crash_banner.setStyleSheet(
             f"background-color: rgba(239, 83, 80, 32);"
             f" color: #ffcdd2;"
-            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" border-radius: {theme.scaled_radius(theme.RADIUS_BUTTON):g}px;"
             f" padding: 10px 12px;"
         )
         self._crash_banner.hide()
@@ -155,7 +155,7 @@ class GameLogsWindow(QWidget):
             f" background-color: rgba(10, 12, 18, 175);"
             f" color: {TEXT};"
             f" border: none;"
-            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" border-radius: {theme.scaled_radius(theme.RADIUS_BUTTON):g}px;"
             f" padding: 12px;"
             f" selection-background-color: rgba(255, 255, 255, 45);"
             f"}}"
@@ -215,7 +215,7 @@ class GameLogsWindow(QWidget):
             f" background-color: rgba(255, 255, 255, 14);"
             f" color: {TEXT};"
             f" border: none;"
-            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" border-radius: {theme.scaled_radius(theme.RADIUS_BUTTON):g}px;"
             f" padding: 0 12px;"
             f" font-size: 12px;"
             f"}}"
@@ -241,7 +241,7 @@ class GameLogsWindow(QWidget):
             f" background-color: rgba(255, 255, 255, 12);"
             f" color: {TEXT};"
             f" border: none;"
-            f" border-radius: {theme.RADIUS_BUTTON}px;"
+            f" border-radius: {theme.scaled_radius(theme.RADIUS_BUTTON):g}px;"
             f" padding: 0 10px;"
             f"}}"
             f" QLineEdit:focus {{"
