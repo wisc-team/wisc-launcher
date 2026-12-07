@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import time
 from pathlib import Path
 
 
@@ -145,33 +146,167 @@ def create_tar_gz(app_bundle: Path, output_archive: Path) -> Path:
     return output_archive
 
 
-def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path) -> Path:
+def estimate_dmg_size_mb(app_bundle: Path) -> int:
+    """Estimate a generous sparse-image virtual size in MiB for the staged app bundle."""
+    total_bytes = 0
+    for root, dirs, files in os.walk(app_bundle, followlinks=False):
+        root_path = Path(root)
+        total_bytes += 4096 * (1 + len(dirs) + len(files))
+        for name in files:
+            try:
+                stat_result = (root_path / name).lstat()
+            except OSError:
+                continue
+            total_bytes += stat_result.st_size
+    estimated_mb = int((total_bytes / (1024 * 1024)) * 1.35) + 32
+    return max(64, estimated_mb)
+
+
+def attach_dmg(hdiutil: str, image_path: Path, mount_dir: Path) -> str:
+    """Attach a read-write disk image privately and return its device node or mountpoint."""
+    result = subprocess.run(
+        [
+            hdiutil, "attach",
+            "-readwrite",
+            "-noverify",
+            "-noautoopen",
+            "-nobrowse",
+            "-plist",
+            "-mountpoint", str(mount_dir),
+            str(image_path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    payload = plistlib.loads(result.stdout)
+    fallback_dev = ""
+    for entity in payload.get("system-entities", []):
+        dev_entry = entity.get("dev-entry")
+        if not isinstance(dev_entry, str) or not dev_entry:
+            continue
+        if entity.get("mount-point"):
+            return dev_entry
+        if not fallback_dev:
+            fallback_dev = dev_entry
+    return fallback_dev or str(mount_dir)
+
+
+def detach_dmg(hdiutil: str, target: str, *, attempts: int = 5) -> None:
+    """Detach a mounted DMG volume with backoff and -force fallback on busy volumes."""
+    for attempt in range(1, attempts + 1):
+        cmd = [hdiutil, "detach"]
+        if attempt >= 3:
+            cmd.append("-force")
+        cmd.append(target)
+        result = subprocess.run(
+            cmd,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode == 0:
+            return
+        if attempt == attempts:
+            raise subprocess.CalledProcessError(result.returncode, cmd, stderr=result.stderr)
+        time.sleep(min(attempt, 4))
+
+
+def _suppress_volume_indexing(mount_dir: Path) -> None:
+    """Prevent Spotlight and FSEvents from locking the temporary staging volume."""
+    try:
+        (mount_dir / ".metadata_never_index").touch()
+        fsevents_dir = mount_dir / ".fseventsd"
+        fsevents_dir.mkdir(parents=True, exist_ok=True)
+        (fsevents_dir / "no_log").touch()
+    except OSError:
+        pass
+    mdutil = shutil.which("mdutil")
+    if mdutil:
+        subprocess.run(
+            [mdutil, "-i", "off", str(mount_dir)],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
+
+def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path, *, attempts: int = 3) -> Path:
     """Create a compressed drag-and-drop .dmg containing Wisc.app and /Applications link."""
     hdiutil = shutil.which("hdiutil")
     if not hdiutil:
         raise RuntimeError("macOS hdiutil is required to build .dmg installers, or use --portable-only.")
-    stage = work_dir / "dmg-stage"
-    if stage.exists():
-        shutil.rmtree(stage)
-    stage.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(app_bundle, stage / app_bundle.name, symlinks=True)
-    os.symlink("/Applications", stage / "Applications")
 
-    output_dmg.unlink(missing_ok=True)
-    subprocess.run(
-        [
-            hdiutil, "create",
-            "-volname", APP_NAME,
-            "-srcfolder", str(stage),
-            "-ov",
-            "-format", "UDZO",
-            str(output_dmg),
-        ],
-        check=True,
-    )
-    if not output_dmg.is_file():
-        raise RuntimeError("hdiutil did not produce the expected .dmg.")
-    return output_dmg
+    size_mb = estimate_dmg_size_mb(app_bundle)
+    sparse_path = work_dir / f"{APP_NAME}.sparseimage"
+    mount_dir = work_dir / "dmg-mount"
+
+    for attempt in range(1, attempts + 1):
+        if mount_dir.exists() and os.path.ismount(mount_dir):
+            try:
+                detach_dmg(hdiutil, str(mount_dir), attempts=2)
+            except subprocess.CalledProcessError:
+                pass
+        shutil.rmtree(mount_dir, ignore_errors=True)
+        sparse_path.unlink(missing_ok=True)
+        output_dmg.unlink(missing_ok=True)
+
+        try:
+            subprocess.run(
+                [
+                    hdiutil, "create",
+                    "-size", f"{size_mb}m",
+                    "-fs", "HFS+",
+                    "-volname", APP_NAME,
+                    "-type", "SPARSE",
+                    "-ov",
+                    str(sparse_path),
+                ],
+                check=True,
+            )
+            mount_dir.mkdir(parents=True, exist_ok=True)
+
+            attached_target: str | None = None
+            try:
+                attached_target = attach_dmg(hdiutil, sparse_path, mount_dir)
+                _suppress_volume_indexing(mount_dir)
+                shutil.copytree(app_bundle, mount_dir / app_bundle.name, symlinks=True)
+                os.symlink("/Applications", mount_dir / "Applications")
+                if hasattr(os, "sync"):
+                    os.sync()
+                target = attached_target
+                attached_target = None
+                detach_dmg(hdiutil, target)
+            finally:
+                if attached_target is not None:
+                    try:
+                        detach_dmg(hdiutil, attached_target, attempts=3)
+                    except subprocess.CalledProcessError:
+                        pass
+
+            subprocess.run(
+                [
+                    hdiutil, "convert",
+                    str(sparse_path),
+                    "-format", "UDZO",
+                    "-imagekey", "zlib-level=9",
+                    "-ov",
+                    "-o", str(output_dmg),
+                ],
+                check=True,
+            )
+            if not output_dmg.is_file():
+                raise RuntimeError("hdiutil did not produce the expected .dmg.")
+            return output_dmg
+        except (subprocess.CalledProcessError, OSError):
+            if attempt == attempts:
+                raise
+            time.sleep(attempt * 2)
+        finally:
+            shutil.rmtree(mount_dir, ignore_errors=True)
+            sparse_path.unlink(missing_ok=True)
+
+    raise RuntimeError("hdiutil did not produce the expected .dmg.")
 
 
 def build(version: str, *, arch: str | None = None, portable_only: bool = False, skip_codesign: bool = False) -> list[Path]:
