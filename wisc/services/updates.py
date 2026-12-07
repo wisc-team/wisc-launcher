@@ -647,7 +647,7 @@ class UpdateService:
         trusted_url(response.geturl(), api=api)
         return response
 
-    def check(self, *, manual: bool = False) -> Release | None:
+    def check(self, *, manual: bool = False, fresh: bool = False) -> Release | None:
         current = read_version(self.root)
         if self.mock:
             major, minor, patch = current.split("-", 1)[0].split(".")
@@ -658,7 +658,7 @@ class UpdateService:
         if now < timestamp(cache.get("backoff_until")):
             raise UpdateError("GitHub is limiting update checks. Try again later.")
         document = cache.get("release")
-        if manual or now - timestamp(cache.get("last_success")) >= CHECK_INTERVAL or not isinstance(document, dict):
+        if manual or fresh or now - timestamp(cache.get("last_success")) >= CHECK_INTERVAL or not isinstance(document, dict):
             try:
                 with self._response(RELEASE_URL, etag=str(cache.get("etag", "")), api=True) as response:
                     raw = response.read(2 * 1024 * 1024 + 1)

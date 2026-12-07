@@ -275,6 +275,8 @@ class _ReleaseNotesDialog(_DraggableGlassWindow):
 class UpdateController(QObject):
     """Coordinates update checks, background downloads, dialogs, and restart handoff."""
 
+    _STARTUP_RETRY_DELAYS_MS = (15_000, 45_000)
+
     state_changed = pyqtSignal(str, str)  # (phase, status_message)
     progress_changed = pyqtSignal(object, object, object)  # (label_or_none, value_0_1000, detail)
     ready_to_restart = pyqtSignal()
@@ -312,6 +314,10 @@ class UpdateController(QObject):
         self._dl_token: int | None = None
         self._update_window: _UpdateDialog | None = None
         self._notes_window: _ReleaseNotesDialog | None = None
+        self._startup_retry_index = 0
+        self._startup_timer = QTimer(self)
+        self._startup_timer.setSingleShot(True)
+        self._startup_timer.timeout.connect(lambda: self.check(manual=False, fresh=True))
 
     def set_accent(self, accent: str) -> None:
         self.accent = accent
@@ -340,11 +346,15 @@ class UpdateController(QObject):
             return
         settings = load_settings()
         if settings.get("check_updates_automatically", True) and self.phase == "idle":
-            QTimer.singleShot(2500, lambda: self.check(manual=False))
+            self._startup_retry_index = 0
+            self._startup_timer.start(2500)
 
-    def check(self, *, manual: bool = False) -> None:
+    def check(self, *, manual: bool = False, fresh: bool = False) -> None:
         if self._closed or self.phase in ("checking", "downloading", "handing_off"):
             return
+        if manual:
+            self._startup_retry_index = 0
+            self._startup_timer.stop()
         if self.phase == "ready":
             if manual:
                 self.show_dialog()
@@ -352,12 +362,13 @@ class UpdateController(QObject):
         self._set_state("checking", "Checking for launcher updates...")
 
         def run_check():
-            return self.service.check(manual=manual)
+            return self.service.check(manual=manual, fresh=fresh)
 
         def on_done(release: updates.Release | None) -> None:
             self._check_token = None
             if self._closed:
                 return
+            self._startup_retry_index = 0
             self.release = release
             if release is not None:
                 auto_dl = (
@@ -388,6 +399,14 @@ class UpdateController(QObject):
             self._set_state("idle", msg)
             if manual:
                 self.notify(str(error), "warning", "Could not check for updates")
+            elif (
+                fresh
+                and self._startup_retry_index < len(self._STARTUP_RETRY_DELAYS_MS)
+                and "limiting update checks" not in str(error).lower()
+            ):
+                delay = self._STARTUP_RETRY_DELAYS_MS[self._startup_retry_index]
+                self._startup_retry_index += 1
+                self._startup_timer.start(delay)
 
         self._check_token = self.runner.submit(run_check, on_done, on_fail)
 
@@ -532,6 +551,7 @@ class UpdateController(QObject):
 
     def stop(self) -> None:
         self._closed = True
+        self._startup_timer.stop()
         self.service.cancel.set()
         if self._update_window is not None:
             self._update_window.close()
