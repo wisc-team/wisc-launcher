@@ -1,4 +1,4 @@
-"""Build a macOS Intel (x64) .app bundle, .tar.gz update archive, and .dmg installer."""
+"""Build a macOS (x64 or arm64) .app bundle, .tar.gz update archive, and .dmg installer."""
 
 from __future__ import annotations
 
@@ -20,6 +20,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 APP_NAME = "Wisc"
 BUNDLE_IDENTIFIER = "com.wisc.launcher"
 MIN_MACOS_VERSION = "12.0"
+ARCH_SPECS = {
+    "x64": ("x86_64", "x86_64", "amd64", "macos-x64"),
+    "arm64": ("arm64", "arm64", "arm64", "macos-arm64"),
+}
 VERSION_PATTERN = re.compile(
     r"v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
@@ -108,11 +112,22 @@ def patch_info_plist(plist_path: Path, version: str, numeric_version: str) -> No
         plistlib.dump(info, stream)
 
 
+def default_arch() -> str:
+    machine = (platform.machine() or "").lower()
+    return "arm64" if machine in ("arm64", "aarch64") else "x64"
+
+
 def adhoc_codesign(app_bundle: Path) -> None:
-    """Apply a free ad-hoc code signature to the .app bundle and verify it."""
+    """Apply a free ad-hoc code signature to nested helpers and the .app bundle."""
     codesign = shutil.which("codesign")
     if not codesign:
         raise RuntimeError("macOS codesign tool is unavailable.")
+    updater_bin = app_bundle / "Contents" / "MacOS" / "updater"
+    if updater_bin.is_file():
+        subprocess.run(
+            [codesign, "--force", "--sign", "-", str(updater_bin)],
+            check=True,
+        )
     subprocess.run(
         [codesign, "--force", "--deep", "--sign", "-", str(app_bundle)],
         check=True,
@@ -159,16 +174,23 @@ def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path) -> Path:
     return output_dmg
 
 
-def build(version: str, *, portable_only: bool = False, skip_codesign: bool = False) -> list[Path]:
+def build(version: str, *, arch: str | None = None, portable_only: bool = False, skip_codesign: bool = False) -> list[Path]:
     version, numeric_version = parse_version(version)
-    if sys.platform != "darwin" or struct.calcsize("P") != 8 or platform.machine() != "x86_64":
-        raise RuntimeError("Build macOS x64 packages with a macOS x86_64 Python installation.")
+    target_arch = arch or default_arch()
+    if target_arch not in ARCH_SPECS:
+        raise ValueError(f"Unsupported macOS architecture: {target_arch}")
+    expected_machine, pyinstaller_arch, go_arch, artifact_tag = ARCH_SPECS[target_arch]
+    host_machine = (platform.machine() or "").lower()
+    if host_machine == "aarch64":
+        host_machine = "arm64"
+    if sys.platform != "darwin" or struct.calcsize("P") != 8 or host_machine != expected_machine:
+        raise RuntimeError(f"Build {artifact_tag} packages with a macOS {expected_machine} Python installation.")
 
     if str(PROJECT_ROOT) not in sys.path:
         sys.path.insert(0, str(PROJECT_ROOT))
     from tools.build_bundle import build_launcher_bundle
     from tools.build_updater import build_updater
-    updater = build_updater(arch="amd64")
+    updater = build_updater(arch=go_arch)
 
     assets = PROJECT_ROOT / ".assets"
     bridge = PROJECT_ROOT / "tools" / "wisc-skin-bridge" / "wisc-skin-bridge.jar"
@@ -177,7 +199,7 @@ def build(version: str, *, portable_only: bool = False, skip_codesign: bool = Fa
         if not required.is_file():
             raise RuntimeError(f"Required release asset is missing: {required}")
 
-    work_dir = PROJECT_ROOT / "build" / "macos"
+    work_dir = PROJECT_ROOT / "build" / artifact_tag
     output_dir = PROJECT_ROOT / "dist"
     for directory in (work_dir, work_dir / "build", work_dir / "dist", output_dir):
         check_build_directory(directory)
@@ -190,7 +212,7 @@ def build(version: str, *, portable_only: bool = False, skip_codesign: bool = Fa
         sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--onedir", "--windowed",
         "--name", APP_NAME,
-        "--target-arch", "x86_64",
+        "--target-arch", pyinstaller_arch,
         "--osx-bundle-identifier", BUNDLE_IDENTIFIER,
         "--icon", str(icns_path),
         "--add-data", f"{assets}{os.pathsep}.assets",
@@ -229,12 +251,12 @@ def build(version: str, *, portable_only: bool = False, skip_codesign: bool = Fa
     if not skip_codesign:
         adhoc_codesign(app_bundle)
 
-    archive_name = f"{APP_NAME}-{version}-macos-x64.tar.gz"
+    archive_name = f"{APP_NAME}-{version}-{artifact_tag}.tar.gz"
     archive = create_tar_gz(app_bundle, output_dir / archive_name)
     packages = [archive]
 
     if not portable_only:
-        dmg_path = output_dir / f"{APP_NAME}-{version}-macos-x64.dmg"
+        dmg_path = output_dir / f"{APP_NAME}-{version}-{artifact_tag}.dmg"
         packages.append(create_dmg(app_bundle, work_dir, dmg_path))
 
     blockmaps = [write_blockmap(package) for package in packages]
@@ -252,13 +274,14 @@ def build(version: str, *, portable_only: bool = False, skip_codesign: bool = Fa
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Package version (defaults to the VERSION file)")
+    parser.add_argument("--arch", choices=tuple(ARCH_SPECS), help="Target macOS architecture (defaults to host)")
     parser.add_argument("--portable-only", action="store_true", help="Build only the .tar.gz archive")
     parser.add_argument("--skip-codesign", action="store_true", help="Skip ad-hoc codesign verification")
     args = parser.parse_args()
     try:
         version = args.version if args.version is not None else read_project_version()
         parse_version(version)
-        packages = build(version, portable_only=args.portable_only, skip_codesign=args.skip_codesign)
+        packages = build(version, arch=args.arch, portable_only=args.portable_only, skip_codesign=args.skip_codesign)
     except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"Build failed: {error}\n")
     for package in packages:
