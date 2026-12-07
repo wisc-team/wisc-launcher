@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -113,10 +114,7 @@ def publish_preview(
     if not current_source():
         print("Skipping README preview: the source branch changed during publication.")
         return False
-    if reference:
-        api.request("PATCH", f"git/refs/heads/{PREVIEW_BRANCH}", {"sha": generated["sha"], "force": False})
-    else:
-        api.request("POST", "git/refs", {"ref": f"refs/heads/{PREVIEW_BRANCH}", "sha": generated["sha"]})
+    _write_branch_ref(api, PREVIEW_BRANCH, generated["sha"], exists=bool(reference))
     print(f"Updated {PREVIEW_BRANCH} from {source_branch}@{commit[:12]}.")
     return True
 
@@ -135,13 +133,7 @@ def archive_release_image(api: GitHubAPI, tag: str, image: bytes) -> str:
         "message": f"Archive launcher screenshot for {tag}", "tree": tree["sha"],
         "parents": [reference["object"]["sha"]] if reference else [],
     })
-    if reference:
-        api.request("PATCH", f"git/refs/heads/{RELEASE_PREVIEW_BRANCH}",
-                    {"sha": generated["sha"], "force": False})
-    else:
-        api.request("POST", "git/refs", {
-            "ref": f"refs/heads/{RELEASE_PREVIEW_BRANCH}", "sha": generated["sha"],
-        })
+    _write_branch_ref(api, RELEASE_PREVIEW_BRANCH, generated["sha"], exists=bool(reference))
     # Pin the notes to this commit so future image updates cannot change them.
     return f"https://raw.githubusercontent.com/{api.repository}/{generated['sha']}/{IMAGE_NAME}"
 
