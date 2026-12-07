@@ -7,6 +7,7 @@ from collections import OrderedDict
 from math import ceil, hypot
 from pathlib import Path
 import sys
+from time import monotonic
 from typing import Any
 
 from PyQt6.QtCore import (
@@ -14,7 +15,7 @@ from PyQt6.QtCore import (
     QSortFilterProxyModel, Qt, QTimer, QUrl, QVariantAnimation, pyqtSignal, QObject,
 )
 from PyQt6.QtGui import (
-    QColor, QImage, QPainter, QPainterPath, QPalette, QPen, QPixmap,
+    QColor, QFontMetrics, QImage, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap,
     QTextCharFormat, QTextCursor, QTextDocument,
 )
 from PyQt6.QtWidgets import (
@@ -26,7 +27,8 @@ from wisc.mods.markdown import normalize_mod_markdown
 from wisc.ui import performance, theme
 from wisc.ui.icons import ui_icon
 from wisc.ui.components import (
-    REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, build_profile_actions_menu, compose_profile_surface,
+    REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, attach_top_fade,
+    build_profile_actions_menu, compose_profile_surface, draw_cover,
     enable_smooth_scroll, paint_glass, paint_glass_border, paint_inset_glass, paint_profile_actions,
     paint_profile_caption, paint_switch,
     profile_surface_image_keys,
@@ -75,6 +77,7 @@ class ContentItem:
     checked: bool | None = None
     payload: Any = field(default=None, compare=False)
     search_text: str = ""
+    banner: str | bytes | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "search_text", " ".join(
@@ -207,63 +210,61 @@ class ContentItemDelegate(QStyledItemDelegate):
     def icon_rect(cls, rect: QRect) -> QRect:
         return QRect(rect.x() + 16, rect.y() + 20, cls.ICON_SIZE, cls.ICON_SIZE)
 
-    def paint(self, painter: QPainter, option, index) -> None:
-        item = index.data(ITEM_ROLE)
-        if item is None:
-            return
-        bounds = self.surface_rect(option.rect)
-        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        painter.save()
-        opacity, dy = self.view.item_reveal_transform(option.rect)
-        if opacity < 1.0:
-            painter.setOpacity(opacity)
-        if dy:
-            painter.translate(0, dy)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
-                    opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=bounds)
-        accent = self.view.accent
-        limit = ceil(self.ICON_SIZE * painter.device().devicePixelRatioF())
-        image = self.images.get(item.icon, limit)
+    def _resolve_icon(self, source: str | bytes | None, size: int, painter: QPainter, index: QModelIndex) -> tuple[QPixmap | None, float]:
+        if not source:
+            return self.images.fallback, 1.0
+        limit = ceil(size * painter.device().devicePixelRatioF())
+        key = self.images.key(source, limit)
+        image = self.images.get(source, limit)
         if image is None:
-            if item.icon:
-                self.view.watch_icon(self.images.key(item.icon, limit), index)
-            image = self.images.fallback
-        icon_rect = self.icon_rect(option.rect)
-        if not image.isNull():
-            fitted = image.size().scaled(icon_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
-            target = QRect(QPoint(0, 0), fitted)
-            target.moveCenter(icon_rect.center())
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            painter.drawPixmap(target, image)
-        actions = self.action_rects(option.rect, item)
-        right = actions[0][1].left() - 16 if actions else option.rect.right() - 16
-        left = icon_rect.right() + 16
-        width = max(0, right - left)
-        for text, font, color, top in (
-            (item.title, self.title_font, TEXT, 12),
-            (item.description, self.body_font, MUTED, 36),
-            (item.details, self.detail_font, MUTED, 60),
-        ):
-            single_line = " ".join(text.split())
-            if not single_line or not width:
-                continue
-            rect = QRect(left, option.rect.y() + top, width, 20)
-            # The middle dot is already supported by the Windows UI font.
-            if sys.platform == "win32" and not single_line.replace("·", "").isascii():
-                if self._text_renderer is None:
-                    self._text_renderer = ContentTextRenderer.shared(self.images.runner)
-                    self._text_renderer.ready.connect(self.view.viewport().update)
-                if self._text_renderer.paint(painter, rect, single_line, font, color):
-                    continue
-            painter.setFont(font)
-            painter.setPen(QColor(color))
-            value = painter.fontMetrics().elidedText(single_line, Qt.TextElideMode.ElideRight, width)
-            painter.drawText(rect, TEXT_FLAGS, value)
+            if self.images.is_pending(key):
+                self.view.watch_image(key, index)
+                return None, 0.0
+            if self.images.has_failed(key):
+                return self.images.fallback, 1.0
+            # Not pending and not failed (e.g. hidden view); stay blank until loaded.
+            return None, 0.0
+        return image, self.view.image_opacity(key)
+
+    def _paint_icon(self, painter: QPainter, icon_rect: QRect, image: QPixmap | None, fade_alpha: float) -> None:
+        if image is None or image.isNull():
+            return
+        fitted = image.size().scaled(icon_rect.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        target = QRect(QPoint(0, 0), fitted)
+        target.moveCenter(icon_rect.center())
+        painter.save()
+        if fade_alpha < 1.0:
+            painter.setOpacity(painter.opacity() * fade_alpha)
+        radius = min(float(theme.scaled_radius(theme.RADIUS_BUTTON)), target.width() / 2.0, target.height() / 2.0)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(target), radius, radius)
+        painter.setClipPath(clip)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(target, image)
+        painter.restore()
+
+    def _paint_text_line(self, painter: QPainter, rect: QRect, text: str, font, color: str) -> None:
+        single_line = " ".join(text.split())
+        if not single_line or rect.width() <= 0 or rect.height() <= 0:
+            return
+        # The middle dot is already supported by the Windows UI font.
+        if sys.platform == "win32" and not single_line.replace("·", "").isascii():
+            if self._text_renderer is None:
+                self._text_renderer = ContentTextRenderer.shared(self.images.runner)
+                self._text_renderer.ready.connect(self.view.viewport().update)
+            if self._text_renderer.paint(painter, rect, single_line, font, color):
+                return
+        painter.setFont(font)
+        painter.setPen(QColor(color))
+        value = painter.fontMetrics().elidedText(single_line, Qt.TextElideMode.ElideRight, rect.width())
+        painter.drawText(rect, TEXT_FLAGS, value)
+
+    def _paint_actions(self, painter: QPainter, actions: list[tuple[ContentAction, QRect]], item: ContentItem) -> None:
+        accent = self.view.accent
         for action, rect in actions:
             enabled = action.enabled and self.view.actions_enabled
             if action.switch:
-                track = QRectF(rect.x() + 6, rect.y() + 10, 44, 24)
+                track = QRectF(rect.x() + 6, rect.y() + (rect.height() - 24) / 2.0, 44, 24)
                 paint_switch(painter, track, bool(item.checked), accent, enabled=enabled)
                 continue
             painter.setPen(Qt.PenStyle.NoPen)
@@ -302,7 +303,7 @@ class ContentItemDelegate(QStyledItemDelegate):
                 palette = self.view.palette()
                 palette.setColor(QPalette.ColorRole.Highlight, accent)
                 check.palette = palette
-                check.rect = QRect(rect.x() + 10, rect.y() + 14, 16, 16)
+                check.rect = QRect(rect.x() + 10, rect.y() + (rect.height() - 16) // 2, 16, 16)
                 check.state = (QStyle.StateFlag.State_Enabled if enabled else QStyle.StateFlag.State_None) | (
                     QStyle.StateFlag.State_On if item.checked else QStyle.StateFlag.State_Off
                 )
@@ -314,12 +315,224 @@ class ContentItemDelegate(QStyledItemDelegate):
             painter.setPen(self.view.on_accent if action.primary and enabled
                            else QColor(TEXT if enabled else MUTED))
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, action.label)
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        item = index.data(ITEM_ROLE)
+        if item is None:
+            return
+        bounds = self.surface_rect(option.rect)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        painter.save()
+        opacity, dy = self.view.item_reveal_transform(option.rect)
+        if opacity < 1.0:
+            painter.setOpacity(opacity)
+        if dy:
+            painter.translate(0, dy)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
+                    opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=bounds)
+        image, icon_fade = self._resolve_icon(item.icon, self.ICON_SIZE, painter, index)
+        icon_rect = self.icon_rect(option.rect)
+        self._paint_icon(painter, icon_rect, image, icon_fade)
+        actions = self.action_rects(option.rect, item)
+        right = actions[0][1].left() - 16 if actions else option.rect.right() - 16
+        left = icon_rect.right() + 16
+        width = max(0, right - left)
+        for text, font, color, top in (
+            (item.title, self.title_font, TEXT, 12),
+            (item.description, self.body_font, MUTED, 36),
+            (item.details, self.detail_font, MUTED, 60),
+        ):
+            self._paint_text_line(painter, QRect(left, option.rect.y() + top, width, 20), text, font, color)
+        self._paint_actions(painter, actions, item)
+        painter.restore()
+
+
+class ContentCardDelegate(ContentItemDelegate):
+    """Card grid delegate for mods, modpacks, shaders, and resource packs."""
+
+    CARD_HEIGHT = 248
+    GAP = 12
+    BANNER_HEIGHT = 96
+    BLUR_RADIUS = 28
+
+    def __init__(self, view: "ContentList", images: ContentImages):
+        super().__init__(view, images)
+        self._banner_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
+
+    def clear_banners(self) -> None:
+        self._banner_cache.clear()
+
+    def sizeHint(self, option, index) -> QSize:
+        grid_w = self.view.gridSize().width()
+        return QSize(max(180, (grid_w - self.GAP) if grid_w > 0 else 280), self.CARD_HEIGHT)
+
+    def action_rects(self, rect: QRect, item: ContentItem) -> list[tuple[ContentAction, QRect]]:
+        card_bottom = rect.top() + self.CARD_HEIGHT
+        right = rect.right() - 14
+        btn_h = 34
+        btn_y = card_bottom - 12 - btn_h
+        result = []
+        metrics = QFontMetrics(self.action_font)
+        for action in reversed(item.actions):
+            if action.key == "install" and action.label == "Install":
+                width = 34
+            elif action.switch:
+                width = 56
+            else:
+                width = max(64, metrics.horizontalAdvance(action.label) + 20
+                            + (22 if action.key == "toggle" and item.checked is not None else 0))
+            bounds = QRect(right - width, btn_y, width, btn_h)
+            result.append((action, bounds))
+            right -= width + 6
+        return list(reversed(result))
+
+    def _composed_banner(self, key: str, source_img: QPixmap, width: int, height: int, dpr: float) -> QPixmap:
+        cache_key = (key, width, height, dpr, theme.CORNER_SCALE)
+        cached = self._banner_cache.get(cache_key)
+        if cached is not None:
+            self._banner_cache.move_to_end(cache_key)
+            return cached
+        pixmap = QPixmap(max(1, ceil(width * dpr)), max(1, ceil(height * dpr)))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pixmap)
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        radius = max(1.0, float(theme.scaled_radius(theme.RADIUS_CARD)) - 1.0)
+        rect = QRectF(0.0, 0.0, float(width), float(height))
+        clip = QPainterPath()
+        clip.moveTo(0.0, float(height))
+        clip.lineTo(0.0, radius)
+        clip.quadTo(0.0, 0.0, radius, 0.0)
+        clip.lineTo(float(width) - radius, 0.0)
+        clip.quadTo(float(width), 0.0, float(width), radius)
+        clip.lineTo(float(width), float(height))
+        clip.closeSubpath()
+        p.setClipPath(clip)
+        draw_cover(p, source_img, rect)
+        fade = QLinearGradient(0.0, height * 0.42, 0.0, float(height))
+        fade.setColorAt(0.0, QColor(0, 0, 0, 0))
+        fade.setColorAt(1.0, theme.with_alpha(theme.SURFACE, 185))
+        p.fillRect(rect, fade)
+        p.end()
+        self._banner_cache[cache_key] = pixmap
+        while len(self._banner_cache) > 36:
+            self._banner_cache.popitem(last=False)
+        return pixmap
+
+    def _paint_banner(self, painter: QPainter, card_rect: QRectF, item: ContentItem, index: QModelIndex) -> None:
+        """Paint the top banner (or blurred mod icon fallback) strictly inside the card border."""
+        dpr = painter.device().devicePixelRatioF()
+        inner_w = max(1, int(card_rect.width()) - 2)
+        banner_h = self.BANNER_HEIGHT
+        limit = (
+            max(256, ceil(inner_w * dpr / 64) * 64),
+            max(128, ceil(banner_h * dpr / 32) * 32),
+        )
+        source: str | bytes | None = None
+        blur: bool | int = False
+        if item.banner:
+            banner_key = self.images.key(item.banner, limit)
+            if not self.images.has_failed(banner_key):
+                source = item.banner
+        if source is None and item.icon:
+            blur = self.BLUR_RADIUS
+            icon_banner_key = self.images.key(item.icon, limit, blur=blur)
+            if not self.images.has_failed(icon_banner_key):
+                source = item.icon
+        if source is None:
+            return
+        key = self.images.key(source, limit, blur=blur)
+        banner_img = self.images.get(source, limit, blur=blur)
+        if banner_img is None:
+            if self.images.is_pending(key):
+                self.view.watch_image(key, index)
+            return
+        composed = self._composed_banner(key, banner_img, inner_w, banner_h, dpr)
+        fade_alpha = self.view.image_opacity(key)
+        painter.save()
+        if fade_alpha < 1.0:
+            painter.setOpacity(painter.opacity() * fade_alpha)
+        painter.drawPixmap(QPoint(int(card_rect.left()) + 1, int(card_rect.top()) + 1), composed)
+        painter.restore()
+
+    def _paint_wrapped_description(self, painter: QPainter, rect: QRect, text: str) -> None:
+        cleaned = " ".join(text.split())
+        if not cleaned or rect.width() <= 0 or rect.height() <= 0:
+            return
+        painter.setFont(self.body_font)
+        painter.setPen(QColor(MUTED))
+        fm = painter.fontMetrics()
+        line_h = max(16, fm.lineSpacing())
+        max_lines = max(1, rect.height() // line_h)
+        words = cleaned.split(" ")
+        lines: list[str] = []
+        current = ""
+        for idx, word in enumerate(words):
+            candidate = f"{current} {word}".strip() if current else word
+            if fm.horizontalAdvance(candidate) <= rect.width():
+                current = candidate
+            else:
+                if len(lines) + 1 >= max_lines:
+                    remainder = f"{current} {' '.join(words[idx:])}".strip()
+                    lines.append(fm.elidedText(remainder, Qt.TextElideMode.ElideRight, rect.width()))
+                    current = ""
+                    break
+                if current:
+                    lines.append(current)
+                    current = word
+                else:
+                    lines.append(fm.elidedText(word, Qt.TextElideMode.ElideRight, rect.width()))
+                    current = ""
+        if current and len(lines) < max_lines:
+            lines.append(fm.elidedText(current, Qt.TextElideMode.ElideRight, rect.width()))
+        y = rect.top()
+        for line in lines:
+            painter.drawText(QRect(rect.left(), y, rect.width(), line_h), TEXT_FLAGS, line)
+            y += line_h
+
+    def paint(self, painter: QPainter, option, index) -> None:
+        item = index.data(ITEM_ROLE)
+        if item is None:
+            return
+        card_rect = QRectF(option.rect.x(), option.rect.y(),
+                           float(option.rect.width()), float(self.CARD_HEIGHT)).adjusted(0, 0, -1, -1)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        painter.save()
+        opacity, dy = self.view.item_reveal_transform(option.rect)
+        if opacity < 1.0:
+            painter.setOpacity(opacity)
+        if dy:
+            painter.translate(0, dy)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
+                    opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=card_rect)
+        self._paint_banner(painter, card_rect, item, index)
+        pad_x = 14
+        content_left = int(card_rect.left()) + pad_x
+        content_right = int(card_rect.right()) - pad_x
+        icon_size = 38
+        top_y = int(card_rect.top()) + self.BANNER_HEIGHT + 10
+        icon_rect = QRect(content_left, top_y, icon_size, icon_size)
+        text_left = icon_rect.right() + 10
+        text_w = max(0, content_right - text_left)
+        self._paint_text_line(painter, QRect(text_left, top_y, text_w, 20), item.title, self.title_font, TEXT)
+        self._paint_text_line(painter, QRect(text_left, top_y + 20, text_w, 18), item.details, self.detail_font, MUTED)
+        desc_top = top_y + icon_size + 8
+        image, icon_fade = self._resolve_icon(item.icon, icon_size, painter, index)
+        self._paint_icon(painter, icon_rect, image, icon_fade)
+        actions = self.action_rects(option.rect, item)
+        actions_top = actions[0][1].top() if actions else int(card_rect.bottom()) - 44
+        desc_rect = QRect(content_left, desc_top, max(0, content_right - content_left), max(0, actions_top - desc_top - 8))
+        self._paint_wrapped_description(painter, desc_rect, item.description)
+        self._paint_actions(painter, actions, item)
         painter.restore()
 
 
 class ContentList(QListView):
     """Native model/view scrolling; no widgets or downloads per offscreen row."""
 
+    IMAGE_FADE_MS = 220
     item_opened = pyqtSignal(object)
     action_requested = pyqtSignal(object, str)
 
@@ -330,7 +543,6 @@ class ContentList(QListView):
         self.setUniformItemSizes(True)
         self.setLayoutMode(QListView.LayoutMode.Batched)
         self.setBatchSize(100)
-        self.setUniformItemSizes(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -338,6 +550,7 @@ class ContentList(QListView):
         self.setMouseTracking(True)
         self.viewport().setAutoFillBackground(False)
         enable_smooth_scroll(self)
+        attach_top_fade(self)
         attach_bottom_fade(self)
         self.source = ContentListModel(self)
         self._pending_icon_rows: dict[str, set[QPersistentModelIndex]] = {}
@@ -345,7 +558,10 @@ class ContentList(QListView):
         self.proxy = ContentFilterModel(self)
         self.proxy.setSourceModel(self.source)
         self.setModel(self.proxy)
-        self.delegate = ContentItemDelegate(self, images)
+        self._tile_delegate = ContentItemDelegate(self, images)
+        self._card_delegate: ContentCardDelegate | None = None
+        self.delegate: ContentItemDelegate = self._tile_delegate
+        self._layout_mode = "tiles"
         self.setItemDelegate(self.delegate)
         self.source.action_requested.connect(self.action_requested)
         self.accent = self.window().palette().highlight().color()
@@ -357,7 +573,57 @@ class ContentList(QListView):
         self._wave_anim = QVariantAnimation(self)
         self._wave_anim.setDuration(REVEAL_TOTAL_MS)
         self._wave_anim.valueChanged.connect(self._on_wave_step)
+        self._image_fade_starts: dict[str, float] = {}
+        self._image_fade_timer = QTimer(self)
+        self._image_fade_timer.setInterval(16)
+        self._image_fade_timer.timeout.connect(self._step_image_fades)
         images.ready.connect(self._image_ready)
+
+    def set_layout_mode(self, mode: str) -> None:
+        mode = "cards" if mode == "cards" else "tiles"
+        if mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+        if mode == "cards":
+            if self._card_delegate is None:
+                self._card_delegate = ContentCardDelegate(self, self._tile_delegate.images)
+            self.delegate = self._card_delegate
+            self.setItemDelegate(self.delegate)
+            self.setViewMode(QListView.ViewMode.IconMode)
+            self.setFlow(QListView.Flow.LeftToRight)
+            self.setMovement(QListView.Movement.Static)
+            self.setWrapping(True)
+            self.setResizeMode(QListView.ResizeMode.Adjust)
+            self.setSpacing(0)
+            self._resize_cards()
+        else:
+            self.delegate = self._tile_delegate
+            self.setItemDelegate(self.delegate)
+            self.setViewMode(QListView.ViewMode.ListMode)
+            self.setFlow(QListView.Flow.TopToBottom)
+            self.setWrapping(False)
+            self.setResizeMode(QListView.ResizeMode.Fixed)
+            self.setSpacing(0)
+            self.setGridSize(QSize())
+        self.doItemsLayout()
+        self.viewport().update()
+
+    def _resize_cards(self) -> None:
+        if self._layout_mode != "cards":
+            return
+        margin = self.style().pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin, None, self)
+        reserve = (0 if self.verticalScrollBar().isVisible()
+                   else self.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent, None, self))
+        width = max(1, self.viewport().width() - 2 * margin - reserve)
+        columns = max(1, (width + ContentCardDelegate.GAP) // 272)
+        size = QSize(max(192, width // columns), ContentCardDelegate.CARD_HEIGHT + ContentCardDelegate.GAP)
+        if size != self.gridSize():
+            self.setGridSize(size)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._layout_mode == "cards":
+            self._resize_cards()
 
     def updateGeometries(self) -> None:
         super().updateGeometries()
@@ -397,6 +663,10 @@ class ContentList(QListView):
     def _image_ready(self, key: str) -> None:
         rows = self._pending_icon_rows.pop(key, ())
         if self.isVisible():
+            if rows and not reduced_motion(self):
+                self._image_fade_starts[key] = monotonic()
+                if not self._image_fade_timer.isActive():
+                    self._image_fade_timer.start()
             viewport = self.viewport()
             for index in rows:
                 if index.isValid():
@@ -404,12 +674,42 @@ class ContentList(QListView):
                     if not rect.isEmpty():
                         viewport.update(rect.adjusted(0, -16, 0, 16))
 
-    def watch_icon(self, key: str, index: QModelIndex) -> None:
+    def _step_image_fades(self) -> None:
+        if not self._image_fade_starts or not self.isVisible():
+            self._image_fade_timer.stop()
+            return
+        now = monotonic()
+        done = [key for key, start in self._image_fade_starts.items()
+                if (now - start) * 1000.0 >= self.IMAGE_FADE_MS]
+        for key in done:
+            self._image_fade_starts.pop(key, None)
+        self.viewport().update()
+        if not self._image_fade_starts:
+            self._image_fade_timer.stop()
+
+    def image_opacity(self, key: str) -> float:
+        start = self._image_fade_starts.get(key)
+        if start is None:
+            return 1.0
+        elapsed = (monotonic() - start) * 1000.0
+        if elapsed >= self.IMAGE_FADE_MS:
+            self._image_fade_starts.pop(key, None)
+            return 1.0
+        return max(0.0, min(1.0, elapsed / self.IMAGE_FADE_MS))
+
+    def watch_image(self, key: str, index: QModelIndex) -> None:
         if self.delegate.images.is_pending(key):
             self._pending_icon_rows.setdefault(key, set()).add(QPersistentModelIndex(index))
 
+    def watch_icon(self, key: str, index: QModelIndex) -> None:
+        self.watch_image(key, index)
+
     def hideEvent(self, event) -> None:
         self._pending_icon_rows.clear()
+        self._image_fade_starts.clear()
+        self._image_fade_timer.stop()
+        if self._card_delegate is not None:
+            self._card_delegate.clear_banners()
         self._wave_anim.stop()
         self._wave_progress = 1.0
         super().hideEvent(event)
@@ -679,16 +979,23 @@ class _PageArrowButton(QPushButton):
 
 
 class SkeletonList(QWidget):
-    """Lightweight placeholder rows shown while content or pages are loading."""
+    """Lightweight placeholder rows or cards shown while content or pages are loading."""
 
     def __init__(self, parent: QWidget | None = None, *, rows: int = 5, scrollbar: QScrollBar | None = None):
         super().__init__(parent)
         self._rows = rows
         self._scrollbar = scrollbar
+        self._layout_mode = "tiles"
         self._phase = 0
         self._timer = QTimer(self)
         self._timer.setInterval(80)
         self._timer.timeout.connect(self._tick)
+
+    def set_layout_mode(self, mode: str) -> None:
+        mode = "cards" if mode == "cards" else "tiles"
+        if mode != self._layout_mode:
+            self._layout_mode = mode
+            self.update()
 
     def _tick(self) -> None:
         self._phase = (self._phase + 1) % 20
@@ -702,16 +1009,62 @@ class SkeletonList(QWidget):
         self._timer.stop()
         super().hideEvent(event)
 
+    def _paint_card_skeletons(self, painter: QPainter, w: int, base_alpha: int, muted_alpha: int) -> None:
+        gap = ContentCardDelegate.GAP
+        card_h = ContentCardDelegate.CARD_HEIGHT
+        banner_h = ContentCardDelegate.BANNER_HEIGHT
+        columns = max(1, (w + gap) // 272)
+        cell_w = max(192, w // columns)
+        card_w = max(180, cell_w - gap)
+        row_count = max(1, min(3, ceil(self.height() / (card_h + gap))))
+        btn_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
+        card_radius = float(theme.scaled_radius(theme.RADIUS_CARD))
+        for r in range(row_count):
+            y = r * (card_h + gap)
+            for c in range(columns):
+                x = c * cell_w
+                bounds = QRectF(x, y, card_w, card_h).adjusted(0, 0, -1, -1)
+                paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=bounds)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, muted_alpha))
+                inner_banner = QRectF(bounds.left() + 1.0, bounds.top() + 1.0,
+                                      max(1.0, bounds.width() - 2.0), float(banner_h))
+                painter.save()
+                clip = QPainterPath()
+                clip.addRoundedRect(bounds.adjusted(1, 1, -1, -1), max(1.0, card_radius - 1.0), max(1.0, card_radius - 1.0))
+                painter.setClipPath(clip)
+                painter.drawRect(inner_banner)
+                painter.restore()
+                pad_x = 14
+                icon_top = int(bounds.top()) + banner_h + 10
+                icon_rect = QRectF(bounds.left() + pad_x, icon_top, 38, 38)
+                painter.setBrush(QColor(255, 255, 255, base_alpha))
+                painter.drawRoundedRect(icon_rect, btn_radius, btn_radius)
+                text_left = icon_rect.right() + 10
+                text_w = max(40.0, bounds.right() - pad_x - text_left)
+                painter.drawRoundedRect(QRectF(text_left, icon_top + 2, min(140.0, text_w * 0.72), 13), 4, 4)
+                painter.setBrush(QColor(255, 255, 255, muted_alpha))
+                painter.drawRoundedRect(QRectF(text_left, icon_top + 22, min(100.0, text_w * 0.52), 10), 4, 4)
+                desc_top = icon_top + 48
+                desc_w = max(60.0, bounds.width() - 2 * pad_x)
+                painter.drawRoundedRect(QRectF(bounds.left() + pad_x, desc_top, desc_w * 0.9, 10), 4, 4)
+                painter.drawRoundedRect(QRectF(bounds.left() + pad_x, desc_top + 18, desc_w * 0.68, 10), 4, 4)
+                painter.setBrush(QColor(255, 255, 255, base_alpha))
+                painter.drawRoundedRect(QRectF(bounds.right() - pad_x - 34, bounds.bottom() - 46, 34, 34), btn_radius, btn_radius)
+
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         pulse = abs(self._phase - 10) / 10.0
         base_alpha = round(14 + 12 * pulse)
         muted_alpha = round(9 + 8 * pulse)
-        row_h = ContentItemDelegate.HEIGHT
-        count = min(self._rows, ceil(self.height() / row_h))
         gutter = self._scrollbar.sizeHint().width() if self._scrollbar is not None else 0
         w = max(1, self.width() - gutter)
+        if self._layout_mode == "cards":
+            self._paint_card_skeletons(painter, w, base_alpha, muted_alpha)
+            return
+        row_h = ContentItemDelegate.HEIGHT
+        count = min(self._rows, ceil(self.height() / row_h))
         for i in range(count):
             y = i * row_h
             row = QRect(0, y, w, row_h)
@@ -799,6 +1152,7 @@ class ContentMarkdown(QTextBrowser):
         self.setOpenExternalLinks(False)
         self.viewport().setAutoFillBackground(False)
         enable_smooth_scroll(self)
+        attach_top_fade(self)
         attach_bottom_fade(self)
         self.images = images
         self._accent: QColor | None = None

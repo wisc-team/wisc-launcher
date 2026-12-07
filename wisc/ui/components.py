@@ -2519,8 +2519,10 @@ def enable_smooth_scroll(
     return filt
 
 
-class BottomFadeOverlay(QWidget):
-    """Softly fade the bottom edge of a scrollable viewport into its background."""
+class _ViewportFadeOverlay(QWidget):
+    """Softly fade a horizontal edge of a scrollable viewport into its background."""
+
+    _edge = "bottom"
 
     def __init__(self, area: QAbstractScrollArea):
         super().__init__(area)
@@ -2529,11 +2531,66 @@ class BottomFadeOverlay(QWidget):
         self._inset_source: ArtworkBackground | None = None
         self._strip_key: tuple | None = None
         self._strip_pixmap: QPixmap | None = None
+        self._opacity = 0.0 if self._edge == "top" else 1.0
+        self._target_visible = False
+        self._fade_anim: QVariantAnimation | None = None
+        if self._edge == "top":
+            self._fade_anim = QVariantAnimation(self)
+            self._fade_anim.setDuration(160)
+            self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._fade_anim.valueChanged.connect(self._on_fade_step)
+            self._fade_anim.finished.connect(self._on_fade_finished)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.hide()
         self._viewport.installEventFilter(self)
-        area.verticalScrollBar().rangeChanged.connect(self._sync_geometry)
+        bar = area.verticalScrollBar()
+        bar.rangeChanged.connect(self._sync_geometry)
+        if self._edge == "top":
+            bar.valueChanged.connect(self._sync_geometry)
         self._sync_geometry()
+
+    def _on_fade_step(self, value: object) -> None:
+        self._opacity = float(value)
+        self.update()
+
+    def _on_fade_finished(self) -> None:
+        if not self._target_visible and self._opacity <= 0.01:
+            self.hide()
+
+    def _set_target_visible(self, visible: bool) -> None:
+        anim_running = self._fade_anim is not None and self._fade_anim.state() == QAbstractAnimation.State.Running
+        if visible == self._target_visible and (
+            (visible and self.isVisible() and (self._opacity >= 0.99 or anim_running))
+            or (not visible and (not self.isVisible() or anim_running))
+        ):
+            return
+        self._target_visible = visible
+        if self._fade_anim is None or reduced_motion(self):
+            self._opacity = 1.0 if visible else 0.0
+            if visible:
+                if not self.isVisible():
+                    self.show()
+                self.raise_()
+            else:
+                self.hide()
+            return
+        self._fade_anim.stop()
+        if visible:
+            if not self.isVisible():
+                self._opacity = 0.0
+                self.show()
+            self.raise_()
+            self._fade_anim.setStartValue(self._opacity)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
+        else:
+            if not self.isVisible():
+                self._opacity = 0.0
+                return
+            self._fade_anim.setStartValue(self._opacity)
+            self._fade_anim.setEndValue(0.0)
+            self._fade_anim.start()
 
     def _set_inset_source(self, source: ArtworkBackground | None) -> None:
         if self._inset_source is not None:
@@ -2547,42 +2604,56 @@ class BottomFadeOverlay(QWidget):
             vp = self._area.viewport()
             if vp is None or vp.width() <= 0 or vp.height() <= 0:
                 return
-            if not vp.isVisible() or self._area.verticalScrollBar().maximum() <= 0:
+            bar = self._area.verticalScrollBar()
+            has_scroll = vp.isVisible() and bar.maximum() > bar.minimum()
+            if self._edge == "top":
+                has_scroll = has_scroll and bar.value() > bar.minimum()
+            if not has_scroll:
                 self._set_inset_source(None)
-                self.hide()
+                self._set_target_visible(False)
                 return
-            if self._inset_source is None:
-                source = find_artwork_background(self)
-                if source is not None and source.isAncestorOf(self) and source.window() is self.window():
-                    self._set_inset_source(source)
             vp_geo = vp.geometry()
-            bottom = vp_geo.y() + vp_geo.height()
-            source = self._inset_source
-            if source is not None and source.bottom_inset:
-                progress_top = self._area.mapFrom(source, QPoint(0, source.height() - source.bottom_inset)).y()
-                bottom = min(bottom, progress_top)
-            fade_h = min(bottom - vp_geo.y(), max(40, min(64, round(vp_geo.height() * 0.14))))
-            if fade_h <= 0:
-                self.hide()
-                return
-            self.setGeometry(
-                vp_geo.x(),
-                bottom - fade_h,
-                vp_geo.width(),
-                fade_h,
-            )
-            self.show()
-            self.raise_()
+            preferred_h = max(20, min(32, round(vp_geo.height() * 0.07)))
+            if self._edge == "top":
+                fade_h = min(vp_geo.height(), preferred_h)
+                if fade_h <= 0:
+                    self._set_target_visible(False)
+                    return
+                target_rect = QRect(vp_geo.x(), vp_geo.y(), vp_geo.width(), fade_h)
+            else:
+                if self._inset_source is None:
+                    source = find_artwork_background(self)
+                    if source is not None and source.isAncestorOf(self) and source.window() is self.window():
+                        self._set_inset_source(source)
+                bottom = vp_geo.y() + vp_geo.height()
+                source = self._inset_source
+                if source is not None and source.bottom_inset:
+                    progress_top = self._area.mapFrom(source, QPoint(0, source.height() - source.bottom_inset)).y()
+                    bottom = min(bottom, progress_top)
+                fade_h = min(bottom - vp_geo.y(), preferred_h)
+                if fade_h <= 0:
+                    self._set_target_visible(False)
+                    return
+                target_rect = QRect(vp_geo.x(), bottom - fade_h, vp_geo.width(), fade_h)
+            if self.geometry() != target_rect:
+                self.setGeometry(target_rect)
+            self._set_target_visible(True)
         except RuntimeError:
             return
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self._viewport:
             try:
-                if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+                if event.type() == QEvent.Type.Resize:
                     self._sync_geometry()
+                elif event.type() == QEvent.Type.Show:
+                    self._sync_geometry()
+                    QTimer.singleShot(0, self._sync_geometry)
                 elif event.type() == QEvent.Type.Hide:
                     self._set_inset_source(None)
+                    self._target_visible = False
+                    if self._fade_anim is not None:
+                        self._fade_anim.stop()
             except RuntimeError:
                 return False
         return False
@@ -2611,7 +2682,7 @@ class BottomFadeOverlay(QWidget):
             if source is not None else None
         )
         fading = bool(source is not None and source.is_fading)
-        key = (self.width(), self.height(), dpr, origin.x(), origin.y(), art_key, panel_key)
+        key = (self._edge, self.width(), self.height(), dpr, origin.x(), origin.y(), art_key, panel_key)
         if fading or key != self._strip_key or self._strip_pixmap is None:
             size = (max(1, ceil(self.width() * dpr)), max(1, ceil(self.height() * dpr)), dpr)
             strip = self._strip_pixmap
@@ -2632,15 +2703,35 @@ class BottomFadeOverlay(QWidget):
             else:
                 p.fillRect(QRectF(self.rect()), QColor(SURFACE))
             mask = QLinearGradient(0, 0, 0, self.height())
-            mask.setColorAt(0.0, QColor(0, 0, 0, 0))
-            mask.setColorAt(1.0, QColor(0, 0, 0, 255))
+            if self._edge == "top":
+                mask.setColorAt(0.0, QColor(0, 0, 0, 255))
+                mask.setColorAt(1.0, QColor(0, 0, 0, 0))
+            else:
+                mask.setColorAt(0.0, QColor(0, 0, 0, 0))
+                mask.setColorAt(1.0, QColor(0, 0, 0, 255))
             p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
             p.fillRect(QRectF(self.rect()), mask)
             p.end()
             self._strip_key = None if fading else key
             self._strip_pixmap = strip
+        if self._opacity <= 0.0:
+            return
         painter = QPainter(self)
+        if self._opacity < 1.0:
+            painter.setOpacity(self._opacity)
         painter.drawPixmap(0, 0, self._strip_pixmap)
+
+
+class BottomFadeOverlay(_ViewportFadeOverlay):
+    """Softly fade the bottom edge of a scrollable viewport into its background."""
+
+    _edge = "bottom"
+
+
+class TopFadeOverlay(_ViewportFadeOverlay):
+    """Softly fade the top edge of a scrollable viewport when scrolled past the top."""
+
+    _edge = "top"
 
 
 def attach_bottom_fade(area: QAbstractScrollArea) -> BottomFadeOverlay:
@@ -2650,6 +2741,16 @@ def attach_bottom_fade(area: QAbstractScrollArea) -> BottomFadeOverlay:
         return existing
     overlay = BottomFadeOverlay(area)
     area._bottom_fade_overlay = overlay
+    return overlay
+
+
+def attach_top_fade(area: QAbstractScrollArea) -> TopFadeOverlay:
+    """Attach a top-edge fade overlay to a QListView or QScrollArea."""
+    existing = getattr(area, "_top_fade_overlay", None)
+    if isinstance(existing, TopFadeOverlay):
+        return existing
+    overlay = TopFadeOverlay(area)
+    area._top_fade_overlay = overlay
     return overlay
 
 

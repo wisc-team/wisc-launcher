@@ -276,6 +276,27 @@ class CurseForgeClient(ModrinthClient):
     def project(self, project_id: str) -> dict:
         return self._project_details(project_id, "mod")
 
+    def projects(self, project_ids: list[str] | tuple[str, ...]) -> dict[str, dict]:
+        numbers = []
+        for pid in dict.fromkeys(project_ids):
+            try:
+                numbers.append(self._project_number(pid))
+            except ValueError:
+                continue
+        result: dict[str, dict] = {}
+        for index in range(0, len(numbers), 50):
+            batch = numbers[index:index + 50]
+            data = self._request("/mods", body={"modIds": batch}).get("data", [])
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and item.get("id"):
+                        try:
+                            parsed = self._project(item, content_type="file")
+                        except ValueError:
+                            continue
+                        result[parsed["id"]] = parsed
+        return result
+
     def project_members(self, project_id: str) -> list[dict]:
         number = self._project_number(project_id)
         return self._project(self._request(f"/mods/{number}")["data"])["members"]

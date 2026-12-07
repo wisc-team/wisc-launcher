@@ -218,23 +218,6 @@ func launcherExecutable(inv *Inventory) (string, error) {
 	return found[0], nil
 }
 
-func processIdentity(pid int) (Identity, error) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return Identity{}, err
-	}
-	text := string(raw)
-	rparen := strings.LastIndex(text, ")")
-	if rparen == -1 || rparen+2 >= len(text) {
-		return Identity{}, errors.New("invalid /proc/stat format")
-	}
-	fields := strings.Fields(text[rparen+2:])
-	if len(fields) < 20 {
-		return Identity{}, errors.New("invalid /proc/stat fields")
-	}
-	return Identity{PID: pid, Started: fields[19]}, nil
-}
-
 func processAlive(id Identity) bool {
 	if id.PID <= 0 {
 		return false
@@ -567,6 +550,115 @@ func (e *engine) applyDeb() error {
 	return nil
 }
 
+func (e *engine) launchMacApp(withUpdateEnv bool) (*exec.Cmd, Identity, error) {
+	macosDir := filepath.Join(e.h.AppDir, "Contents", "MacOS")
+	rawVer, err := os.ReadFile(filepath.Join(macosDir, "VERSION"))
+	if err != nil {
+		return nil, Identity{}, err
+	}
+	ver := strings.TrimSpace(strings.TrimPrefix(string(rawVer), "\xef\xbb\xbf"))
+	inv, err := loadManifest(macosDir, ver)
+	if err != nil {
+		return nil, Identity{}, err
+	}
+	exeName, err := launcherExecutable(inv)
+	if err != nil {
+		return nil, Identity{}, err
+	}
+	exePath, err := safeRelativePath(macosDir, exeName)
+	if err != nil {
+		return nil, Identity{}, err
+	}
+	_ = os.Chmod(exePath, 0o755)
+	cmd := exec.Command(exePath)
+	cmd.Dir = macosDir
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, item := range os.Environ() {
+		if strings.HasPrefix(item, "WISC_UPDATE_HANDOFF=") ||
+			strings.HasPrefix(item, "WISC_UPDATE_NONCE=") ||
+			strings.HasPrefix(item, "GR8_UPDATE_HANDOFF=") ||
+			strings.HasPrefix(item, "GR8_UPDATE_NONCE=") {
+			continue
+		}
+		env = append(env, item)
+	}
+	if withUpdateEnv {
+		env = append(env,
+			"WISC_UPDATE_HANDOFF="+e.handoffPath,
+			"WISC_UPDATE_NONCE="+e.h.Nonce,
+			"GR8_UPDATE_HANDOFF="+e.handoffPath,
+			"GR8_UPDATE_NONCE="+e.h.Nonce,
+		)
+	}
+	cmd.Env = env
+	if err := cmd.Start(); err != nil {
+		return nil, Identity{}, err
+	}
+	id, err := processIdentity(cmd.Process.Pid)
+	if err != nil {
+		id = Identity{PID: cmd.Process.Pid}
+	}
+	return cmd, id, nil
+}
+
+func (e *engine) applyMacApp() error {
+	if !validStaging(e.h.AppDir, e.h.Staging, e.h.OperationID) {
+		return errors.New("invalid update staging directory")
+	}
+	if err := waitForExit(e.h.Launcher, 30*time.Second); err != nil {
+		return err
+	}
+	oldMacOS := filepath.Join(e.h.AppDir, "Contents", "MacOS")
+	oldInv, err := loadManifest(oldMacOS, e.h.OldVersion)
+	if err != nil {
+		return err
+	}
+	if err := verifyManifest(oldMacOS, oldInv); err != nil {
+		return err
+	}
+	newMacOS := filepath.Join(e.payloadDir, "Contents", "MacOS")
+	newInv, err := loadManifest(newMacOS, e.h.NewVersion)
+	if err != nil {
+		return err
+	}
+	if err := verifyManifest(newMacOS, newInv); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(e.backupDir, 0o755); err != nil {
+		return err
+	}
+	backupApp := filepath.Join(e.backupDir, filepath.Base(e.h.AppDir))
+	failedApp := filepath.Join(e.h.Staging, "failed.app")
+	_ = os.RemoveAll(backupApp)
+	_ = os.RemoveAll(failedApp)
+	if err := os.Rename(e.h.AppDir, backupApp); err != nil {
+		return err
+	}
+	if err := os.Rename(e.payloadDir, e.h.AppDir); err != nil {
+		_ = os.Rename(backupApp, e.h.AppDir)
+		return err
+	}
+	launched, launchedID, err := e.launchMacApp(true)
+	if err != nil {
+		_ = os.Rename(e.h.AppDir, failedApp)
+		_ = os.Rename(backupApp, e.h.AppDir)
+		return err
+	}
+	if err := e.awaitAck(launched, launchedID); err != nil {
+		if launched.Process != nil {
+			_ = launched.Process.Kill()
+			_, _ = launched.Process.Wait()
+		}
+		_ = os.Rename(e.h.AppDir, failedApp)
+		_ = os.Rename(backupApp, e.h.AppDir)
+		_, _, _ = e.launchMacApp(false)
+		return err
+	}
+	e.writeResult("succeeded", "Wisc was updated to v"+e.h.NewVersion+".")
+	_ = os.RemoveAll(e.h.Staging)
+	return nil
+}
+
 func (e *engine) apply() error {
 	if e.h.Mode == "appimage" {
 		return e.applyAppImage()
@@ -574,8 +666,11 @@ func (e *engine) apply() error {
 	if e.h.Mode == "deb" {
 		return e.applyDeb()
 	}
+	if e.h.Mode == "macos_app" {
+		return e.applyMacApp()
+	}
 	if e.h.Mode != "portable" {
-		return errors.New("unsupported Linux update mode")
+		return errors.New("unsupported update mode")
 	}
 	if !validStaging(e.h.AppDir, e.h.Staging, e.h.OperationID) {
 		return errors.New("invalid update staging directory")
@@ -714,6 +809,27 @@ func (e *engine) apply() error {
 }
 
 func (e *engine) recover() error {
+	if e.h.Mode == "macos_app" {
+		backupApp := filepath.Join(e.backupDir, filepath.Base(e.h.AppDir))
+		failedApp := filepath.Join(e.h.Staging, "failed.app")
+		if _, err := os.Stat(backupApp); err == nil {
+			if _, err := os.Stat(e.h.AppDir); err == nil {
+				_ = os.RemoveAll(failedApp)
+				if err := os.Rename(e.h.AppDir, failedApp); err != nil {
+					return err
+				}
+			}
+			if err := os.Rename(backupApp, e.h.AppDir); err != nil {
+				return err
+			}
+			e.writeResult("rolled_back", "Your previous launcher was restored after an interrupted update.")
+			_, _, err := e.launchMacApp(false)
+			return err
+		}
+		e.writeResult("recovered", "The launcher is ready. Check for updates again when convenient.")
+		_, _, err := e.launchMacApp(false)
+		return err
+	}
 	if e.h.Mode == "appimage" && e.h.AppImage != "" {
 		backupPath := e.h.AppImage + ".bak"
 		if _, err := os.Stat(backupPath); err == nil {

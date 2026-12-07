@@ -43,7 +43,42 @@ from wisc.ui.tasks import LatestServiceTask, OperationCancelled, ServiceProgress
 
 CONTENT_OPTIONS = (("mods", "Mods"), ("modpacks", "Modpacks"), ("shader", "Shaders"), ("resourcepack", "Texture Packs"))
 SORT_OPTIONS = (("downloads", "Popular"), ("relevance", "Relevance"), ("newest", "Newest"), ("updated", "Updated"))
+LAYOUT_OPTIONS = (("cards", "Cards"), ("tiles", "Tiles"))
 PROFILE_KEYS = ("id", "minecraft_version", "loader", "loader_version", "version_id", "is_instance", "game_directory", "instance_name")
+
+
+def _load_mods_layout() -> str:
+    from wisc.core.storage import load_settings
+    value = load_settings().get("mods_layout", "cards")
+    return value if value in ("tiles", "cards") else "cards"
+
+
+def _save_mods_layout(mode: str) -> None:
+    from wisc.core.storage import load_settings, save_settings
+    settings = load_settings()
+    settings["mods_layout"] = "cards" if mode == "cards" else "tiles"
+    save_settings(settings)
+
+
+def _project_banner(hit: dict) -> str | None:
+    featured = hit.get("featured_gallery")
+    if isinstance(featured, str) and featured:
+        return featured
+    gallery = hit.get("gallery")
+    if isinstance(gallery, list):
+        for entry in gallery:
+            if isinstance(entry, dict) and entry.get("featured"):
+                url = entry.get("url")
+                if isinstance(url, str) and url:
+                    return url
+        for entry in gallery:
+            if isinstance(entry, str) and entry:
+                return entry
+            if isinstance(entry, dict):
+                url = entry.get("url")
+                if isinstance(url, str) and url:
+                    return url
+    return None
 
 
 def _saved_profiles() -> list[dict]:
@@ -124,10 +159,12 @@ class ModsPage(QWidget):
         self.kind = "mods"
         self.provider = "modrinth"
         self.view = "browse"
+        self._layout_mode = _load_mods_layout()
         self._modes = {key: "browse" for key, _ in CONTENT_OPTIONS}
         self._browse: dict[tuple[str, str], BrowseState] = {}
         self._installed_queries: dict[str, str] = {}
         self._installed_scrolls: dict[str, int] = {}
+        self._installed_banners: dict[str, str | None] = {}
         self._profile_error = ""
         self._load_error = ""
         self._active = False
@@ -158,8 +195,10 @@ class ModsPage(QWidget):
         self._details_task = LatestServiceTask(runner)
         self._changelog_task = LatestServiceTask(runner)
         self._check_task = LatestServiceTask(runner)
+        self._banner_task = LatestServiceTask(runner)
         self._read_tasks = (self._profile_task, self._context_task, self._scan_task, self._identity_task,
-                            self._search_task, self._details_task, self._changelog_task, self._check_task)
+                            self._search_task, self._details_task, self._changelog_task, self._check_task,
+                            self._banner_task)
         self.images = ContentImages(runner, self)
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
@@ -279,7 +318,7 @@ class ModsPage(QWidget):
         self.search.setClearButtonEnabled(True)
         self.search.setAccessibleName("Search content")
         self.search.setFixedHeight(theme.FIELD_HEIGHT)
-        self.search.setMinimumWidth(180)
+        self.search.setMinimumWidth(140)
         self.search.textChanged.connect(self._query_changed)
         self.search.returnPressed.connect(self._submit_search)
         tools.addWidget(self.search, 1)
@@ -318,6 +357,15 @@ class ModsPage(QWidget):
         bind_button_icon(self.updates, "download", size=theme.ICON_BTN)
         self.updates.clicked.connect(self._updates_action)
         tools.addWidget(self.updates)
+        self.layout_selector = LauncherComboBox(height=theme.FIELD_HEIGHT, min_width=116, max_width=142, prefix="View:")
+        self.layout_selector.setAccessibleName("Content layout view")
+        for key, label in LAYOUT_OPTIONS:
+            self.layout_selector.addItem(label, key)
+        layout_idx = self.layout_selector.findData(self._layout_mode)
+        if layout_idx >= 0:
+            self.layout_selector.setCurrentIndex(layout_idx)
+        self.layout_selector.currentIndexChanged.connect(self._layout_changed)
+        tools.addWidget(self.layout_selector)
         self.refresh_button = _RefreshButton()
         self.refresh_button.setFixedSize(theme.FIELD_HEIGHT, theme.FIELD_HEIGHT)
         self.refresh_button.setToolTip("Refresh")
@@ -340,12 +388,14 @@ class ModsPage(QWidget):
         listing.addLayout(status_bar)
         self.results = QStackedWidget()
         self.list = ContentList(self.images)
+        self.list.set_layout_mode(self._layout_mode)
         self.list.setAccessibleName("Discovered and installed content")
         self.list.item_opened.connect(self.open_details)
         self.list.action_requested.connect(self._row_action)
         self.list.verticalScrollBar().valueChanged.connect(self._remember_scroll)
         self.results.addWidget(self.list)
         self.skeleton = SkeletonList(scrollbar=self.list.verticalScrollBar())
+        self.skeleton.set_layout_mode(self._layout_mode)
         self.results.addWidget(self.skeleton)
         self.empty = QWidget()
         empty = QVBoxLayout(self.empty)
@@ -435,6 +485,17 @@ class ModsPage(QWidget):
         self._restore_fields()
         self._load_browse()
 
+    def _layout_changed(self) -> None:
+        mode = self.layout_selector.currentData() or "cards"
+        if mode == self._layout_mode:
+            return
+        self._layout_mode = mode
+        self.list.set_layout_mode(mode)
+        self.skeleton.set_layout_mode(mode)
+        _save_mods_layout(mode)
+        if self.results.currentWidget() is self.list:
+            self.list.reveal_wave()
+
     def set_view(self, view: str) -> None:
         if view == self.view or view not in {"browse", "installed"} or self._busy or self._review:
             return
@@ -449,8 +510,10 @@ class ModsPage(QWidget):
         self._reveal.reveal(self.results)
         if view == "browse":
             self._load_browse()
-        elif self.kind == "mods":
-            self._identify_installed()
+        else:
+            if self.kind == "mods":
+                self._identify_installed()
+            self._fetch_installed_banners()
 
     def _query_changed(self, query: str) -> None:
         if self.view == "installed":
@@ -676,6 +739,7 @@ class ModsPage(QWidget):
                     self._identify_installed()
             else:
                 self.local_packs = items
+            self._fetch_installed_banners()
             self._render()
             self._sync_details()
 
@@ -695,11 +759,40 @@ class ModsPage(QWidget):
             self.local_mods, warnings = result
             if warnings:
                 self._notify("\n".join(warnings[:3]))
+            self._fetch_installed_banners()
             self._render()
             self._sync_details()
 
         self._identity_task.submit(lambda: manager.identify_mods(self.client), ready,
                                    lambda error: self._notify(str(error)))
+
+    def _fetch_installed_banners(self) -> None:
+        if not self._active or self.view != "installed" or self._closing:
+            return
+        if self.kind == "mods":
+            ids = [mod.project_id for mod in self.local_mods if mod.project_id]
+        elif self.kind == "modpacks":
+            ids = [profile["modpack"].get("project_id", "") for profile in self._installed_profiles()]
+        else:
+            ids = [pack.project_id for pack in self.local_packs if pack.project_id]
+        missing = [pid for pid in dict.fromkeys(ids) if pid and pid not in self._installed_banners]
+        if not missing:
+            return
+        lookup = getattr(self.client, "projects", None)
+        if not callable(lookup):
+            return
+
+        def ready(projects: dict[str, dict]) -> None:
+            changed = False
+            for pid in missing:
+                banner = _project_banner(projects.get(pid, {})) if isinstance(projects, dict) else None
+                if self._installed_banners.get(pid) != banner or pid not in self._installed_banners:
+                    self._installed_banners[pid] = banner
+                    changed = True
+            if changed and self.view == "installed":
+                self._render()
+
+        self._banner_task.submit(lambda: lookup(missing), ready, lambda _error: None)
 
     def _search_key(self) -> tuple:
         state = self.browse_state
@@ -785,6 +878,7 @@ class ModsPage(QWidget):
                            ContentAction("remove", "Remove", primary=True)) if mod.filename in self._updates else
                           (ContentAction("toggle", "Disable mod" if mod.enabled else "Enable mod", switch=True), ContentAction("remove", "Remove", primary=True)),
                 checked=mod.enabled, payload=mod, search_text=mod.filename,
+                banner=self._installed_banners.get(mod.project_id) if mod.project_id else None,
             ) for mod in self.local_mods]
         if self.kind == "modpacks":
             return [ContentItem(
@@ -792,10 +886,12 @@ class ModsPage(QWidget):
                 f"{profile['modpack'].get('name', '')} · Pack {profile['modpack'].get('version', 'Imported')}",
                 f"{profile.get('minecraft_version', '')} / {profile.get('loader', '')} {profile.get('loader_version', '')}",
                 profile.get("icon"), (ContentAction("mods", "Mods"), ContentAction("folder", "Folder")), payload=profile,
+                banner=profile.get("custom_banner") or self._installed_banners.get(profile["modpack"].get("project_id", "")) or None,
             ) for profile in self._installed_profiles()]
         return [ContentItem(pack.filename, pack.title, pack.filename,
                             " · ".join(filter(None, (pack.version, format_size(pack.size)))),
-                            actions=(ContentAction("remove", "Remove", primary=True),), payload=pack) for pack in self.local_packs]
+                            actions=(ContentAction("remove", "Remove", primary=True),), payload=pack,
+                            banner=self._installed_banners.get(pack.project_id) if pack.project_id else None) for pack in self.local_packs]
 
     def _browse_items(self) -> list[ContentItem]:
         if self.kind == "mods":
@@ -809,6 +905,7 @@ class ModsPage(QWidget):
             " · ".join(filter(None, (hit.get("author", ""), f"{format_downloads(int(hit.get('downloads', 0)))} downloads"))),
             hit.get("icon_url"), (ContentAction("install", "Installed" if hit.get("project_id") in installed else "Install",
                                                hit.get("project_id") not in installed, True),), payload=hit,
+            banner=_project_banner(hit),
         ) for hit in self.browse_state.hits]
 
     def _empty_state(self) -> tuple[str, str]:
@@ -839,7 +936,8 @@ class ModsPage(QWidget):
         self.profile_selector.setVisible(not packs)
         locked = self._busy or self._review is not None
         for field in (*self._kind_buttons.values(), self.profile_selector, self.search, self.provider_selector, self.sort,
-                      self.state_filter, self.release_filter, self.discover, self.installed, self.add, self.refresh_button):
+                      self.state_filter, self.release_filter, self.discover, self.installed, self.add, self.updates,
+                      self.layout_selector, self.refresh_button):
             field.setEnabled(not locked)
         for key, btn in self._kind_buttons.items():
             btn.setChecked(key == self.kind)
@@ -879,6 +977,10 @@ class ModsPage(QWidget):
         if rows and usable:
             was_list = self.results.currentWidget() is self.list
             self.results.setCurrentWidget(self.list)
+            if self.body.currentWidget() is self.listing:
+                self._updating_list = True
+                self.list.verticalScrollBar().setValue(offset)
+                self._updating_list = False
             if not was_list:
                 self.list.reveal_wave()
         elif loading and usable:

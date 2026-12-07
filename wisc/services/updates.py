@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 import zipfile
 
-from wisc.core.paths import application_root
+from wisc.core.paths import application_root, macos_bundle_root
 from wisc.services import update_blocks
 
 
@@ -164,6 +165,15 @@ def managed_path(root: Path, relative: str) -> Path:
     return path
 
 
+def _is_supported_os() -> bool:
+    return os.name == "nt" or sys.platform.startswith("linux") or sys.platform == "darwin"
+
+
+def _macos_arch_tag() -> str:
+    machine = (platform.machine() or "").lower()
+    return "arm64" if machine in ("arm64", "aarch64") else "x64"
+
+
 def updater_filename() -> str:
     return "updater.exe" if os.name == "nt" else "updater"
 
@@ -221,7 +231,7 @@ def verify_manifest(root: Path, manifest: dict) -> None:
 def generate_manifest(root: Path, version: str) -> None:
     files = {}
     for path in sorted(root.rglob("*")):
-        if not path.is_file() or path.name == "bundle-manifest.json":
+        if path.is_symlink() or not path.is_file() or path.name == "bundle-manifest.json":
             continue
         relative = path.relative_to(root).as_posix()
         managed_path(root, relative)
@@ -329,6 +339,67 @@ def _extract_tar_bundle(package: Path, destination: Path, cancel: threading.Even
     return bundle_name
 
 
+def extract_macos_app_bundle(package: Path, destination: Path, version: str, cancel: threading.Event) -> dict:
+    """Extract and verify a macOS ``Wisc.app`` tar.gz bundle, preserving internal symlinks."""
+    if destination.exists():
+        raise UpdateError("Update staging already exists.")
+    expected_version = normalize_version(version)
+    with tarfile.open(package, "r:gz") as archive:
+        entries = archive.getmembers()
+        if len(entries) > 30000 or sum(max(0, entry.size) for entry in entries) > MAX_EXPANDED_SIZE:
+            raise UpdateError("The update archive is too large.")
+        app_root_name = None
+        for entry in entries:
+            name = entry.name.lstrip("./").rstrip("/")
+            if not name:
+                continue
+            safe_relative(name)
+            if not (entry.isdir() or entry.isfile() or entry.issym()):
+                raise UpdateError("The update archive contains unsupported special files.")
+            top = PurePosixPath(name).parts[0]
+            if top not in ("Wisc.app", "Gr8Launcher.app") or (app_root_name is not None and top != app_root_name):
+                raise UpdateError("The archive is not a single Wisc.app bundle.")
+            app_root_name = top
+        if app_root_name is None:
+            raise UpdateError("The update archive is empty.")
+        needed = sum(max(0, entry.size) for entry in entries)
+        if shutil.disk_usage(destination.parent).free < needed + 32 * 1024 * 1024:
+            raise UpdateError("There is not enough space to stage the update.")
+        destination.mkdir()
+        app_root = (destination / app_root_name).resolve()
+        for entry in entries:
+            if cancel.is_set():
+                raise UpdateCancelled("Update download cancelled.")
+            name = entry.name.lstrip("./").rstrip("/")
+            if not name:
+                continue
+            target = (destination / name)
+            if not target.parent.resolve().is_relative_to(destination.resolve()):
+                raise UpdateError("An update path points outside its staging folder.")
+            if entry.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif entry.issym():
+                link_dest = (target.parent / entry.linkname).resolve()
+                if not link_dest.is_relative_to(app_root):
+                    raise UpdateError("The update archive contains an unsafe symlink.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(entry.linkname, target)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = archive.extractfile(entry)
+                if source is None:
+                    raise UpdateError("The update archive contains an unreadable file.")
+                with source, target.open("xb") as out:
+                    shutil.copyfileobj(source, out, 1024 * 1024)
+                os.chmod(target, 0o755 if (entry.mode & 0o111) else 0o644)
+    macos_dir = destination / app_root_name / "Contents" / "MacOS"
+    manifest = load_manifest(macos_dir)
+    if manifest["version"] != expected_version or read_version(macos_dir) != expected_version:
+        raise UpdateError("The downloaded bundle does not match the selected release.")
+    verify_manifest(macos_dir, manifest)
+    return manifest
+
+
 def extract_bundle(package: Path, destination: Path, version: str, cancel: threading.Event) -> dict:
     if destination.exists():
         raise UpdateError("Update staging already exists.")
@@ -420,9 +491,12 @@ def parse_release(document: dict, mode: str) -> Release:
     assets = document.get("assets", [])
     if not isinstance(assets, list):
         raise UpdateError("The release assets are invalid.")
-    if os.name == "nt":
+    if os.name == "nt" and mode != "macos_app":
         filenames = [f"{name}-{version}-windows-x64" + ("-setup.exe" if mode == "installed" else ".zip")
                      for name in BUNDLE_NAMES]
+    elif sys.platform == "darwin" or mode == "macos_app":
+        arch = _macos_arch_tag()
+        filenames = [f"{name}-{version}-macos-{arch}.tar.gz" for name in BUNDLE_NAMES]
     elif mode == "appimage":
         filenames = [f"{name}-{version}-linux-x86_64.AppImage" for name in BUNDLE_NAMES]
     elif mode == "deb":
@@ -501,6 +575,19 @@ def current_appimage() -> Path | None:
 
 
 def installation_mode(root: Path) -> tuple[str, str]:
+    if sys.platform == "darwin":
+        if not getattr(sys, "frozen", False):
+            return "source", ""
+        bundle = macos_bundle_root(root)
+        if bundle is None:
+            if os.access(root, os.W_OK) and os.access(root.parent, os.W_OK):
+                return "portable", ""
+            return "readonly", ""
+        if "/AppTranslocation/" in str(bundle):
+            return "readonly", ""
+        if os.access(bundle, os.W_OK) and os.access(bundle.parent, os.W_OK):
+            return "macos_app", ""
+        return "readonly", ""
     if os.name != "nt":
         if not sys.platform.startswith("linux") or not getattr(sys, "frozen", False):
             return "source", ""
@@ -540,6 +627,23 @@ def installation_mode(root: Path) -> tuple[str, str]:
 
 def process_identity(pid: int | None = None) -> dict:
     pid = pid or os.getpid()
+    if sys.platform == "darwin":
+        try:
+            env = dict(os.environ)
+            env["LC_ALL"] = "C"
+            result = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=5,
+            )
+            started = result.stdout.strip()
+            if result.returncode != 0 or not started:
+                raise UpdateError("Could not identify the launcher process.")
+            return {"pid": pid, "started": started}
+        except (OSError, subprocess.SubprocessError):
+            raise UpdateError("Could not identify the launcher process.") from None
     if os.name != "nt":
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
@@ -595,6 +699,8 @@ def default_update_cache() -> Path:
         base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
         current, legacy = (base / name / "updates" for name in BUNDLE_NAMES)
         return legacy if not current.is_dir() and legacy.is_dir() else current
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "Wisc" / "updates"
     base = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
     return base / "wisc" / "updates"
 
@@ -603,10 +709,11 @@ class UpdateService:
     def __init__(self, *, root: Path | None = None, cache: Path | None = None):
         self.root = (root or application_root()).resolve()
         self.mock = update_environment("MOCK") == "1"
-        supported_os = os.name == "nt" or sys.platform.startswith("linux")
+        supported_os = _is_supported_os()
         self.packaged = bool(getattr(sys, "frozen", False)) and supported_os and not self.mock
         self.appimage = current_appimage() if self.packaged else None
-        self.target = self.appimage if self.appimage is not None else self.root
+        self.macos_app = macos_bundle_root(self.root) if (self.packaged and sys.platform == "darwin") else None
+        self.target = self.appimage if self.appimage is not None else (self.macos_app if self.macos_app is not None else self.root)
         self.mode, self.scope = installation_mode(self.root) if self.packaged else ("source", "")
         base = cache or default_update_cache()
         self.cache = base / "mock" if self.mock else base
@@ -634,7 +741,7 @@ class UpdateService:
                     pass
 
     def can_apply(self) -> bool:
-        return self.packaged and self.mode in ("installed", "portable", "appimage", "deb") and (self.root / updater_filename()).is_file()
+        return self.packaged and self.mode in ("installed", "portable", "appimage", "deb", "macos_app") and (self.root / updater_filename()).is_file()
 
     def _response(self, url: str, *, etag: str = "", api: bool = False, extra_headers: dict[str, str] | None = None):
         trusted_url(url, api=api)
@@ -909,10 +1016,15 @@ class UpdateService:
             verify_manifest(self.root, old_manifest)
             bundle_root = ""
             if self.mode == "portable":
-                staging = self.root.parent / f".wisc-update-{operation.name}"
+                staging = self.target.parent / f".wisc-update-{operation.name}"
                 staging.mkdir()
                 new_manifest = extract_bundle(package, staging / "payload", release.version, self.cancel)
                 bundle_root = Path(manifest_executable(new_manifest)).stem
+            elif self.mode == "macos_app":
+                staging = self.target.parent / f".wisc-update-{operation.name}"
+                staging.mkdir()
+                extract_macos_app_bundle(package, staging / "payload", release.version, self.cancel)
+                bundle_root = "Wisc.app"
             helper_name = updater_filename()
             shutil.copy2(self.root / helper_name, operation / helper_name)
             if os.name != "nt":
@@ -939,7 +1051,7 @@ class UpdateService:
             return self.prepared
         except Exception:
             # Only remove this attempt's generated trees, after containment checks.
-            if staging and staging.resolve() == self.root.parent / f".wisc-update-{operation.name}":
+            if staging and staging.resolve() == self.target.parent / f".wisc-update-{operation.name}":
                 shutil.rmtree(staging, ignore_errors=True)
             if operation.resolve().parent == (self.cache / "operations").resolve():
                 shutil.rmtree(operation, ignore_errors=True)
@@ -994,8 +1106,7 @@ class UpdateService:
 
 def startup_guard() -> None:
     """Run before importing persistence or initializing the normal UI."""
-    supported_os = os.name == "nt" or sys.platform.startswith("linux")
-    if not getattr(sys, "frozen", False) or not supported_os or update_environment("MOCK") == "1":
+    if not getattr(sys, "frozen", False) or not _is_supported_os() or update_environment("MOCK") == "1":
         return
     service = UpdateService()
     state = read_json(service.state_path)
@@ -1029,12 +1140,12 @@ def startup_guard() -> None:
 def acknowledge_startup() -> None:
     path = pop_update_environment("HANDOFF")
     nonce = pop_update_environment("NONCE")
-    supported_os = os.name == "nt" or sys.platform.startswith("linux")
-    if not path or not getattr(sys, "frozen", False) or not supported_os or update_environment("MOCK") == "1":
+    if not path or not getattr(sys, "frozen", False) or not _is_supported_os() or update_environment("MOCK") == "1":
         return
     handoff_path = Path(path)
     handoff = read_json(handoff_path)
-    target = str(current_appimage() or application_root())
+    mac_bundle = macos_bundle_root() if sys.platform == "darwin" else None
+    target = str(current_appimage() or mac_bundle or application_root())
     if handoff.get("app_dir") != target or nonce != handoff.get("nonce"):
         raise UpdateError("The update startup acknowledgement is invalid.")
     atomic_json(handoff_path.parent / "ack.json", {"operation_id": handoff["operation_id"],

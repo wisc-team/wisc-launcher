@@ -1439,6 +1439,14 @@ _STRIPPED_GAME_ENV_KEYS = (
 )
 
 
+_STRIPPED_MACOS_FROZEN_ENV_KEYS = (
+	"DYLD_LIBRARY_PATH",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
+	"QT_PLUGIN_PATH",
+)
+
+
 def clean_game_environment(
 	env: dict[str, str] | None = None,
 	*,
@@ -1456,6 +1464,13 @@ def clean_game_environment(
 			out["LD_LIBRARY_PATH"] = out["LD_LIBRARY_PATH_ORIG"]
 		else:
 			out.pop("LD_LIBRARY_PATH", None)
+	elif is_frozen and plat == "darwin":
+		for key in _STRIPPED_MACOS_FROZEN_ENV_KEYS:
+			orig_key = f"{key}_ORIG"
+			if orig_key in out:
+				out[key] = out[orig_key]
+			else:
+				out.pop(key, None)
 	return out
 
 

@@ -130,6 +130,14 @@ def _system_memory_mb() -> int:
                 return max(2048, int(stat.ullTotalPhys // (1024 * 1024)))
         except Exception:
             pass
+    else:
+        try:
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            page_count = os.sysconf("SC_PHYS_PAGES")
+            if page_size > 0 and page_count > 0:
+                return max(2048, int((page_size * page_count) // (1024 * 1024)))
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
     return 16384
 
 
@@ -620,13 +628,17 @@ class OptionsPage(QWidget):
 
     def _persist(self, key: str, value: object) -> None:
         self._settings[key] = value
-        save_settings(self._settings)
+        latest = load_settings()
+        latest[key] = value
+        save_settings(latest)
         self.settings_changed.emit(dict(self._settings))
 
     def _reset_fields(self, keys: tuple[str, ...], refresh_fn: Callable[[], None]) -> None:
+        latest = load_settings()
         for key in keys:
             self._settings[key] = DEFAULT_SETTINGS[key]
-        save_settings(self._settings)
+            latest[key] = DEFAULT_SETTINGS[key]
+        save_settings(latest)
         refresh_fn()
         self.settings_changed.emit(dict(self._settings))
 

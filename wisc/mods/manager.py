@@ -1105,6 +1105,18 @@ class ModrinthClient:
             raise ValueError("Modrinth returned an invalid project.")
         return data
 
+    def projects(self, project_ids: Sequence[str]) -> dict[str, dict]:
+        ids = list(dict.fromkeys(self._id(pid) for pid in project_ids if pid))
+        result: dict[str, dict] = {}
+        for index in range(0, len(ids), 100):
+            batch = ids[index:index + 100]
+            data = self._get("/projects", {"ids": json.dumps(batch)})
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict) and item.get("id"):
+                        result[str(item["id"])] = item
+        return result
+
     def project_versions(self, project_id: str, minecraft_version: str | None = None, loader: str | None = None) -> list[dict]:
         endpoint = f"/project/{self._id(project_id)}/version"
         if minecraft_version or loader:

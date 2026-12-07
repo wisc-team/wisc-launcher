@@ -120,6 +120,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "download_updates_automatically": True,
     "onboarding_completed": False,
     "last_selected_profile": "",
+    "mods_layout": "cards",
 }
 
 
@@ -206,6 +207,9 @@ def load_settings() -> dict[str, object]:
         settings["launch_action"] = DEFAULT_SETTINGS["launch_action"]
     if settings["process_priority"] not in ("Normal", "Above Normal", "High"):
         settings["process_priority"] = DEFAULT_SETTINGS["process_priority"]
+    mods_layout = saved.get("mods_layout")
+    if mods_layout in ("tiles", "cards"):
+        settings["mods_layout"] = mods_layout
     return settings
 
 

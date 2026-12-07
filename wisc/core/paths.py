@@ -104,3 +104,15 @@ def application_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent.resolve()
     return RESOURCE_ROOT
+
+
+def macos_bundle_root(root: Path | None = None) -> Path | None:
+    """Return the enclosing ``*.app`` bundle path when running inside macOS Contents/MacOS."""
+    candidate = (root or application_root()).resolve()
+    if (
+        candidate.name == "MacOS"
+        and candidate.parent.name == "Contents"
+        and candidate.parent.parent.suffix == ".app"
+    ):
+        return candidate.parent.parent
+    return None

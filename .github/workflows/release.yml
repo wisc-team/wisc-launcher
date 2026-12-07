@@ -218,6 +218,54 @@ jobs:
           retention-days: 14
           compression-level: 0
 
+  build-macos-x64:
+    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    needs: plan
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-build.txt
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install -r requirements-build.txt
+          python -m pip check
+
+      - name: Build macOS Intel .app, .tar.gz, and .dmg
+        env:
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+          WISC_BUILD_CURSEFORGE_API_KEY: ${{ needs.plan.outputs.publish == 'true' && secrets.CURSEFORGE_API_KEY || '' }}
+        run: python tools/build_macos.py --version "$BUILD_VERSION"
+
+      - name: Upload macOS Intel build downloads
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-x64
+          path: |
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/*.blockmap.json
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
   preview:
     if: >-
       needs.build.result == 'success' && needs.plan.outputs.publish == 'true' &&
@@ -263,10 +311,11 @@ jobs:
   release:
     if: >-
       needs.build.result == 'success' && needs.build-linux.result == 'success' &&
+      needs.build-macos-x64.result == 'success' &&
       needs.plan.outputs.publish == 'true' &&
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [plan, build, build-linux]
+    needs: [plan, build, build-linux, build-macos-x64]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -292,15 +341,22 @@ jobs:
           name: linux-x64
           path: dist/linux
 
+      - name: Download macOS Intel packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-x64
+          path: dist/macos
+
       - name: Combine release packages and checksums
         shell: bash
         run: |
           set -euo pipefail
           mv dist/windows/* dist/
           mv dist/linux/*.tar.gz dist/linux/*.AppImage dist/linux/*.deb dist/linux/*.blockmap.json dist/
+          mv dist/macos/*.dmg dist/macos/*.tar.gz dist/macos/*.blockmap.json dist/
           # Recompute combined SHA256SUMS.txt from all release archives.
-          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage *.deb *.blockmap.json > SHA256SUMS.txt)
-          rm -rf dist/windows dist/linux
+          (cd dist && sha256sum *.zip *-setup.exe *.tar.gz *.AppImage *.deb *.dmg *.blockmap.json > SHA256SUMS.txt)
+          rm -rf dist/windows dist/linux dist/macos
 
       - name: Verify remote release tag
         id: release_tag
@@ -321,7 +377,7 @@ jobs:
           set -euo pipefail
           cd dist
           sha256sum --check SHA256SUMS.txt
-          assets=( *.zip *-setup.exe *.tar.gz *.AppImage *.deb SHA256SUMS.txt )
+          assets=( *.zip *-setup.exe *.tar.gz *.AppImage *.deb *.dmg *.blockmap.json SHA256SUMS.txt )
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             update_options=( --draft=false --target "$RELEASE_SHA" )

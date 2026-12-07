@@ -32,6 +32,16 @@ class ModPlatformClient(ModrinthClient):
     def project(self, project_id: str) -> dict:
         return self.curseforge.project(project_id) if self._is_curseforge(project_id) else super().project(project_id)
 
+    def projects(self, project_ids) -> dict[str, dict]:
+        cf_ids = [pid for pid in project_ids if pid and self._is_curseforge(pid)]
+        mr_ids = [pid for pid in project_ids if pid and not self._is_curseforge(pid)]
+        result: dict[str, dict] = {}
+        if mr_ids:
+            result.update(super().projects(mr_ids))
+        if cf_ids:
+            result.update(self.curseforge.projects(cf_ids))
+        return result
+
     def project_members(self, project_id: str) -> list[dict]:
         return self.curseforge.project_members(project_id) if self._is_curseforge(project_id) else super().project_members(project_id)
 
