@@ -122,19 +122,6 @@ class HomePage(QWidget):
         layout.setContentsMargins(32, 24, 32, 50)
         layout.setSpacing(0)
 
-        account_row = QHBoxLayout()
-        account_row.addStretch(1)
-        self.account_button = GlassButton("", opacity=theme.GLASS_OPACITY)
-        self.account_button.setIconSize(QSize(24, 24))
-        self.account_button.setFixedHeight(theme.SEGMENT_HEIGHT)
-        self.account_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.account_button.setToolTip("Accounts")
-        self.account_button.setAccessibleName("Accounts")
-        self.account_button.clicked.connect(self.account_requested.emit)
-        self.set_account(username)
-        account_row.addWidget(self.account_button)
-        layout.addLayout(account_row)
-
         layout.addStretch(1)
 
         # --- Unified bottom bar: profile identity + switcher (left) | Play + actions (right) ---
@@ -209,7 +196,7 @@ class HomePage(QWidget):
         self.folder_button.setAccessibleName("Folder")
         self.folder_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.folder_button.clicked.connect(lambda: self._request(self.folder_requested))
-        self._action_pill.add_button(self.folder_button, divider_before=True)
+        self._action_pill.add_button(self.folder_button)
 
         self.logs_button = GlassButton(
             "",
@@ -223,7 +210,7 @@ class HomePage(QWidget):
         self.logs_button.setAccessibleName("Logs")
         self.logs_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.logs_button.clicked.connect(self.logs_requested.emit)
-        self._action_pill.add_button(self.logs_button, divider_before=True)
+        self._action_pill.add_button(self.logs_button)
 
         self.sync_appearance()
         bottom_bar.addWidget(self._action_pill, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -280,15 +267,8 @@ class HomePage(QWidget):
         self.profile_icon.setPixmap(rounded)
 
     def set_account(self, username: str, skin_path: Path | str | None = None) -> None:
-        name = (username or "Player").strip() or "Player"
-        self.account_button.setText("  " + name.replace("&", "&&"))
-        skin = artwork_image(str(skin_path)) if skin_path else QPixmap()
-        if skin.isNull():
-            skin = artwork_image(str(ASSETS_DIR / "skins" / "default_steve.png"))
-        face = skin.copy(8, 8, 8, 8)
-        self.account_button.setIcon(QIcon(face.scaled(
-            24, 24, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation,
-        )))
+        # Account identity is now displayed in TitleBar.account_button.
+        pass
 
     def set_profiles(self, profiles: Sequence[HomeProfile], selected_id: str | None = None) -> None:
         if len({profile.id for profile in profiles}) != len(profiles):
@@ -579,7 +559,6 @@ class HomePage(QWidget):
         dpr = max(1.0, float(self.devicePixelRatioF()))
         icon_rect = self._widget_rect(self.profile_icon)
         switch_rect = self._widget_rect(self.switch_profile_button)
-        account_rect = self._widget_rect(self.account_button)
         play_rect = self._widget_rect(self.play_button)
         logs_rect = self._widget_rect(self.logs_button)
         actions_rect = (
@@ -595,7 +574,6 @@ class HomePage(QWidget):
             self._rect_key(icon_rect),
             self._rect_key(switch_rect),
             self._rect_key(actions_rect),
-            self._rect_key(account_rect),
         )
         if self._shadow_cache is not None and self._shadow_key == key:
             return self._shadow_cache
@@ -610,8 +588,6 @@ class HomePage(QWidget):
 
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if account_rect is not None:
-            draw_edge_glow(p, QRectF(account_rect), radius=10.0, spread=9.0, y_offset=0.0, max_alpha=26)
         if icon_rect is not None:
             draw_edge_glow(p, QRectF(icon_rect), radius=12.0, spread=11.0, y_offset=0.0, max_alpha=32)
         if switch_rect is not None:

@@ -767,6 +767,11 @@ class OptionsPage(QWidget):
         for key, title, description in (
             ("reduce_motion", "Reduce motion", "Show pages and results without the large reveal animations."),
             ("live_review_glass", "Live blur on install reviews", "Soften the launcher content behind install review windows."),
+            (
+                "legacy_progress_bar",
+                "Legacy progress bar",
+                "Show the classic bottom progress bar instead of only the titlebar progress viewer.",
+            ),
         ):
             switch = GlassSwitch("", bool(self._settings.get(key, DEFAULT_SETTINGS[key])), self._colors["btn_primary"])
             switch.setAccessibleName(title)

@@ -2,28 +2,34 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 from math import ceil
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QCursor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
-    QAbstractButton, QApplication, QHBoxLayout, QLabel, QMainWindow,
-    QPushButton, QVBoxLayout, QWidget,
+    QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
-from wisc.ui.components import GlassPanel, artwork_image, asset_icon, paint_glass, text_label
+from wisc.ui.components import (
+    ElidedLabel, GlassButton, GlassPanel, artwork_image, asset_icon, draw_edge_glow, paint_glass,
+    paint_glass_control, reduced_motion, text_label,
+)
 from wisc.ui.geometry import WindowGeometry
-from wisc.ui.theme import MUTED, TEXT, install_focus_cues
+from wisc.ui.icons import ui_pixmap
+from wisc.ui.progress import ProgressViewerButton
+from wisc.ui.theme import MUTED, TEXT, install_focus_cues, ui_font
 
 if TYPE_CHECKING:
     from wisc.ui.native import NativeWindow
 
 
-TITLE_BAR_HEIGHT = 46
+TITLE_BAR_HEIGHT = 52
 SIDE_RAIL_WIDTH = 72
 SIDE_RAIL_ICON_SIZE = 24
 SIDE_RAIL_BTN_W = 54
@@ -505,6 +511,578 @@ class SideRail(GlassPanel):
             self._pill_initialized = self._active_button.height() > 0
 
 
+def _resolve_account_skin_path(account: dict) -> Path | None:
+    acc_type = str(account.get("type") or "offline")
+    username = str(account.get("username") or "").strip().lower()
+    account_id = str(account.get("id") or "")
+    try:
+        from wisc.services.skins import (
+            get_default_skin,
+            get_skins_dir,
+            load_active_skin_choice,
+            load_offline_cosmetics,
+        )
+
+        if acc_type == "ely" and username:
+            ely_cache = get_skins_dir() / f"ely_{username}.png"
+            if ely_cache.is_file():
+                return ely_cache
+        elif acc_type == "microsoft" and username:
+            ms_cache = get_skins_dir() / f"ms_{username}.png"
+            if ms_cache.is_file():
+                return ms_cache
+        elif acc_type == "offline":
+            if account_id:
+                cosmetics = load_offline_cosmetics(account_id)
+                custom = str(cosmetics.get("custom_path") or "").strip()
+                if custom and Path(custom).is_file():
+                    return Path(custom)
+                default_path = get_default_skin(cosmetics.get("model", "classic"))
+                if default_path.is_file():
+                    return default_path
+            choice = load_active_skin_choice()
+            custom = str(choice.get("custom_path") or "").strip()
+            if custom and Path(custom).is_file():
+                return Path(custom)
+    except Exception:
+        pass
+    return None
+
+
+def _account_face_pixmap(skin_path: Path | str | None, size: int = 18) -> QPixmap:
+    skin = artwork_image(str(skin_path)) if skin_path else QPixmap()
+    if skin.isNull():
+        skin = artwork_image(str(ASSETS_DIR / "skins" / "default_steve.png"))
+    face = skin.copy(8, 8, 8, 8).scaled(
+        size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation,
+    )
+    if skin.width() >= 64 and skin.height() >= 32:
+        hat = skin.copy(40, 8, 8, 8).scaled(
+            size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation,
+        )
+        hat_painter = QPainter(face)
+        hat_painter.drawPixmap(0, 0, hat)
+        hat_painter.end()
+    rounded = QPixmap(size, size)
+    rounded.fill(Qt.GlobalColor.transparent)
+    p = QPainter(rounded)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0.0, 0.0, float(size), float(size)), 4.0, 4.0)
+    p.setClipPath(clip)
+    p.drawPixmap(0, 0, face)
+    p.end()
+    return rounded
+
+
+def _account_type_label(acc_type: str) -> str:
+    return {"microsoft": "Microsoft", "ely": "Ely.by", "offline": "Offline"}.get(acc_type, "Account")
+
+
+class _AccountRowButton(QAbstractButton):
+    """One-tap account switch row inside AccountViewerPopup."""
+
+    def __init__(self, account: dict, active: bool, accent: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.account_id = str(account.get("id") or "")
+        self._active = active
+        self._accent = accent
+        self._hovered = False
+        self.setFixedHeight(44)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setSpacing(10)
+
+        face_label = QLabel()
+        face_label.setFixedSize(22, 22)
+        face_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        face_label.setPixmap(_account_face_pixmap(account.get("_skin_path"), 22))
+        layout.addWidget(face_label)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(1)
+        name_lbl = ElidedLabel(str(account.get("username") or "Player"))
+        name_lbl.setFont(ui_font(theme.FONT_BODY, bold=True))
+        name_lbl.setStyleSheet(f"color: {TEXT}; background: transparent;")
+        name_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        text_col.addWidget(name_lbl)
+
+        type_lbl = QLabel(_account_type_label(str(account.get("type") or "offline")))
+        type_lbl.setFont(ui_font(theme.FONT_DETAIL))
+        type_lbl.setStyleSheet(f"color: {MUTED}; background: transparent;")
+        type_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        text_col.addWidget(type_lbl)
+        layout.addLayout(text_col, 1)
+
+        if active:
+            check_lbl = QLabel()
+            check_lbl.setFixedSize(16, 16)
+            check_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            check_lbl.setPixmap(ui_pixmap("check", accent, 14))
+            layout.addWidget(check_lbl)
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        if not (self._hovered or self.isDown() or self._active):
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        alpha = 26 if self.isDown() else (18 if self._hovered else 10)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 255, 255, alpha))
+        radius = theme.scaled_radius(theme.RADIUS_BUTTON)
+        painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
+
+
+class AccountViewerPopup(QWidget):
+    """Glass popup listing all accounts for one-tap switching plus a Manage button."""
+
+    account_selected = pyqtSignal(str)
+    manage_requested = pyqtSignal()
+    closed = pyqtSignal()
+
+    _CARD_WIDTH = 280
+    _SHADOW_PAD_X = 12
+    _SHADOW_PAD_TOP = 8
+    _SHADOW_PAD_BOTTOM = 16
+
+    def __init__(self, anchor: QWidget | None = None):
+        super().__init__(
+            anchor.window() if anchor is not None else None,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self._anchor = anchor
+        self._accent = theme.DEFAULT_ACCENT
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAutoFillBackground(False)
+        self.setFixedWidth(self._CARD_WIDTH + self._SHADOW_PAD_X * 2)
+
+        self._closing = False
+        self._target_pos = QPoint(0, 0)
+        self._anim = QVariantAnimation(self)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_step)
+        self._anim.finished.connect(self._on_anim_finished)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(
+            self._SHADOW_PAD_X + 1,
+            self._SHADOW_PAD_TOP + 1,
+            self._SHADOW_PAD_X + 1,
+            self._SHADOW_PAD_BOTTOM + 1,
+        )
+        outer.setSpacing(0)
+
+        header = QWidget()
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(14, 11, 14, 11)
+        header_layout.setSpacing(8)
+        title = QLabel("Accounts")
+        title.setFont(ui_font(theme.FONT_BODY, bold=True))
+        title.setStyleSheet(f"color: {TEXT}; background: transparent;")
+        header_layout.addWidget(title)
+        header_layout.addStretch(1)
+        self._count_label = QLabel("")
+        self._count_label.setFont(ui_font(theme.FONT_DETAIL))
+        self._count_label.setStyleSheet(f"color: {MUTED}; background: transparent;")
+        header_layout.addWidget(self._count_label)
+        outer.addWidget(header)
+
+        top_div = QFrame()
+        top_div.setFixedHeight(1)
+        top_div.setStyleSheet(f"background: rgba(255, 255, 255, {theme.GLASS_BORDER_ALPHA}); border: none;")
+        outer.addWidget(top_div)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._scroll.viewport().setStyleSheet("background: transparent;")
+
+        self._list_host = QWidget()
+        self._list_host.setStyleSheet("background: transparent;")
+        self._list_layout = QVBoxLayout(self._list_host)
+        self._list_layout.setContentsMargins(6, 6, 6, 6)
+        self._list_layout.setSpacing(4)
+        self._scroll.setWidget(self._list_host)
+        outer.addWidget(self._scroll)
+
+        bot_div = QFrame()
+        bot_div.setFixedHeight(1)
+        bot_div.setStyleSheet(f"background: rgba(255, 255, 255, {theme.GLASS_BORDER_ALPHA}); border: none;")
+        outer.addWidget(bot_div)
+
+        footer = QWidget()
+        footer_layout = QHBoxLayout(footer)
+        footer_layout.setContentsMargins(8, 8, 8, 8)
+        self.manage_button = GlassButton("Manage accounts")
+        self.manage_button.setFixedHeight(34)
+        self.manage_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.manage_button.clicked.connect(self._on_manage)
+        footer_layout.addWidget(self.manage_button)
+        outer.addWidget(footer)
+
+    def set_accent(self, accent: str) -> None:
+        self._accent = accent
+        self.update()
+
+    def _on_manage(self) -> None:
+        self.close_animated(animate=not reduced_motion(self))
+        self.manage_requested.emit()
+
+    def set_accounts(self, accounts: list[dict], active_id: str | None) -> None:
+        while self._list_layout.count():
+            item = self._list_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._count_label.setText(f"{len(accounts)}")
+        if not accounts:
+            empty = QLabel("No accounts")
+            empty.setFont(ui_font(theme.FONT_DETAIL))
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setStyleSheet(f"color: {MUTED}; padding: 14px; background: transparent;")
+            self._list_layout.addWidget(empty)
+        else:
+            for acc in accounts:
+                aid = str(acc.get("id") or "")
+                row = _AccountRowButton(acc, aid == active_id, self._accent, self._list_host)
+                row.clicked.connect(lambda checked=False, target=aid: self._pick(target))
+                self._list_layout.addWidget(row)
+        self._sync_height()
+
+    def _pick(self, account_id: str) -> None:
+        self.close_animated(animate=not reduced_motion(self))
+        self.account_selected.emit(account_id)
+
+    def _sync_height(self) -> None:
+        self._list_host.adjustSize()
+        content_h = self._list_host.sizeHint().height()
+        self._scroll.setFixedHeight(min(220, max(48, content_h)))
+        self.adjustSize()
+
+    def _on_anim_step(self, value: object) -> None:
+        progress = float(value)
+        offset = round((1.0 - progress) * -8.0)
+        self.move(self._target_pos.x(), self._target_pos.y() + offset)
+        self.setWindowOpacity(max(0.0, min(1.0, progress)))
+
+    def _on_anim_finished(self) -> None:
+        if self._closing:
+            self._closing = False
+            self.hide()
+            self.setWindowOpacity(1.0)
+        else:
+            self.move(self._target_pos)
+            self.setWindowOpacity(1.0)
+
+    def open_for(self, anchor: QWidget) -> None:
+        self._anchor = anchor
+        self._closing = False
+        self._anim.stop()
+        self._sync_height()
+        anchor_bottom_right = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
+        x = anchor_bottom_right.x() - (self.width() - self._SHADOW_PAD_X)
+        y = anchor_bottom_right.y() + 14 - self._SHADOW_PAD_TOP
+        screen = QApplication.screenAt(anchor_bottom_right) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
+        self._target_pos = QPoint(x, y)
+        if reduced_motion(self):
+            self.move(self._target_pos)
+            self.setWindowOpacity(1.0)
+            self.show()
+        else:
+            self.move(x, y - 8)
+            self.setWindowOpacity(0.0)
+            self.show()
+            self._anim.setDuration(180)
+            self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            self._anim.setStartValue(0.0)
+            self._anim.setEndValue(1.0)
+            self._anim.start()
+        self.raise_()
+
+    def close_animated(self, *, animate: bool = True) -> None:
+        if not self.isVisible():
+            self._closing = False
+            self._anim.stop()
+            return
+        if not animate or reduced_motion(self):
+            self._closing = False
+            self._anim.stop()
+            self.hide()
+            self.setWindowOpacity(1.0)
+            return
+        if self._closing:
+            return
+        self._closing = True
+        current = self.windowOpacity()
+        self._anim.stop()
+        self._anim.setDuration(140)
+        self._anim.setEasingCurve(QEasingCurve.Type.InCubic)
+        self._anim.setStartValue(current)
+        self._anim.setEndValue(0.0)
+        self._anim.start()
+
+    def mousePressEvent(self, event) -> None:
+        if not self.rect().contains(event.pos()):
+            if isinstance(self._anchor, AccountViewerButton):
+                local = self._anchor.mapFromGlobal(event.globalPosition().toPoint())
+                if self._anchor.rect().contains(local):
+                    self._anchor.mark_popup_dismissed_by_anchor()
+                    self.close_animated(animate=not reduced_motion(self))
+                    event.accept()
+                    return
+            self.close_animated(animate=not reduced_motion(self))
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._anim.stop()
+        self._closing = False
+        if isinstance(self._anchor, AccountViewerButton):
+            local = self._anchor.mapFromGlobal(QCursor.pos())
+            if self._anchor.rect().contains(local):
+                self._anchor.mark_popup_dismissed_by_anchor()
+        super().hideEvent(event)
+        self.closed.emit()
+
+    def paintEvent(self, event) -> None:
+        card_rect = QRectF(
+            float(self._SHADOW_PAD_X),
+            float(self._SHADOW_PAD_TOP),
+            max(0.0, float(self.width() - self._SHADOW_PAD_X * 2)),
+            max(0.0, float(self.height() - self._SHADOW_PAD_TOP - self._SHADOW_PAD_BOTTOM)),
+        )
+        if card_rect.width() <= 0.0 or card_rect.height() <= 0.0:
+            return
+        painter = QPainter(self)
+        draw_edge_glow(
+            painter,
+            card_rect,
+            radius=float(theme.scaled_radius(theme.RADIUS_CARD)),
+            spread=11.0,
+            y_offset=3.0,
+            max_alpha=68,
+        )
+        paint_glass(self, painter, radius=theme.RADIUS_CARD, opacity=theme.GLASS_OPACITY, bounds=card_rect, border=True)
+        painter.end()
+
+
+class AccountViewerButton(QAbstractButton):
+    """Titlebar account button matching ProgressViewerButton styling, opening a quick-switch popup."""
+
+    account_switched = pyqtSignal(str)
+    manage_requested = pyqtSignal()
+
+    _HEIGHT = 34
+    _MAX_WIDTH = 178
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._username = "Player"
+        self._face = _account_face_pixmap(None, 20)
+        self._hovered = False
+        self._accent = theme.DEFAULT_ACCENT
+        self._popup: AccountViewerPopup | None = None
+        self._suppress_next_toggle = False
+
+        self.setFixedHeight(self._HEIGHT)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Accounts")
+        self.setAccessibleName("Accounts")
+        self.setFont(ui_font(theme.FONT_DETAIL, bold=True))
+        self.clicked.connect(self.toggle_popup)
+        self._sync_width()
+
+    def mark_popup_dismissed_by_anchor(self) -> None:
+        self._suppress_next_toggle = True
+        QTimer.singleShot(350, self._clear_suppress_toggle)
+
+    def _clear_suppress_toggle(self) -> None:
+        self._suppress_next_toggle = False
+
+    def _sync_width(self) -> None:
+        text_w = self.fontMetrics().horizontalAdvance(self._username)
+        width = min(self._MAX_WIDTH, max(80, 9 + 20 + 8 + text_w + 12))
+        self.setFixedWidth(width)
+
+    def set_account(self, username: str, skin_path: Path | str | None = None) -> None:
+        self._username = (username or "Player").strip() or "Player"
+        self._face = _account_face_pixmap(skin_path, 20)
+        self._sync_width()
+        self.update()
+
+    def apply_theme(self, colors: dict[str, str]) -> None:
+        self._accent = colors.get("btn_primary", theme.DEFAULT_ACCENT)
+        if self._popup is not None:
+            self._popup.set_accent(self._accent)
+        self.update()
+
+    def sync_appearance(self) -> None:
+        if self._popup is not None:
+            self._popup.update()
+        self.update()
+
+    def _ensure_popup(self) -> AccountViewerPopup:
+        if self._popup is None:
+            self._popup = AccountViewerPopup(self)
+            self._popup.set_accent(self._accent)
+            self._popup.account_selected.connect(self._on_account_selected)
+            self._popup.manage_requested.connect(self.manage_requested.emit)
+            self._popup.closed.connect(self.update)
+        return self._popup
+
+    def _on_account_selected(self, account_id: str) -> None:
+        from wisc.core.storage import set_active_account
+
+        if set_active_account(account_id):
+            self.account_switched.emit(account_id)
+
+    def toggle_popup(self) -> None:
+        if self._suppress_next_toggle:
+            self._suppress_next_toggle = False
+            return
+        popup = self._ensure_popup()
+        if popup.isVisible() and not popup._closing:
+            popup.close_animated(animate=not reduced_motion(self))
+            self.update()
+            return
+        from wisc.core.storage import load_accounts
+
+        data = load_accounts()
+        accounts = [
+            {**a, "_skin_path": a.get("_skin_path") or _resolve_account_skin_path(a)}
+            for a in data.get("accounts", []) if isinstance(a, dict)
+        ]
+        active_id = data.get("active_account_id")
+        popup.set_accounts(accounts, active_id)
+        popup.open_for(self)
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        popup_open = self._popup is not None and self._popup.isVisible() and not self._popup._closing
+        paint_glass_control(
+            self,
+            painter,
+            theme.RADIUS_BUTTON,
+            pressed=self.isDown() or popup_open,
+            border=True,
+        )
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        face_y = (self.height() - 20) // 2
+        painter.drawPixmap(9, face_y, self._face)
+        text_x = 9 + 20 + 8
+        text_w = max(0, self.width() - text_x - 10)
+        painter.setFont(self.font())
+        painter.setPen(QColor(TEXT))
+        elided = painter.fontMetrics().elidedText(self._username, Qt.TextElideMode.ElideRight, text_w)
+        painter.drawText(QRectF(float(text_x), 0.0, float(text_w), float(self.height())),
+                         Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        painter.end()
+
+
+class NotificationButton(QAbstractButton):
+    """Titlebar notifications button matching ProgressViewerButton & AccountViewerButton."""
+
+    _WIDTH = 36
+    _HEIGHT = 34
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._hovered = False
+        self._open = False
+        self._unread = False
+        self._accent = theme.DEFAULT_ACCENT
+
+        self.setFixedSize(self._WIDTH, self._HEIGHT)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Notifications")
+        self.setAccessibleName("Notifications")
+
+    def set_open(self, opened: bool) -> None:
+        opened = bool(opened)
+        if opened:
+            self._unread = False
+        if self._open != opened:
+            self._open = opened
+        self.update()
+
+    def set_unread(self, unread: bool) -> None:
+        unread = bool(unread) and not self._open
+        if self._unread != unread:
+            self._unread = unread
+            self.update()
+
+    def apply_theme(self, colors: dict[str, str]) -> None:
+        self._accent = colors.get("btn_primary", theme.DEFAULT_ACCENT)
+        self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        paint_glass_control(
+            self,
+            painter,
+            theme.RADIUS_BUTTON,
+            pressed=self.isDown() or self._open,
+            border=True,
+        )
+        icon_color = TEXT if (self._open or self._hovered or self._unread) else MUTED
+        pm = ui_pixmap("bell", icon_color, 16)
+        if not pm.isNull():
+            x = (self.width() - 16) // 2
+            y = (self.height() - 16) // 2
+            painter.drawPixmap(x, y, pm)
+        if self._unread:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(self._accent))
+            painter.drawEllipse(QRectF(self.width() - 11.5, 6.5, 6.0, 6.0))
+        painter.end()
+
+
 class TitleBar(GlassPanel):
     """Slim top bar: brand on the left, window controls on the right. No nav buttons."""
 
@@ -535,6 +1113,21 @@ class TitleBar(GlassPanel):
         row.addLayout(brand)
         row.addStretch(1)
 
+        self.progress_button = ProgressViewerButton(self)
+        row.addWidget(self.progress_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addSpacing(8)
+        self.notification_button = NotificationButton(self)
+        row.addWidget(self.notification_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addSpacing(8)
+        self.account_button = AccountViewerButton(self)
+        row.addWidget(self.account_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addSpacing(8)
+        divider = QFrame(self)
+        divider.setFixedSize(1, 18)
+        divider.setStyleSheet(f"background: rgba(255, 255, 255, {theme.GLASS_BORDER_ALPHA}); border: none;")
+        row.addWidget(divider, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addSpacing(6)
+
         # Window controls
         self.window_buttons: dict[str, WindowButton] = {}
         for action in ("minimize", "maximize", "close"):
@@ -548,9 +1141,16 @@ class TitleBar(GlassPanel):
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._accent = colors["btn_primary"]
+        self.progress_button.apply_theme(colors)
+        self.notification_button.apply_theme(colors)
+        self.account_button.apply_theme(colors)
         for button in self.window_buttons.values():
             button._accent = self._accent
             button.update()
+
+    def sync_appearance(self) -> None:
+        self.progress_button.sync_appearance()
+        self.account_button.sync_appearance()
 
     def set_current_page(self, page: str) -> None:
         """No-op — navigation state is now owned by SideRail."""

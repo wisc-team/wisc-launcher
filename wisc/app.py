@@ -38,7 +38,7 @@ from wisc.ui.tasks import ServiceRunner
 from wisc.ui.theme import (
     DEFAULT_THEME, dark_palette, get_theme, install_focus_cues, install_fonts, stylesheet,
 )
-from wisc.ui.toasts import ToastHost
+from wisc.ui.toasts import NotificationSidebar, ToastHost
 from wisc.ui.updates import UpdateController
 from wisc.ui.window import ChromeBorderOverlay, ChromeJoin, FramelessWindow, SideRail, TitleBar
 
@@ -424,9 +424,19 @@ class QtLauncherWindow(FramelessWindow):
         self._chrome_join = ChromeJoin(content_container, self.background.appearance)
         self._chrome_border = ChromeBorderOverlay(self.background)
         self.progress_host = ProgressHost(content_container)
+        self.progress_host.set_legacy_bar_enabled(bool(data.settings.get("legacy_progress_bar", False)))
+        self.progress_host.operations_changed.connect(self.title_bar.progress_button.set_operations)
+        self.title_bar.progress_button.cancel_requested.connect(self._cancel_operation)
+        self.title_bar.account_button.account_switched.connect(self._on_titlebar_account_switched)
+        self.title_bar.account_button.manage_requested.connect(self._open_accounts)
         self.progress_host.cancel_requested.connect(self._cancel_operation)
         self.progress_host.bottom_inset_changed.connect(self.background.set_bottom_inset)
         self.toasts = ToastHost(self.background, self._colors["btn_primary"])
+        self.notification_sidebar = NotificationSidebar(content_container, self._colors["btn_primary"])
+        self.toasts.history_changed.connect(self._on_notifications_history_changed)
+        self.notification_sidebar.clear_requested.connect(self.toasts.clear_history)
+        self.notification_sidebar.opened_changed.connect(self.title_bar.notification_button.set_open)
+        self.title_bar.notification_button.clicked.connect(self.notification_sidebar.toggle)
         self._chrome_border.raise_()
         self.toasts.raise_()
         self.progress_host.bottom_inset_changed.connect(
@@ -531,6 +541,10 @@ class QtLauncherWindow(FramelessWindow):
             self.home.cancel_requested.emit()
         elif source == "update" and self.updater is not None:
             self.updater.cancel_download()
+
+    def _on_notifications_history_changed(self, entries: list) -> None:
+        self.notification_sidebar.set_notifications(entries)
+        self.title_bar.notification_button.set_unread(bool(entries) and not self.notification_sidebar.is_opened())
 
     def notify(self, message: str, kind: str = "info", title: str | None = None) -> None:
         if self.toasts is not None:
@@ -744,6 +758,7 @@ class QtLauncherWindow(FramelessWindow):
 
     def _on_settings_changed(self, settings: dict) -> None:
         SmoothScrollFilter.set_scroll_distance(settings.get("scroll_distance"))
+        self.progress_host.set_legacy_bar_enabled(bool(settings.get("legacy_progress_bar", False)))
         appearance = theme.GlassAppearance.from_settings(settings)
         border_changed = appearance.border_width != theme.BORDER_WIDTH
         corner_changed = appearance.corner_scale != theme.CORNER_SCALE
@@ -756,6 +771,8 @@ class QtLauncherWindow(FramelessWindow):
             self.background.set_appearance(appearance)
             self._chrome_join.apply_appearance(appearance)
             self._chrome_border.update()
+            self.title_bar.sync_appearance()
+            self.notification_sidebar.sync_appearance()
             if border_changed or corner_changed:
                 self.update()
             if appearance.reduce_motion:
@@ -1031,6 +1048,7 @@ class QtLauncherWindow(FramelessWindow):
                 elif clean:
                     def _on_ely_fetched(_res, u=username, p=ely_cache, a=account):
                         if not self._closing and p.is_file():
+                            self.title_bar.account_button.set_account(u, p)
                             self.home.set_account(u, p)
                             _sync_presence(a, u)
 
@@ -1051,6 +1069,7 @@ class QtLauncherWindow(FramelessWindow):
                     elif clean:
                         def _on_ms_fetched(_res, u=username, p=ms_cache, a=account):
                             if not self._closing and p.is_file():
+                                self.title_bar.account_button.set_account(u, p)
                                 self.home.set_account(u, p)
                                 _sync_presence(a, u)
 
@@ -1065,7 +1084,13 @@ class QtLauncherWindow(FramelessWindow):
             _sync_presence(account, username)
         except Exception:
             pass
+        self.title_bar.account_button.set_account(username, skin_path)
         self.home.set_account(username, skin_path)
+
+    def _on_titlebar_account_switched(self, _account_id: str) -> None:
+        self._refresh_home_account()
+        if self._options is not None and hasattr(self._options, "_accounts_box"):
+            self._options._refresh_accounts_list()
 
     def _open_accounts(self) -> None:
         if self._options is not None:
@@ -1660,6 +1685,8 @@ class QtLauncherWindow(FramelessWindow):
         self.side_rail.apply_theme(colors)
         if self.toasts is not None:
             self.toasts.set_accent(colors["btn_primary"])
+        if hasattr(self, "notification_sidebar"):
+            self.notification_sidebar.set_accent(colors["btn_primary"])
         if self.updater is not None:
             self.updater.set_accent(colors["btn_primary"])
         if self._logs_window is not None:

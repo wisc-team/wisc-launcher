@@ -2657,44 +2657,65 @@ class ModManager:
         # Network transfers never hold a folder lock. Revalidate the confirmed
         # snapshot and merge the current index only when the batch is ready.
         with tempfile.TemporaryDirectory(prefix="mod-download-", dir=self.data_directory) as stage:
-            files = []
-            records = {}
-            downloaded_identities = {}
             sizes = [primary_file(version).get("size") for version in plan.versions]
             total_bytes = sum(sizes) if all(isinstance(size, int) and size > 0 for size in sizes) else None
-            completed_bytes = 0
             on_bytes = getattr(progress, "on_bytes", None)
+            byte_lock = threading.Lock()
+            file_bytes: dict[int, int] = {}
 
-            class FileProgress:
-                def __call__(self, message: str) -> None:
-                    progress(message)
-
-                def on_bytes(self, current: int, total: int | None) -> None:
-                    if callable(on_bytes):
-                        on_bytes(completed_bytes + current, total_bytes)
-
-            for version in plan.versions:
+            def download_one(idx: int, version: dict) -> tuple[int, tuple[Path, str], tuple[str, dict], tuple[str, dict]]:
+                if hasattr(progress, "check_cancelled"):
+                    progress.check_cancelled()
                 file = primary_file(version)
                 name = file["filename"]
                 progress(f"Downloading {name}")
                 target = Path(stage) / name
+
+                class FileProgress:
+                    def __call__(self, message: str) -> None:
+                        progress(message)
+
+                    def on_bytes(self, current: int, total: int | None) -> None:
+                        if callable(on_bytes):
+                            with byte_lock:
+                                file_bytes[idx] = current
+                                total_done = sum(file_bytes.values())
+                            on_bytes(total_done, total_bytes)
+
                 client.download(file, target, FileProgress())
                 _check_jar_loader(target, plan.loader, plan.loader_version)
-                completed_bytes += target.stat().st_size
+                final_size = target.stat().st_size
                 if callable(on_bytes):
-                    on_bytes(completed_bytes, total_bytes)
+                    with byte_lock:
+                        file_bytes[idx] = final_size
+                        total_done = sum(file_bytes.values())
+                    on_bytes(total_done, total_bytes)
                 installed_name = name + (".disabled" if version["project_id"] in plan.disabled_projects else "")
-                files.append((target, installed_name))
-                records[name] = {
-                    "project_id": version["project_id"], "version_id": version["id"],
-                    "name": version.get("name", name[:-4]), "version": version.get("version_number", ""),
-                    "sha512": _digest(target),
+                sha = _digest(target)
+                record = {
+                    "project_id": version["project_id"],
+                    "version_id": version["id"],
+                    "name": version.get("name", name[:-4]),
+                    "version": version.get("version_number", ""),
+                    "sha512": sha,
                 }
                 identity = deepcopy(version)
                 # CurseForge normally provides SHA-1/MD5. Record the verified
                 # file's SHA-512 for the provider-independent local identity cache.
-                primary_file(identity).setdefault("hashes", {})["sha512"] = records[name]["sha512"]
-                downloaded_identities[records[name]["sha512"]] = identity
+                primary_file(identity).setdefault("hashes", {})["sha512"] = sha
+                return idx, (target, installed_name), (name, record), (sha, identity)
+
+            if len(plan.versions) == 1:
+                results = [download_one(0, plan.versions[0])]
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(plan.versions)), thread_name_prefix="mod-download") as pool:
+                    futures = [pool.submit(download_one, idx, version) for idx, version in enumerate(plan.versions)]
+                    results = [future.result() for future in futures]
+                results.sort(key=lambda item: item[0])
+
+            files = [item[1] for item in results]
+            records = dict(item[2] for item in results)
+            downloaded_identities = dict(item[3] for item in results)
             with self._lock:
                 self._check_snapshot(snapshot)
                 if not can_commit():

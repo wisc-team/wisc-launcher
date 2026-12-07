@@ -177,6 +177,7 @@ class ModsPage(QWidget):
         self._closing = False
         self._phase = "idle"
         self._review: ReviewDialog | None = None
+        self._pending_review: Callable[[], None] | None = None
         self._progress: ServiceProgress | None = None
         self._operation_token: int | None = None
         self._undo: tuple[ModManager, str, str] | None = None
@@ -1516,12 +1517,10 @@ class ModsPage(QWidget):
             if not plan.versions:
                 self._notify("This mod is already installed.")
                 return
-            if not self._active:
+            if self._closing:
                 return
-            review = ModInstallReview(project, profile, plan, manager, self.client, self.runner, self.images, self,
-                                      ready_ids=ids, updates=updates)
 
-            def install(confirmed: InstallPlan) -> None:
+            def start_install(confirmed: InstallPlan) -> None:
                 self._review = None
 
                 def operation(progress):
@@ -1532,8 +1531,25 @@ class ModsPage(QWidget):
                 self._execute(operation, "Downloading mods…", lambda count:
                               self._changed(f"Updated {len(updates)} mods." if updates else f"Installed {project.get('title', 'mod')}."))
 
-            review.install_requested.connect(install)
-            self._show_review(review)
+            unready_manual = [
+                file for version in plan.versions
+                if (file := primary_file(version)).get("manual_required") and str(file.get("id", "")) not in ids
+            ]
+            if not unready_manual and not plan.warnings:
+                start_install(plan)
+                return
+
+            def open_review() -> None:
+                review = ModInstallReview(project, profile, plan, manager, self.client, self.runner, self.images, self,
+                                          ready_ids=ids, updates=updates)
+                review.install_requested.connect(start_install)
+                self._show_review(review)
+
+            if self._active:
+                open_review()
+            else:
+                self._pending_review = open_review
+                self._notify(f"{project.get('title', 'Mod')} is ready to review in Mods.")
 
         self._execute(operation, "Checking mod dependencies…", ready, phase="preparing")
 
@@ -1555,12 +1571,11 @@ class ModsPage(QWidget):
 
         def ready(result) -> None:
             full, versions, ids = result
-            if not self._active:
+            if self._closing:
                 return
             selected = selected_version or next((version for version in versions if version.get("version_type") == "release"), versions[0])
-            review = ContentInstallReview(full, profile, versions, self.client, self.runner, self, selected=selected, ready_ids=ids)
 
-            def install(version: dict) -> None:
+            def start_install(version: dict) -> None:
                 self._review = None
 
                 def operation(progress):
@@ -1570,8 +1585,22 @@ class ModsPage(QWidget):
 
                 self._execute(operation, "Downloading pack…", lambda path: self._changed(f"Installed {full.get('title', 'pack')}."))
 
-            review.install_requested.connect(install)
-            self._show_review(review)
+            selected_file = primary_content_file(selected)
+            needs_manual = bool(selected_file.get("manual_required")) and str(selected_file.get("id", "")) not in ids
+            if not needs_manual:
+                start_install(selected)
+                return
+
+            def open_review() -> None:
+                review = ContentInstallReview(full, profile, versions, self.client, self.runner, self, selected=selected, ready_ids=ids)
+                review.install_requested.connect(start_install)
+                self._show_review(review)
+
+            if self._active:
+                open_review()
+            else:
+                self._pending_review = open_review
+                self._notify(f"{full.get('title', 'Pack')} is ready to install in Mods.")
 
         self._execute(operation, "Finding compatible pack versions…", ready, phase="preparing")
 
@@ -1629,46 +1658,62 @@ class ModsPage(QWidget):
 
         def ready(result: dict) -> None:
             if result.get("archive"):
-                if not self._active:
+                if self._closing:
                     return
-                review = ContentInstallReview(result["project"], None, result["versions"], self.client, self.runner, self, archive=True)
 
-                def selected(version: dict) -> None:
-                    self._review = None
-                    self._prepare_pack(project=result["project"], version=version)
+                def open_archive_review() -> None:
+                    review = ContentInstallReview(result["project"], None, result["versions"], self.client, self.runner, self, archive=True)
 
-                review.install_requested.connect(selected)
-                self._show_review(review)
+                    def selected(version: dict) -> None:
+                        self._review = None
+                        self._prepare_pack(project=result["project"], version=version)
+
+                    review.install_requested.connect(selected)
+                    self._show_review(review)
+
+                if self._active:
+                    open_archive_review()
+                else:
+                    self._pending_review = open_archive_review
+                    self._notify(f"{result['project'].get('title', 'Modpack')} is ready in Mods.")
                 return
             plan, installer = result["plan"], result["installer"]
             self._pack_plan = plan
-            if not self._active:
+            if self._closing:
                 self._discard_plan(installer, plan)
                 return
-            review = PackInstallReview(plan, installer, self.runner, self.images, self,
-                                       folder_name=result["folder"], ready_ids=result["ready_ids"])
 
-            def install(options: dict) -> None:
-                self._review = None
+            def open_pack_review() -> None:
+                review = PackInstallReview(plan, installer, self.runner, self.images, self,
+                                           folder_name=result["folder"], ready_ids=result["ready_ids"])
 
-                def operation(progress):
-                    try:
-                        return installer.install(plan, **options, progress=progress, cancel_event=progress.cancel_event,
-                                                 can_commit=lambda: self._commit_guard(progress))
-                    finally:
-                        installer.discard(plan)
+                def install(options: dict) -> None:
+                    self._review = None
 
-                def installed(profile: dict) -> None:
-                    self._pack_plan = None
-                    self._profiles.append(profile)
-                    self.close_details()
-                    self.set_view("installed")
-                    self._changed("Installed " + profile.get("name", "modpack") + ".")
+                    def operation(progress):
+                        try:
+                            return installer.install(plan, **options, progress=progress, cancel_event=progress.cancel_event,
+                                                     can_commit=lambda: self._commit_guard(progress))
+                        finally:
+                            installer.discard(plan)
 
-                self._execute(operation, "Installing " + plan.name + "…", installed)
+                    def installed(profile: dict) -> None:
+                        self._pack_plan = None
+                        self._profiles.append(profile)
+                        self.close_details()
+                        self.set_view("installed")
+                        self._changed("Installed " + profile.get("name", "modpack") + ".")
 
-            review.install_requested.connect(install)
-            self._show_review(review, on_cancel=lambda: self._discard_plan(installer, plan))
+                    self._execute(operation, "Installing " + plan.name + "…", installed)
+
+                review.install_requested.connect(install)
+                self._show_review(review, on_cancel=lambda: self._discard_plan(installer, plan))
+
+            if self._active:
+                open_pack_review()
+            else:
+                self._pending_review = open_pack_review
+                self._notify(f"{plan.name} is ready to install in Mods.")
 
         self._execute(operation, "Reading modpack…", ready, phase="preparing")
 
@@ -1708,14 +1753,16 @@ class ModsPage(QWidget):
         if not self._busy:
             self._reload_profiles()
         self._render()
+        if self._pending_review is not None and not self._busy and self._review is None:
+            pending = self._pending_review
+            self._pending_review = None
+            pending()
 
     def hideEvent(self, event) -> None:
         self._save_view_state()
         self._active = False
         self._invalidate_reads()
         self.images.set_visible(False)
-        if self._phase == "preparing" and self._progress:
-            self._progress.cancel()
         if self._review:
             self._review.reject()
         self.loading_changed.emit(False)
