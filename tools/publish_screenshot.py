@@ -71,6 +71,22 @@ def update_release_notes(body: str, image_url: str) -> str:
     return body + ("\n\n" if body and not body.endswith("\n\n") else "") + block + "\n"
 
 
+def _write_branch_ref(api: GitHubAPI, branch: str, sha: str, *, exists: bool) -> None:
+    """Create or fast-forward a branch ref, retrying transient Git Data API replication lag."""
+    delays = (1.0, 2.0, 4.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            if exists:
+                api.request("PATCH", f"git/refs/heads/{branch}", {"sha": sha, "force": False})
+            else:
+                api.request("POST", "git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+            return
+        except RuntimeError as error:
+            if "(422)" not in str(error) or attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
 def publish_preview(
     api: GitHubAPI,
     image: bytes,
