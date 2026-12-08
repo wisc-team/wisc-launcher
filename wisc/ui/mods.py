@@ -200,7 +200,8 @@ class ModsPage(QWidget):
         self._read_tasks = (self._profile_task, self._context_task, self._scan_task, self._identity_task,
                             self._search_task, self._details_task, self._changelog_task, self._check_task,
                             self._banner_task)
-        self.images = ContentImages(runner, self)
+        self.images = ContentImages(runner, self, mod_artwork=True)
+        self._list_images = ContentImages(runner, self, mod_artwork=True)
         self._debounce = QTimer(self)
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(350)
@@ -388,7 +389,7 @@ class ModsPage(QWidget):
         status_bar.addWidget(self.pagination)
         listing.addLayout(status_bar)
         self.results = QStackedWidget()
-        self.list = ContentList(self.images)
+        self.list = ContentList(self._list_images, manage_images=True)
         self.list.set_layout_mode(self._layout_mode)
         self.list.setAccessibleName("Discovered and installed content")
         self.list.item_opened.connect(self.open_details)
@@ -1745,6 +1746,7 @@ class ModsPage(QWidget):
         self._managers.clear()
         self._content_managers.clear()
         self.images.set_visible(False)
+        self._list_images.set_visible(False)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)

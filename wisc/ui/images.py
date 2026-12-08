@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
@@ -12,7 +13,7 @@ from threading import local
 from time import monotonic
 from weakref import WeakSet
 
-from PyQt6.QtCore import QObject, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QByteArray, QBuffer, QIODevice, QObject, QSize, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QImage, QImageReader, QPixmap
 
 from wisc.core.paths import ASSETS_DIR
@@ -22,6 +23,7 @@ from wisc.ui.tasks import ServiceRunner
 
 _image_sessions = local()
 _MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
+_MAX_SOURCE_PIXELS = 32_000_000
 _MAX_COVER_SIDE = 2560
 ImageSize = int | tuple[int, int]
 
@@ -39,12 +41,12 @@ def _fetch_image(source: str) -> bytes:
         session = _image_sessions.session = requests.Session()
     with session.get(source, stream=True, timeout=(4, 12)) as response:
         response.raise_for_status()
-        chunks = bytearray()
+        chunks = BytesIO()
         for chunk in response.iter_content(64 * 1024):
-            chunks.extend(chunk)
-            if len(chunks) > _MAX_DOWNLOAD_BYTES:
+            if chunks.tell() + len(chunk) > _MAX_DOWNLOAD_BYTES:
                 raise ValueError("Artwork is too large.")
-        return bytes(chunks)
+            chunks.write(chunk)
+        return chunks.getvalue()
 
 
 def _decode_size(width: int, height: int, limit: ImageSize) -> tuple[int, int]:
@@ -65,28 +67,39 @@ def _read_image(source: str | bytes, limit: ImageSize) -> QImage:
         path = Path(source)
         if path.stat().st_size > _MAX_DOWNLOAD_BYTES:
             raise ValueError("Artwork is too large.")
-        reader = QImageReader(str(path))
-        size = reader.size()
-        if size.width() * size.height() > 32_000_000:
-            raise ValueError("Artwork is too large.")
-        if size.width() > 0 and size.height() > 0:
-            target = QSize(*_decode_size(size.width(), size.height(), limit))
-            if target != size:
-                reader.setScaledSize(target)
-        image = reader.read()
-        if image.isNull():
-            raise ValueError("Artwork could not be decoded.")
-        return image
+        return _read_with_qt(QImageReader(str(path)), limit)
     if len(source) > _MAX_DOWNLOAD_BYTES:
         raise ValueError("Artwork is too large.")
+    data = QByteArray(source)
+    device = QBuffer(data)
+    device.open(QIODevice.OpenModeFlag.ReadOnly)
+    reader = QImageReader(device)
+    if reader.format() in (b"jpeg", b"png", b"webp"):
+        return _read_with_qt(reader, limit)
+
+    # Keep the existing Pillow support for other raster formats.
     from PIL import Image
     with Image.open(BytesIO(source)) as image:
-        if image.width * image.height > 32_000_000:
+        if image.width * image.height > _MAX_SOURCE_PIXELS:
             raise ValueError("Artwork is too large.")
         image.thumbnail(_decode_size(image.width, image.height, limit))
         rgba = image.convert("RGBA")
         return QImage(rgba.tobytes(), rgba.width, rgba.height,
                       QImage.Format.Format_RGBA8888).copy()
+
+
+def _read_with_qt(reader: QImageReader, limit: ImageSize) -> QImage:
+    size = reader.size()
+    if size.width() * size.height() > _MAX_SOURCE_PIXELS:
+        raise ValueError("Artwork is too large.")
+    if size.isValid() and not size.isEmpty():
+        target = QSize(*_decode_size(size.width(), size.height(), limit))
+        if target != size:
+            reader.setScaledSize(target)
+    image = reader.read()
+    if image.isNull():
+        raise ValueError("Artwork could not be decoded.")
+    return image
 
 
 @dataclass
@@ -102,12 +115,20 @@ class _ImageRequest:
     def priority(self) -> int:
         return max((client.priority for client in self.clients), default=-1)
 
+    @property
+    def mod_artwork(self) -> bool:
+        return all(client._mod_artwork for client in self.clients)
+
 
 class ImageStore(QObject):
     """Share a cache and independently bound network transfers and image decoding."""
 
     ready = pyqtSignal(str)
     MAX_BYTES = 24 * 1024 * 1024
+    MOD_BYTES = 6 * 1024 * 1024
+    HIDDEN_MOD_BYTES = 2 * 1024 * 1024
+    MAX_MOD_IMAGES = 256
+    MAX_REQUESTS = 256
     FETCH_SLOTS = 2
     DECODE_SLOTS = 2
 
@@ -116,14 +137,18 @@ class ImageStore(QObject):
         self.runner = runner
         self.cache: OrderedDict[str, QPixmap] = OrderedDict()
         self._backdrop_keys: OrderedDict[str, None] = OrderedDict()
+        self._mod_keys: set[str] = set()
+        self._visible_mod_clients: WeakSet[ContentImages] = WeakSet()
         self.failed: OrderedDict[str, float] = OrderedDict()
         self.requests: dict[str, _ImageRequest] = {}
         self.queue: deque[str] = deque()
         self.active = 0
+        self._mod_decoding = False
         self._fetching = 0
         self._fetch_runner: ServiceRunner | None = None
         self._decode_runner: ServiceRunner | None = None
         self.bytes = 0
+        self.mod_bytes = 0
         self.fallback = asset_icon(ASSETS_DIR / 'tab-icons' / 'mods.svg').pixmap(QSize(128, 128))
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -136,7 +161,7 @@ class ImageStore(QObject):
         request = self.requests.get(key)
         if request is None:
             # Reserve space for the sharp and blurred backdrop while lists churn.
-            if len(self.requests) >= (64 if client.priority else 62):
+            if len(self.requests) >= (self.MAX_REQUESTS if client.priority else self.MAX_REQUESTS - 2):
                 return
             request = self.requests[key] = _ImageRequest(source, limit, blur, _is_remote(source))
             self.queue.append(key)
@@ -144,20 +169,36 @@ class ImageStore(QObject):
         request.clients.add(client)
         client._pending.add(key)
 
-    def suspend(self, client: ContentImages) -> None:
-        for key in tuple(self.queue):
+    def set_visible(self, client: ContentImages, visible: bool) -> None:
+        if visible:
+            if client._mod_artwork:
+                self._visible_mod_clients.add(client)
+        elif client._mod_artwork:
+            self._visible_mod_clients.discard(client)
+            self.discard(client, tuple(client._pending))
+            self._trim_mod_cache()
+        else:
+            self.discard(client, tuple(self.queue))
+
+    def discard(self, client: ContentImages, keys: Iterable[str]) -> None:
+        freed_buffer = False
+        for key in keys:
+            client._pending.discard(key)
             request = self.requests.get(key)
             if request is not None:
                 request.clients.discard(client)
-                client._pending.discard(key)
-                if not request.clients:
+                if not request.clients and key in self.queue:
+                    freed_buffer |= request.payload is not None
                     self.requests.pop(key)
                     self.queue.remove(key)
+        if freed_buffer and self.queue:
+            self._timer.start(0)
 
     def _pump(self) -> None:
         if self.runner._closed:
             return
-        buffered = self._fetching + sum(self.requests[key].payload is not None for key in self.queue)
+        # Decode jobs also hold their encoded bytes until the result is delivered.
+        buffered = self._fetching + sum(request.payload is not None for request in self.requests.values())
         for key in sorted(self.queue, key=lambda value: -self.requests[value].priority):
             request = self.requests[key]
             if not request.clients:
@@ -169,10 +210,10 @@ class ImageStore(QObject):
                 self._start_fetch(key, request.source)
                 buffered += 1
             else:
-                if self.active >= self.DECODE_SLOTS:
+                mod_artwork = request.mod_artwork
+                if self.active >= self.DECODE_SLOTS or (mod_artwork and self._mod_decoding):
                     continue
-                self._start_decode(key, request)
-                buffered -= request.payload is not None
+                self._start_decode(key, request, mod_artwork=mod_artwork)
             self.queue.remove(key)
 
     def _start_fetch(self, key: str, source: str) -> None:
@@ -199,37 +240,48 @@ class ImageStore(QObject):
                 client._pending.discard(key)
         self._timer.start(0)
 
-    def _start_decode(self, key: str, request: _ImageRequest) -> None:
+    def _start_decode(self, key: str, request: _ImageRequest, *, mod_artwork: bool) -> None:
         if self._decode_runner is None:
             self._decode_runner = ServiceRunner(self, workers=self.DECODE_SLOTS, name="image decoding")
         self.active += 1
+        if mod_artwork:
+            # PNG and WebP may need a full-size intermediate even for a tiny thumbnail.
+            self._mod_decoding = True
         source = request.payload if request.payload is not None else request.source
         limit, blur = request.limit, request.blur
         self._decode_runner.submit(
             lambda: _read_blurred_image(source, limit, blur) if blur else _read_image(source, limit),
-            lambda image: self._finished(key, image),
-            lambda error: self._finished(key, None),
+            lambda image: self._finished(key, image, mod_artwork=mod_artwork),
+            lambda error: self._finished(key, None, mod_artwork=mod_artwork),
         )
 
     @performance.timed("image.publish")
-    def _finished(self, key: str, image: QImage | None) -> None:
+    def _finished(self, key: str, image: QImage | None, *, mod_artwork: bool) -> None:
         self.active -= 1
+        if mod_artwork:
+            self._mod_decoding = False
         self._publish(key, image)
         self._timer.start(0)
 
     def _publish(self, key: str, image: QImage | None) -> None:
-        self.requests.pop(key, None)
+        request = self.requests.pop(key)
+        if not request.clients:
+            return
         if image is None or image.isNull():
             self.failed[key] = monotonic() + 30
             while len(self.failed) > 128:
                 self.failed.popitem(last=False)
         else:
             pixmap = QPixmap.fromImage(image)
-            old = self.cache.pop(key, None)
-            if old is not None:
-                self.bytes -= old.width() * old.height() * 4
+            if key in self.cache:
+                self._evict(key)
             self.cache[key] = pixmap
-            self.bytes += pixmap.width() * pixmap.height() * 4
+            cost = pixmap.width() * pixmap.height() * 4
+            self.bytes += cost
+            if request.mod_artwork:
+                self._mod_keys.add(key)
+                self.mod_bytes += cost
+                self._trim_mod_cache()
             self._trim_cache()
         self.ready.emit(key)
 
@@ -240,14 +292,40 @@ class ImageStore(QObject):
             self._backdrop_keys.popitem(last=False)
             self._trim_cache()
 
+    def touch(self, key: str, client: ContentImages) -> None:
+        if key in self._mod_keys and not client._mod_artwork:
+            self._mod_keys.remove(key)
+            pixmap = self.cache[key]
+            self.mod_bytes -= pixmap.width() * pixmap.height() * 4
+        self.cache.move_to_end(key)
+
+    def _evict(self, key: str) -> None:
+        pixmap = self.cache.pop(key)
+        cost = pixmap.width() * pixmap.height() * 4
+        self.bytes -= cost
+        if key in self._mod_keys:
+            self._mod_keys.remove(key)
+            self.mod_bytes -= cost
+
+    def _trim_mod_cache(self) -> None:
+        limit = self.MOD_BYTES if self._visible_mod_clients else self.HIDDEN_MOD_BYTES
+        if self.mod_bytes > limit or len(self._mod_keys) > self.MAX_MOD_IMAGES:
+            for key in tuple(self.cache):
+                if key in self._mod_keys and key not in self._backdrop_keys:
+                    self._evict(key)
+                    if self.mod_bytes <= limit and len(self._mod_keys) <= self.MAX_MOD_IMAGES:
+                        break
+
     def _trim_cache(self) -> None:
         visible = sum(self.cache[key].width() * self.cache[key].height() * 4
                       for key in self._backdrop_keys if key in self.cache)
         limit = max(self.MAX_BYTES, visible + 4 * 1024 * 1024)
-        while self.bytes > limit or len(self.cache) > 96:
-            oldest = next(key for key in self.cache if key not in self._backdrop_keys)
-            old = self.cache.pop(oldest)
-            self.bytes -= old.width() * old.height() * 4
+        while self.bytes > limit or len(self.cache) - len(self._mod_keys) > 96:
+            oldest = next(
+                key for key in self.cache
+                if key not in self._backdrop_keys and (self.bytes > limit or key not in self._mod_keys)
+            )
+            self._evict(oldest)
 
     def _close(self) -> None:
         self._timer.stop()
@@ -255,8 +333,11 @@ class ImageStore(QObject):
         self.requests.clear()
         self.cache.clear()
         self._backdrop_keys.clear()
+        self._mod_keys.clear()
+        self._visible_mod_clients.clear()
         self.failed.clear()
         self.bytes = 0
+        self.mod_bytes = 0
         for lane in (self._fetch_runner, self._decode_runner):
             if lane is not None:
                 lane.close(wait=False)
@@ -288,10 +369,12 @@ class ContentImages(QObject):
 
     ready = pyqtSignal(str)
 
-    def __init__(self, runner: ServiceRunner, parent: QObject | None = None, *, priority: int = 0):
+    def __init__(self, runner: ServiceRunner, parent: QObject | None = None, *,
+                 priority: int = 0, mod_artwork: bool = False):
         super().__init__(parent)
         self.runner = runner
         self.priority = priority
+        self._mod_artwork = mod_artwork
         store = getattr(runner, '_image_store', None)
         if store is None:
             store = runner._image_store = ImageStore(runner)
@@ -321,12 +404,14 @@ class ContentImages(QObject):
 
     def set_visible(self, visible: bool) -> None:
         self._visible = visible
+        self._store.set_visible(self, visible)
         if visible:
             deferred, self._deferred = self._deferred, set()
             for key in deferred:
                 self.ready.emit(key)
-        else:
-            self._store.suspend(self)
+
+    def discard(self, keys: Iterable[str]) -> None:
+        self._store.discard(self, keys)
 
     def has_failed(self, key: str) -> bool:
         return self._store.failed.get(key, 0) > monotonic()
@@ -349,7 +434,7 @@ class ContentImages(QObject):
         if self.priority:
             self._store.retain_backdrop(key)
         if cached is not None:
-            self._cache.move_to_end(key)
+            self._store.touch(key, self)
             return cached
         if self._visible and key not in self._pending and not self.has_failed(key):
             self._store.request(self, key, source, limit, blur)

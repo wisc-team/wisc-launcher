@@ -31,6 +31,11 @@ from wisc.core.paths import ASSETS_DIR, RESOURCE_ROOT
 DEFAULT_STEVE_PATH = ASSETS_DIR / "skins" / "default_steve.png"
 DEFAULT_ALEX_PATH = ASSETS_DIR / "skins" / "default_alex.png"
 
+PREVIEW_WIDTH = 300
+PREVIEW_HEIGHT = 400
+PREVIEW_SCALE = 9.8
+PREVIEW_Y_OFFSET = 8.0
+
 AUTHLIB_INJECTOR_URL = (
     "https://github.com/yushijinhun/authlib-injector/releases/download/"
     "v1.2.8/authlib-injector-1.2.8.jar"
@@ -666,6 +671,12 @@ class SkinRenderer:
 
     def __init__(self, skin: Image.Image, model: str = "classic", pose: str = "standing", cape: Image.Image | None = None):
         self.rig_faces, self.rig_pivots, self.rig_poses = _prepare_skin_rig(skin, model, pose, cape)
+        # Hash the small, normalized face textures, including any cape, used by both renderers.
+        digest = hashlib.sha256()
+        for _points, _normal, texture, side, overlay, part in self.rig_faces:
+            digest.update(f"{part}/{side}/{int(overlay)}/".encode("ascii"))
+            digest.update(texture.tobytes())
+        self.preview_key = (model.lower(), pose, digest.digest())
         self.rest_pose: SkinPose = {name: (*pivot, *self.rig_poses[name]) for name, pivot in self.rig_pivots.items()}
         self.faces = _bake_skin_faces(self.rig_faces, self.rest_pose)
         self._shaded = OrderedDict()
@@ -697,7 +708,7 @@ class SkinRenderer:
         yaw_rad, pitch_rad = math.radians(yaw_deg), math.radians(pitch_deg)
         cy, sy = math.cos(yaw_rad), math.sin(yaw_rad)
         cp, sp = math.cos(pitch_rad), math.sin(pitch_rad)
-        cx, cy_scr = width / 2.0, height / 2.0 + 8.0
+        cx, cy_scr = width / 2.0, height / 2.0 + PREVIEW_Y_OFFSET
         light_length = math.sqrt(0.35**2 + 0.75**2 + 0.55**2)
         lx, ly, lz = 0.35 / light_length, 0.75 / light_length, 0.55 / light_length
 

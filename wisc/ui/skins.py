@@ -2,17 +2,18 @@
 
 from dataclasses import dataclass
 import json
-from pathlib import Path
 from typing import Any, Callable
 
 from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
-    QButtonGroup, QFileDialog, QFrame, QHBoxLayout, QLabel,
+    QButtonGroup, QFrame, QHBoxLayout, QLabel,
     QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from wisc.core.storage import load_settings
+from wisc.services.skins import SkinRenderer
+from wisc.ui import performance
 from wisc.ui import theme as theme
 from wisc.ui.components import ElidedLabel, GlassButton, GlassPanel, PageHeader, enable_smooth_scroll, text_label
 from wisc.ui.icons import bind_button_icon
@@ -25,7 +26,7 @@ from wisc.ui.theme import MUTED, ui_font
 class _SkinState:
     account: dict[str, Any]
     choice: dict[str, str]
-    renderer: Any
+    renderer: SkinRenderer | None
     status: str
     warning: str = ""
     avatar: bytes = b""
@@ -44,6 +45,7 @@ def _require_account(expected: dict[str, Any]) -> dict[str, Any]:
     return account
 
 
+@performance.timed("skins.load_state")
 def _load_skin_state(expected: dict[str, Any] | None = None) -> _SkinState:
     # Import only when opening Skins: Home/Library do not initialize game storage.
     from PIL import Image
@@ -51,46 +53,32 @@ def _load_skin_state(expected: dict[str, Any] | None = None) -> _SkinState:
     from wisc.services import skins
 
     account = _require_account(expected) if expected is not None else get_active_account()
-    offline = account.get("type") == "offline"
-    choice = (skins.load_offline_cosmetics(str(account["id"])) if offline
-              else skins.load_active_skin_choice())
+    if account.get("type") == "offline":
+        return _SkinState(account, {}, None, "Offline account")
+    choice = skins.load_active_skin_choice()
     model = choice.get("model", "classic")
-    source = choice.get("custom_path", "") if offline else ""
-    if not offline:
-        cache = skins.get_skins_dir() / f"ely_{account.get('username', '').lower()}.png"
-        source = str(cache)
-        try:
-            metadata = json.loads(cache.with_suffix(".json").read_text(encoding="utf-8"))
-            model = "slim" if metadata.get("model") == "slim" else "classic"
-        except (OSError, ValueError, AttributeError):
-            pass
+    source = skins.get_skins_dir() / f"ely_{account.get('username', '').lower()}.png"
+    try:
+        metadata = json.loads(source.with_suffix(".json").read_text(encoding="utf-8"))
+        model = "slim" if metadata.get("model") == "slim" else "classic"
+    except (OSError, ValueError, AttributeError):
+        pass
 
     skin = skins.get_default_skin(model)
     status = "Default Alex" if model == "slim" else "Default Steve"
     warning = ""
-    if source and Path(source).is_file():
+    if source.is_file():
         try:
             with Image.open(source) as image:
                 if image.size not in ((64, 64), (64, 32)):
                     raise ValueError("Unsupported Minecraft skin dimensions.")
                 skin = skins.ensure_64x64(image)
-            status = "Local skin" if offline else "Ely.by skin"
+            status = "Ely.by skin"
         except (OSError, ValueError):
-            warning = ("The saved skin could not be opened." if offline else
-                       "The cached skin could not be opened. Refresh to try again.")
-    elif offline and choice.get("skin_type") == "custom":
-        warning = "The saved skin is missing."
-
-    cape = None
-    if offline and choice.get("cape_path"):
-        try:
-            with Image.open(choice["cape_path"]) as image:
-                cape = image.convert("RGBA")
-        except (OSError, ValueError):
-            warning = "The saved cape could not be opened."
+            warning = "The cached skin could not be opened. Refresh to try again."
 
     return _SkinState(
-        account, choice, skins.SkinRenderer(skin, model, "standing", cape=cape), status,
+        account, choice, skins.SkinRenderer(skin, model, "standing"), status,
         warning, skins.render_head_avatar_bytes(skin, scale=6),
     )
 
@@ -181,12 +169,14 @@ class SkinsPage(QWidget):
     progress_changed = pyqtSignal(str, bool)
     accounts_requested = pyqtSignal()
 
-    def __init__(self, runner: ServiceRunner, colors: dict[str, str], parent: QWidget | None = None):
+    def __init__(self, runner: ServiceRunner, colors: dict[str, str], parent: QWidget | None = None,
+                 *, settings: dict[str, object] | None = None):
         super().__init__(parent)
         self._runner = runner
         self._task = LatestServiceTask(runner)
         self._colors = colors
         self._state: _SkinState | None = None
+        self._locked_view: QWidget | None = None
         self._busy = False
         self._synced_account: tuple | None = None
         self._notice = QTimer(self)
@@ -230,8 +220,8 @@ class SkinsPage(QWidget):
         preview_header.addWidget(text_label("Drag to rotate", theme.FONT_DETAIL, muted=True))
         preview_layout.addLayout(preview_header)
 
-        self.preview = SkinPreview(runner)
-        self.apply_settings(load_settings())
+        self.preview = SkinPreview(runner, scroll_area=self.scroll)
+        self.apply_settings(settings if settings is not None else load_settings())
         self.preview.setMinimumHeight(350)
         self.preview.render_failed.connect(self._error_message)
         self.preview.rotated.connect(lambda: self._select_view("3d"))
@@ -315,56 +305,6 @@ class SkinsPage(QWidget):
         self.refresh.clicked.connect(self._refresh)
         details_layout.addWidget(self.refresh)
 
-        self._offline_panel = QWidget()
-        offline_layout = QVBoxLayout(self._offline_panel)
-        offline_layout.setContentsMargins(0, 0, 0, 0)
-        offline_layout.setSpacing(10)
-
-        model_row = QHBoxLayout()
-        model_row.setSpacing(8)
-        self._classic_btn = GlassButton("Classic (Steve)")
-        self._classic_btn.setCheckable(True)
-        self._classic_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        self._classic_btn.clicked.connect(lambda: self._set_offline_model("classic"))
-        self._slim_btn = GlassButton("Slim (Alex)")
-        self._slim_btn.setCheckable(True)
-        self._slim_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        self._slim_btn.clicked.connect(lambda: self._set_offline_model("slim"))
-        model_row.addWidget(self._classic_btn, 1)
-        model_row.addWidget(self._slim_btn, 1)
-        offline_layout.addLayout(model_row)
-
-        skin_row = QHBoxLayout()
-        skin_row.setSpacing(8)
-        self._upload_skin_btn = GlassButton("Upload Skin", accented=True)
-        self._upload_skin_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
-        bind_button_icon(self._upload_skin_btn, "folder", size=theme.ICON_BTN)
-        self._upload_skin_btn.clicked.connect(lambda: self._pick_offline_cosmetic("skin"))
-        self._clear_skin_btn = GlassButton("Reset Skin")
-        self._clear_skin_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
-        bind_button_icon(self._clear_skin_btn, "rotate-ccw", size=theme.ICON_BTN)
-        self._clear_skin_btn.clicked.connect(lambda: self._clear_offline_cosmetic("skin"))
-        skin_row.addWidget(self._upload_skin_btn, 1)
-        skin_row.addWidget(self._clear_skin_btn)
-        offline_layout.addLayout(skin_row)
-
-        cape_row = QHBoxLayout()
-        cape_row.setSpacing(8)
-        self._upload_cape_btn = GlassButton("Upload Cape")
-        self._upload_cape_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
-        bind_button_icon(self._upload_cape_btn, "image", size=theme.ICON_BTN)
-        self._upload_cape_btn.clicked.connect(lambda: self._pick_offline_cosmetic("cape"))
-        self._clear_cape_btn = GlassButton("Clear Cape")
-        self._clear_cape_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
-        bind_button_icon(self._clear_cape_btn, "trash", size=theme.ICON_BTN)
-        self._clear_cape_btn.clicked.connect(lambda: self._clear_offline_cosmetic("cape"))
-        cape_row.addWidget(self._upload_cape_btn, 1)
-        cape_row.addWidget(self._clear_cape_btn)
-        offline_layout.addLayout(cape_row)
-
-        self._offline_panel.hide()
-        details_layout.addWidget(self._offline_panel)
-
         self.message = text_label("", theme.FONT_DETAIL, muted=True)
         self.message.setWordWrap(True)
         self.message.setMinimumHeight(34)
@@ -387,8 +327,16 @@ class SkinsPage(QWidget):
         scroll_layout.addStretch(1)
         self.scroll.setWidget(scroll_content)
 
-        self._locked_view = QWidget()
-        locked_root = QVBoxLayout(self._locked_view)
+        self._body_stack = QStackedWidget()
+        self._body_stack.addWidget(self.scroll)
+        page_layout.addWidget(self._body_stack, 1)
+        self._set_busy(False)
+
+    def _ensure_locked_view(self) -> QWidget:
+        if self._locked_view is not None:
+            return self._locked_view
+        locked_view = QWidget()
+        locked_root = QVBoxLayout(locked_view)
         locked_root.setContentsMargins(0, 0, 0, 0)
         locked_root.setSpacing(0)
         locked_root.addStretch(1)
@@ -403,23 +351,23 @@ class SkinsPage(QWidget):
         locked_layout.setContentsMargins(36, 36, 36, 34)
         locked_layout.setSpacing(14)
 
-        self._locked_badge = _LockedBadgeIcon(colors["btn_primary"], locked_card)
+        self._locked_badge = _LockedBadgeIcon(self._colors["btn_primary"], locked_card)
         locked_layout.addWidget(self._locked_badge, 0, Qt.AlignmentFlag.AlignHCenter)
         locked_layout.addSpacing(4)
 
-        self._locked_heading = text_label("Skins are locked", theme.FONT_DIALOG_TITLE, bold=True)
-        self._locked_heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        locked_layout.addWidget(self._locked_heading)
+        heading = text_label("Skins are locked", theme.FONT_DIALOG_TITLE, bold=True)
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        locked_layout.addWidget(heading)
 
-        self._locked_description = text_label(
+        description = text_label(
             "Character customization is unavailable for offline accounts. "
             "Sign in with an Ely.by account to view and manage your skin.",
             theme.FONT_BODY,
             muted=True,
         )
-        self._locked_description.setWordWrap(True)
-        self._locked_description.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        locked_layout.addWidget(self._locked_description)
+        description.setWordWrap(True)
+        description.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        locked_layout.addWidget(description)
 
         locked_layout.addSpacing(10)
 
@@ -440,18 +388,16 @@ class SkinsPage(QWidget):
         locked_root.addLayout(locked_row)
         locked_root.addStretch(1)
 
-        self._body_stack = QStackedWidget()
-        self._body_stack.addWidget(self.scroll)
-        self._body_stack.addWidget(self._locked_view)
-        page_layout.addWidget(self._body_stack, 1)
-
-        self.apply_theme(colors)
-        self._set_busy(False)
+        self._locked_view = locked_view
+        self._body_stack.addWidget(locked_view)
+        return locked_view
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._colors = colors
-        self._locked_badge.set_accent(colors["btn_primary"])
-        for button in (*self._view_buttons.values(), self.manage, self.refresh, self._accounts_btn):
+        if self._locked_view is not None:
+            self._locked_badge.set_accent(colors["btn_primary"])
+            self._accounts_btn.update()
+        for button in (*self._view_buttons.values(), self.manage, self.refresh):
             button.update()
         if self._state is not None:
             self._update_status_indicator(self._state)
@@ -477,13 +423,6 @@ class SkinsPage(QWidget):
             button.setEnabled(self._state is not None)
         self.refresh.setEnabled(not busy)
         self.manage.setEnabled(not busy and self._state is not None and not self._state.offline)
-        for btn in (
-            self._classic_btn, self._slim_btn,
-            self._upload_skin_btn, self._clear_skin_btn,
-            self._upload_cape_btn, self._clear_cape_btn,
-        ):
-            btn.setEnabled(False)
-        self._offline_panel.setEnabled(False)
         if not busy:
             self.progress_changed.emit("", False)
 
@@ -536,11 +475,15 @@ class SkinsPage(QWidget):
         self.status_dot.set_color(self._colors["btn_primary"] if active else MUTED)
 
     def _display(self, state: _SkinState) -> None:
+        previous_renderer = self._state.renderer if self._state is not None else None
         self._state = state
         if state.offline:
-            self.preview.suspend()
-            self._body_stack.setCurrentWidget(self._locked_view)
+            self.preview.set_renderer(None)
+            self._body_stack.setCurrentWidget(self._ensure_locked_view())
             return
+        if (previous_renderer is not None and state.renderer is not None
+                and state.renderer.preview_key == previous_renderer.preview_key):
+            state.renderer = previous_renderer
 
         self._body_stack.setCurrentWidget(self.scroll)
         self.player.setText(str(state.account.get("username", "Player")))
@@ -555,18 +498,8 @@ class SkinsPage(QWidget):
         self.skin_hint.setText("Change your skin on Ely.by, then refresh here.")
         self.manage.setVisible(True)
         self.refresh.setVisible(True)
-        self._offline_panel.setVisible(False)
         self.manage.setToolTip("Open the Ely.by skin manager")
         self.preview.set_renderer(state.renderer)
-
-    def _set_offline_model(self, model: str) -> None:
-        return
-
-    def _pick_offline_cosmetic(self, kind: str) -> None:
-        return
-
-    def _clear_offline_cosmetic(self, kind: str) -> None:
-        return
 
     def _sync(self, force: bool) -> None:
         state = self._state
@@ -589,10 +522,6 @@ class SkinsPage(QWidget):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._run(_load_skin_state, "Loading skin\u2026", sync_after=True)
-
-    def hideEvent(self, event) -> None:
-        self.preview.suspend()
-        super().hideEvent(event)
 
     def shutdown(self) -> None:
         self._task.close()

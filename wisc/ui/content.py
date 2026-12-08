@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections import OrderedDict
-from math import ceil, hypot
+from math import ceil, hypot, isqrt
 from pathlib import Path
 import sys
 from time import monotonic
@@ -35,7 +35,7 @@ from wisc.ui.components import (
     reduced_motion, reveal_wave_sample, reveal_wave_window, text_label,
 )
 from wisc.ui.content_text import ContentTextRenderer, TEXT_FLAGS
-from wisc.ui.images import ContentImages
+from wisc.ui.images import ContentImages, ImageStore, blur_image
 from wisc.ui.theme import GLASS_OPACITY, MUTED, TEXT, ui_font
 
 
@@ -354,14 +354,14 @@ class ContentCardDelegate(ContentItemDelegate):
     CARD_HEIGHT = 248
     GAP = 12
     BANNER_HEIGHT = 96
-    BLUR_RADIUS = 28
+    BANNER_LIMIT = 448
 
     def __init__(self, view: "ContentList", images: ContentImages):
         super().__init__(view, images)
-        self._banner_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
+        self._icon_backdrops: OrderedDict[int, QPixmap] = OrderedDict()
 
-    def clear_banners(self) -> None:
-        self._banner_cache.clear()
+    def clear_icon_backdrops(self) -> None:
+        self._icon_backdrops.clear()
 
     def sizeHint(self, option, index) -> QSize:
         grid_w = self.view.gridSize().width()
@@ -387,17 +387,53 @@ class ContentCardDelegate(ContentItemDelegate):
             right -= width + 6
         return list(reversed(result))
 
-    def _composed_banner(self, key: str, source_img: QPixmap, width: int, height: int, dpr: float) -> QPixmap:
-        cache_key = (key, width, height, dpr, theme.CORNER_SCALE)
-        cached = self._banner_cache.get(cache_key)
-        if cached is not None:
-            self._banner_cache.move_to_end(cache_key)
+    def _icon_backdrop(self, icon: QPixmap) -> QPixmap:
+        key = icon.cacheKey()
+        if (cached := self._icon_backdrops.get(key)) is not None:
+            self._icon_backdrops.move_to_end(key)
             return cached
-        pixmap = QPixmap(max(1, ceil(width * dpr)), max(1, ceil(height * dpr)))
-        pixmap.setDevicePixelRatio(dpr)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        p = QPainter(pixmap)
-        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        reduced = icon.toImage().scaled(24, 24, Qt.AspectRatioMode.KeepAspectRatio,
+                                        Qt.TransformationMode.SmoothTransformation)
+        backdrop = QPixmap.fromImage(blur_image(reduced, 2.5))
+        self._icon_backdrops[key] = backdrop
+        if len(self._icon_backdrops) > 32:
+            self._icon_backdrops.popitem(last=False)
+        return backdrop
+
+    def _banner_limit(self) -> int:
+        grid = self.view.gridSize()
+        if grid.isEmpty():
+            return self.BANNER_LIMIT
+        size = self.view.viewport().size()
+        columns = max(1, size.width() // grid.width())
+        rows = ceil(size.height() / grid.height()) + 1  # Include partly visible rows.
+        cards = columns * rows
+        # Leave room for icons and recently scrolled artwork within the shared Mods cache.
+        side = isqrt(ImageStore.MOD_BYTES // (6 * cards))
+        return max(32, min(self.BANNER_LIMIT, side // 32 * 32))
+
+    def _paint_banner(self, painter: QPainter, card_rect: QRectF, item: ContentItem, index: QModelIndex,
+                      icon: QPixmap | None, icon_opacity: float) -> None:
+        image = None
+        opacity = icon_opacity
+        if item.banner and item.banner != item.icon:
+            limit = self._banner_limit()
+            key = self.images.key(item.banner, limit)
+            if not self.images.has_failed(key):
+                image = self.images.get(item.banner, limit)
+                if image is None:
+                    self.view.watch_image(key, index)
+                    return
+                opacity = self.view.image_opacity(key)
+        if image is None:
+            if not item.icon or icon is None or icon is self.images.fallback or icon.isNull():
+                return
+            image = self._icon_backdrop(icon)
+        width, height = max(1, int(card_rect.width()) - 2), self.BANNER_HEIGHT
+        painter.save()
+        painter.translate(int(card_rect.left()) + 1, int(card_rect.top()) + 1)
+        painter.setOpacity(painter.opacity() * opacity)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         radius = max(1.0, float(theme.scaled_radius(theme.RADIUS_CARD)) - 1.0)
         rect = QRectF(0.0, 0.0, float(width), float(height))
         clip = QPainterPath()
@@ -408,52 +444,12 @@ class ContentCardDelegate(ContentItemDelegate):
         clip.quadTo(float(width), 0.0, float(width), radius)
         clip.lineTo(float(width), float(height))
         clip.closeSubpath()
-        p.setClipPath(clip)
-        draw_cover(p, source_img, rect)
+        painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
+        draw_cover(painter, image, rect)
         fade = QLinearGradient(0.0, height * 0.42, 0.0, float(height))
         fade.setColorAt(0.0, QColor(0, 0, 0, 0))
         fade.setColorAt(1.0, theme.with_alpha(theme.SURFACE, 185))
-        p.fillRect(rect, fade)
-        p.end()
-        self._banner_cache[cache_key] = pixmap
-        while len(self._banner_cache) > 36:
-            self._banner_cache.popitem(last=False)
-        return pixmap
-
-    def _paint_banner(self, painter: QPainter, card_rect: QRectF, item: ContentItem, index: QModelIndex) -> None:
-        """Paint the top banner (or blurred mod icon fallback) strictly inside the card border."""
-        dpr = painter.device().devicePixelRatioF()
-        inner_w = max(1, int(card_rect.width()) - 2)
-        banner_h = self.BANNER_HEIGHT
-        limit = (
-            max(256, ceil(inner_w * dpr / 64) * 64),
-            max(128, ceil(banner_h * dpr / 32) * 32),
-        )
-        source: str | bytes | None = None
-        blur: bool | int = False
-        if item.banner:
-            banner_key = self.images.key(item.banner, limit)
-            if not self.images.has_failed(banner_key):
-                source = item.banner
-        if source is None and item.icon:
-            blur = self.BLUR_RADIUS
-            icon_banner_key = self.images.key(item.icon, limit, blur=blur)
-            if not self.images.has_failed(icon_banner_key):
-                source = item.icon
-        if source is None:
-            return
-        key = self.images.key(source, limit, blur=blur)
-        banner_img = self.images.get(source, limit, blur=blur)
-        if banner_img is None:
-            if self.images.is_pending(key):
-                self.view.watch_image(key, index)
-            return
-        composed = self._composed_banner(key, banner_img, inner_w, banner_h, dpr)
-        fade_alpha = self.view.image_opacity(key)
-        painter.save()
-        if fade_alpha < 1.0:
-            painter.setOpacity(painter.opacity() * fade_alpha)
-        painter.drawPixmap(QPoint(int(card_rect.left()) + 1, int(card_rect.top()) + 1), composed)
+        painter.fillRect(rect, fade)
         painter.restore()
 
     def _paint_wrapped_description(self, painter: QPainter, rect: QRect, text: str) -> None:
@@ -507,11 +503,12 @@ class ContentCardDelegate(ContentItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
                     opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=card_rect)
-        self._paint_banner(painter, card_rect, item, index)
+        icon_size = 38
+        image, icon_fade = self._resolve_icon(item.icon, icon_size, painter, index)
+        self._paint_banner(painter, card_rect, item, index, image, icon_fade)
         pad_x = 14
         content_left = int(card_rect.left()) + pad_x
         content_right = int(card_rect.right()) - pad_x
-        icon_size = 38
         top_y = int(card_rect.top()) + self.BANNER_HEIGHT + 10
         icon_rect = QRect(content_left, top_y, icon_size, icon_size)
         text_left = icon_rect.right() + 10
@@ -519,7 +516,6 @@ class ContentCardDelegate(ContentItemDelegate):
         self._paint_text_line(painter, QRect(text_left, top_y, text_w, 20), item.title, self.title_font, TEXT)
         self._paint_text_line(painter, QRect(text_left, top_y + 20, text_w, 18), item.details, self.detail_font, MUTED)
         desc_top = top_y + icon_size + 8
-        image, icon_fade = self._resolve_icon(item.icon, icon_size, painter, index)
         self._paint_icon(painter, icon_rect, image, icon_fade)
         actions = self.action_rects(option.rect, item)
         actions_top = actions[0][1].top() if actions else int(card_rect.bottom()) - 44
@@ -536,7 +532,7 @@ class ContentList(QListView):
     item_opened = pyqtSignal(object)
     action_requested = pyqtSignal(object, str)
 
-    def __init__(self, images: ContentImages, parent: QWidget | None = None):
+    def __init__(self, images: ContentImages, parent: QWidget | None = None, *, manage_images: bool = False):
         super().__init__(parent)
         self.setObjectName("contentList")
         self.setFrameShape(QListView.Shape.NoFrame)
@@ -554,7 +550,8 @@ class ContentList(QListView):
         attach_bottom_fade(self)
         self.source = ContentListModel(self)
         self._pending_icon_rows: dict[str, set[QPersistentModelIndex]] = {}
-        self.source.modelReset.connect(self._pending_icon_rows.clear)
+        self._image_prune_timer: QTimer | None = None
+        self.source.modelReset.connect(self._reset_watched_images)
         self.proxy = ContentFilterModel(self)
         self.proxy.setSourceModel(self.source)
         self.setModel(self.proxy)
@@ -578,11 +575,19 @@ class ContentList(QListView):
         self._image_fade_timer.setInterval(16)
         self._image_fade_timer.timeout.connect(self._step_image_fades)
         images.ready.connect(self._image_ready)
+        if manage_images:
+            self._image_prune_timer = QTimer(self)
+            self._image_prune_timer.setSingleShot(True)
+            self._image_prune_timer.timeout.connect(self._prune_offscreen_images)
+            self.verticalScrollBar().valueChanged.connect(self._queue_image_prune)
 
     def set_layout_mode(self, mode: str) -> None:
         mode = "cards" if mode == "cards" else "tiles"
         if mode == self._layout_mode:
             return
+        self._reset_watched_images()
+        if self._card_delegate is not None:
+            self._card_delegate.clear_icon_backdrops()
         self._layout_mode = mode
         if mode == "cards":
             if self._card_delegate is None:
@@ -624,6 +629,7 @@ class ContentList(QListView):
         super().resizeEvent(event)
         if self._layout_mode == "cards":
             self._resize_cards()
+        self._queue_image_prune()
 
     def updateGeometries(self) -> None:
         super().updateGeometries()
@@ -704,12 +710,43 @@ class ContentList(QListView):
     def watch_icon(self, key: str, index: QModelIndex) -> None:
         self.watch_image(key, index)
 
+    def _queue_image_prune(self) -> None:
+        if self._image_prune_timer is not None and self._pending_icon_rows:
+            self._image_prune_timer.start(0)
+
+    def _prune_offscreen_images(self) -> None:
+        viewport = self.viewport().rect().adjusted(0, -16, 0, 16)
+        abandoned = []
+        for key, rows in self._pending_icon_rows.items():
+            rows.intersection_update(
+                index for index in tuple(rows)
+                if index.isValid() and viewport.intersects(self.visualRect(QModelIndex(index)))
+            )
+            if not rows:
+                abandoned.append(key)
+        for key in abandoned:
+            del self._pending_icon_rows[key]
+        self.delegate.images.discard(abandoned)
+
+    def _reset_watched_images(self) -> None:
+        if self._image_prune_timer is not None:
+            self.delegate.images.discard(self._pending_icon_rows)
+        self._pending_icon_rows.clear()
+
+    def showEvent(self, event) -> None:
+        if self._image_prune_timer is not None:
+            self.delegate.images.set_visible(True)
+        super().showEvent(event)
+
     def hideEvent(self, event) -> None:
+        if self._image_prune_timer is not None:
+            self._image_prune_timer.stop()
+            self.delegate.images.set_visible(False)
         self._pending_icon_rows.clear()
         self._image_fade_starts.clear()
         self._image_fade_timer.stop()
         if self._card_delegate is not None:
-            self._card_delegate.clear_banners()
+            self._card_delegate.clear_icon_backdrops()
         self._wave_anim.stop()
         self._wave_progress = 1.0
         super().hideEvent(event)
@@ -731,6 +768,7 @@ class ContentList(QListView):
 
     def set_filter(self, query: str, state: str = "all") -> None:
         self.proxy.set_filter(query, state)
+        self._queue_image_prune()
 
     def _action_at(self, point: QPoint) -> tuple[ContentItem | None, str]:
         index = self.indexAt(point)

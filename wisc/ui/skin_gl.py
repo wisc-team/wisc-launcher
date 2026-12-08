@@ -1,32 +1,20 @@
-"""Offscreen OpenGL renderer for the Skins preview helper process."""
+"""Offscreen OpenGL scene for the Skins preview rendered via GLRenderService."""
 
 from __future__ import annotations
 
 import array
-import atexit
+from dataclasses import dataclass
 import math
 
 from PIL import Image
-from PyQt6.QtGui import QGuiApplication, QImage, QMatrix4x4, QOffscreenSurface, QOpenGLContext, QSurfaceFormat
-from PyQt6.QtOpenGL import (
-    QOpenGLBuffer,
-    QOpenGLFramebufferObject,
-    QOpenGLFramebufferObjectFormat,
-    QOpenGLFunctions_2_0,
-    QOpenGLShader,
-    QOpenGLShaderProgram,
-    QOpenGLTexture,
-    QOpenGLVersionFunctionsFactory,
-    QOpenGLVersionProfile,
-)
+from PyQt6.QtGui import QImage, QMatrix4x4
+from PyQt6.QtOpenGL import QOpenGLBuffer, QOpenGLTexture
 
-PREVIEW_WIDTH = 300
-PREVIEW_HEIGHT = 400
-PREVIEW_SCALE = 9.8
-PREVIEW_Y_OFFSET = 8.0
+from wisc.services.skins import PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET
+from wisc.ui.gl_service import GLRenderContext, GLScene
+
 FRAME_WIDTH = PREVIEW_WIDTH * 3 // 2
 FRAME_HEIGHT = PREVIEW_HEIGHT * 3 // 2
-FRAME_FORMAT = QImage.Format.Format_ARGB32_Premultiplied
 
 _GL_TRIANGLES = 0x0004
 _GL_COLOR_BUFFER_BIT = 0x4000
@@ -37,11 +25,13 @@ _GL_ONE = 1
 _GL_ONE_MINUS_SRC_ALPHA = 0x0303
 _GL_CULL_FACE = 0x0B44
 
-_FBO_SCALE = PREVIEW_SCALE * 1.5
 _NDC_Y_OFFSET = -2.0 * PREVIEW_Y_OFFSET / PREVIEW_HEIGHT
 
 PART_NAMES = ("head", "torso", "right_arm", "left_arm", "right_leg", "left_leg", "cape")
 _PART_INDEX = {name: idx for idx, name in enumerate(PART_NAMES)}
+
+_SKIN_PROG_KEY = "skin_mesh_v1"
+_SHADOW_PROG_KEY = "skin_shadow_v1"
 
 _VERTEX_SHADER = """
 attribute vec3 a_pos;
@@ -119,6 +109,18 @@ void main() {
     gl_FragColor = vec4(0.0, 0.0, 0.0, alpha);
 }
 """
+
+
+@dataclass(frozen=True)
+class SkinRenderPayload:
+    """Frame parameters submitted to SkinGLScene."""
+
+    yaw: float
+    pitch: float
+    faces: list | None
+    part_poses: dict[str, tuple[float, float, float, float, float, float]] | None = None
+    width: int = FRAME_WIDTH
+    height: int = FRAME_HEIGHT
 
 
 def _pack_skin_atlas(faces: list) -> tuple[QImage, bytes, int, int]:
@@ -200,289 +202,178 @@ def _build_part_matrices(part_poses: dict[str, tuple[float, float, float, float,
     return matrices
 
 
-class _OffscreenGLRenderer:
-    """Keep the context, surface, shaders, and uploaded mesh in one process."""
+class SkinGLScene(GLScene):
+    """Per-widget Minecraft skin mesh and texture state inside the shared GL context."""
 
     def __init__(self) -> None:
-        self._surface: QOffscreenSurface | None = None
-        self._context: QOpenGLContext | None = None
-        self._fbo: QOpenGLFramebufferObject | None = None
-        self._gl: QOpenGLFunctions_2_0 | None = None
-        self._program: QOpenGLShaderProgram | None = None
-        self._shadow_program: QOpenGLShaderProgram | None = None
         self._vbo: QOpenGLBuffer | None = None
         self._shadow_vbo: QOpenGLBuffer | None = None
         self._texture: QOpenGLTexture | None = None
         self._base_count = 0
         self._overlay_count = 0
 
-    def initialize(self) -> bool:
-        fmt = QSurfaceFormat()
-        fmt.setAlphaBufferSize(8)
-        fmt.setDepthBufferSize(24)
+    def _ensure_shadow_vbo(self) -> QOpenGLBuffer | None:
+        if self._shadow_vbo is not None:
+            return self._shadow_vbo
+        sw = 84.0 / PREVIEW_WIDTH
+        sh = 20.0 / PREVIEW_HEIGHT
+        sy = (2.0 * PREVIEW_SCALE) / PREVIEW_HEIGHT
+        cy_shadow = _NDC_Y_OFFSET - 16.0 * sy
+        shadow_quad = array.array(
+            "f",
+            [
+                -sw, cy_shadow - sh, 0.0, 0.0,
+                sw, cy_shadow - sh, 1.0, 0.0,
+                sw, cy_shadow + sh, 1.0, 1.0,
+                -sw, cy_shadow - sh, 0.0, 0.0,
+                sw, cy_shadow + sh, 1.0, 1.0,
+                -sw, cy_shadow + sh, 0.0, 1.0,
+            ],
+        ).tobytes()
+        svbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+        if svbo.create() and svbo.bind():
+            svbo.allocate(shadow_quad, len(shadow_quad))
+            svbo.release()
+            self._shadow_vbo = svbo
+        return self._shadow_vbo
 
-        context = QOpenGLContext()
-        context.setFormat(fmt)
-        if not context.create():
+    def _set_mesh(self, atlas_img: QImage, vbytes: bytes, base_count: int, overlay_count: int) -> bool:
+        if atlas_img.isNull() or not vbytes:
             return False
-
-        surface = QOffscreenSurface()
-        surface.setFormat(context.format())
-        surface.create()
-        if not surface.isValid() or not context.makeCurrent(surface):
-            surface.destroy()
+        if self._texture is not None:
+            self._texture.destroy()
+            self._texture = None
+        tex = QOpenGLTexture(atlas_img, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
+        self._texture = tex
+        if not tex.isCreated():
             return False
-
-        self._surface = surface
-        self._context = context
-
-        profile = QOpenGLVersionProfile()
-        profile.setVersion(2, 0)
-        gl = QOpenGLVersionFunctionsFactory.get(profile, context)
-        if gl is None or not gl.initializeOpenGLFunctions():
-            self.cleanup()
+        tex.setMinificationFilter(QOpenGLTexture.Filter.Nearest)
+        tex.setMagnificationFilter(QOpenGLTexture.Filter.Nearest)
+        tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+        if self._vbo is None:
+            self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            if not self._vbo.create():
+                return False
+        if not self._vbo.bind():
             return False
-        self._gl = gl
-
-        fbo_fmt = QOpenGLFramebufferObjectFormat()
-        fbo_fmt.setAttachment(QOpenGLFramebufferObject.Attachment.Depth)
-        fbo = QOpenGLFramebufferObject(FRAME_WIDTH, FRAME_HEIGHT, fbo_fmt)
-        if not fbo.isValid():
-            self.cleanup()
-            return False
-        self._fbo = fbo
-
-        prog = QOpenGLShaderProgram()
-        if (
-            not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERTEX_SHADER)
-            or not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _FRAGMENT_SHADER)
-            or not prog.link()
-        ):
-            self.cleanup()
-            return False
-        self._program = prog
-
-        sprog = QOpenGLShaderProgram()
-        if (
-            sprog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _SHADOW_VERTEX_SHADER)
-            and sprog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _SHADOW_FRAGMENT_SHADER)
-            and sprog.link()
-        ):
-            self._shadow_program = sprog
-            sw = (84.0 * 1.5) / FRAME_WIDTH
-            sh = (20.0 * 1.5) / FRAME_HEIGHT
-            sy = (2.0 * _FBO_SCALE) / FRAME_HEIGHT
-            cy_shadow = _NDC_Y_OFFSET - 16.0 * sy
-            shadow_quad = array.array(
-                "f",
-                [
-                    -sw, cy_shadow - sh, 0.0, 0.0,
-                    sw, cy_shadow - sh, 1.0, 0.0,
-                    sw, cy_shadow + sh, 1.0, 1.0,
-                    -sw, cy_shadow - sh, 0.0, 0.0,
-                    sw, cy_shadow + sh, 1.0, 1.0,
-                    -sw, cy_shadow + sh, 0.0, 1.0,
-                ],
-            ).tobytes()
-            svbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
-            if svbo.create() and svbo.bind():
-                svbo.allocate(shadow_quad, len(shadow_quad))
-                svbo.release()
-                self._shadow_vbo = svbo
-
-        context.doneCurrent()
+        self._vbo.allocate(vbytes, len(vbytes))
+        self._vbo.release()
+        self._base_count = base_count
+        self._overlay_count = overlay_count
         return True
 
-    def set_mesh(self, atlas_img: QImage, vbytes: bytes, base_count: int, overlay_count: int) -> bool:
-        assert self._context is not None and self._surface is not None
-        if not self._context.makeCurrent(self._surface):
-            return False
+    def render(self, ctx: GLRenderContext, payload: SkinRenderPayload) -> QImage | None:
+        if payload.faces is not None:
+            if not self._set_mesh(*_pack_skin_atlas(payload.faces)):
+                return None
 
-        try:
-            if atlas_img.isNull() or not vbytes:
-                return False
-            if self._texture is not None:
-                self._texture.destroy()
-            tex = QOpenGLTexture(atlas_img, QOpenGLTexture.MipMapGeneration.DontGenerateMipMaps)
-            self._texture = tex
-            if not tex.isCreated():
-                return False
-            tex.setMinificationFilter(QOpenGLTexture.Filter.Nearest)
-            tex.setMagnificationFilter(QOpenGLTexture.Filter.Nearest)
-            tex.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
-            if self._vbo is None:
-                self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
-                if not self._vbo.create():
-                    return False
-            if not self._vbo.bind():
-                return False
-            self._vbo.allocate(vbytes, len(vbytes))
-            self._vbo.release()
-            self._base_count = base_count
-            self._overlay_count = overlay_count
-            return True
-        finally:
-            self._context.doneCurrent()
-
-    def render_image(
-        self,
-        yaw: float,
-        pitch: float,
-        part_poses: dict[str, tuple[float, float, float, float, float, float]] | None = None,
-    ) -> QImage | None:
-        assert self._context is not None and self._surface is not None
         if self._texture is None or self._vbo is None or (self._base_count + self._overlay_count) == 0:
             return None
-        if not self._context.makeCurrent(self._surface):
+
+        prog = ctx.get_program(_SKIN_PROG_KEY, _VERTEX_SHADER, _FRAGMENT_SHADER)
+        if prog is None:
+            return None
+
+        width = max(1, payload.width)
+        height = max(1, payload.height)
+        fbo = ctx.acquire_fbo(width, height, depth=True)
+        if fbo is None:
             return None
 
         try:
-            return self._draw_frame(yaw, pitch, part_poses)
+            gl = ctx.gl
+            if not fbo.bind():
+                return None
+            gl.glViewport(0, 0, width, height)
+            gl.glClearColor(0.0, 0.0, 0.0, 0.0)
+            gl.glDepthMask(True)
+            gl.glClear(_GL_COLOR_BUFFER_BIT | _GL_DEPTH_BUFFER_BIT)
+
+            sprog = ctx.get_program(_SHADOW_PROG_KEY, _SHADOW_VERTEX_SHADER, _SHADOW_FRAGMENT_SHADER)
+            svbo = self._ensure_shadow_vbo()
+            if sprog is not None and svbo is not None:
+                gl.glDisable(_GL_DEPTH_TEST)
+                gl.glEnable(_GL_BLEND)
+                gl.glBlendFunc(_GL_ONE, _GL_ONE_MINUS_SRC_ALPHA)
+                sprog.bind()
+                svbo.bind()
+                loc_pos = sprog.attributeLocation("a_pos")
+                loc_uv = sprog.attributeLocation("a_uv")
+                sprog.enableAttributeArray(loc_pos)
+                sprog.enableAttributeArray(loc_uv)
+                sprog.setAttributeBuffer(loc_pos, 0x1406, 0, 2, 16)
+                sprog.setAttributeBuffer(loc_uv, 0x1406, 8, 2, 16)
+                gl.glDrawArrays(_GL_TRIANGLES, 0, 6)
+                sprog.disableAttributeArray(loc_pos)
+                sprog.disableAttributeArray(loc_uv)
+                svbo.release()
+                sprog.release()
+
+            gl.glEnable(_GL_DEPTH_TEST)
+            gl.glDisable(_GL_CULL_FACE)
+
+            yaw_rad = math.radians(payload.yaw)
+            pitch_rad = math.radians(payload.pitch)
+            sx = (2.0 * PREVIEW_SCALE) / PREVIEW_WIDTH
+            sy = (2.0 * PREVIEW_SCALE) / PREVIEW_HEIGHT
+
+            if not prog.bind() or not self._vbo.bind():
+                prog.release()
+                return None
+            self._texture.bind(0)
+            prog.setUniformValue("u_tex", 0)
+            for idx, mat in enumerate(_build_part_matrices(payload.part_poses)):
+                prog.setUniformValue(f"u_part_mats[{idx}]", mat)
+            prog.setUniformValue("u_cy", math.cos(yaw_rad))
+            prog.setUniformValue("u_sy", math.sin(yaw_rad))
+            prog.setUniformValue("u_cp", math.cos(pitch_rad))
+            prog.setUniformValue("u_sp", math.sin(pitch_rad))
+            prog.setUniformValue("u_scale", sx, sy)
+            prog.setUniformValue("u_y_offset", _NDC_Y_OFFSET)
+
+            stride = 10 * 4
+            a_pos = prog.attributeLocation("a_pos")
+            a_norm = prog.attributeLocation("a_normal")
+            a_uv = prog.attributeLocation("a_uv")
+            a_shade = prog.attributeLocation("a_shade")
+            a_part = prog.attributeLocation("a_part")
+            for loc, offset, size in (
+                (a_pos, 0, 3),
+                (a_norm, 12, 3),
+                (a_uv, 24, 2),
+                (a_shade, 32, 1),
+                (a_part, 36, 1),
+            ):
+                prog.enableAttributeArray(loc)
+                prog.setAttributeBuffer(loc, 0x1406, offset, size, stride)
+
+            if self._base_count > 0:
+                gl.glDisable(_GL_BLEND)
+                gl.glDrawArrays(_GL_TRIANGLES, 0, self._base_count)
+
+            if self._overlay_count > 0:
+                gl.glEnable(_GL_BLEND)
+                gl.glBlendFunc(_GL_ONE, _GL_ONE_MINUS_SRC_ALPHA)
+                gl.glDrawArrays(_GL_TRIANGLES, self._base_count, self._overlay_count)
+
+            for loc in (a_pos, a_norm, a_uv, a_shade, a_part):
+                prog.disableAttributeArray(loc)
+            self._vbo.release()
+            self._texture.release()
+            prog.release()
+
+            return fbo.toImage()
         finally:
-            self._context.doneCurrent()
+            fbo.release()
+            ctx.release_fbo(fbo)
 
-    def _draw_frame(
-        self,
-        yaw: float,
-        pitch: float,
-        part_poses: dict[str, tuple[float, float, float, float, float, float]] | None = None,
-    ) -> QImage | None:
-        assert self._fbo is not None and self._gl is not None and self._program is not None
-        assert self._texture is not None and self._vbo is not None
-        gl = self._gl
-        if not self._fbo.bind():
-            return None
-        gl.glViewport(0, 0, FRAME_WIDTH, FRAME_HEIGHT)
-        gl.glClearColor(0.0, 0.0, 0.0, 0.0)
-        gl.glClear(_GL_COLOR_BUFFER_BIT | _GL_DEPTH_BUFFER_BIT)
-
-        if self._shadow_program is not None and self._shadow_vbo is not None:
-            gl.glDisable(_GL_DEPTH_TEST)
-            gl.glEnable(_GL_BLEND)
-            gl.glBlendFunc(_GL_ONE, _GL_ONE_MINUS_SRC_ALPHA)
-            self._shadow_program.bind()
-            self._shadow_vbo.bind()
-            loc_pos = self._shadow_program.attributeLocation("a_pos")
-            loc_uv = self._shadow_program.attributeLocation("a_uv")
-            self._shadow_program.enableAttributeArray(loc_pos)
-            self._shadow_program.enableAttributeArray(loc_uv)
-            self._shadow_program.setAttributeBuffer(loc_pos, 0x1406, 0, 2, 16)
-            self._shadow_program.setAttributeBuffer(loc_uv, 0x1406, 8, 2, 16)
-            gl.glDrawArrays(_GL_TRIANGLES, 0, 6)
-            self._shadow_program.disableAttributeArray(loc_pos)
-            self._shadow_program.disableAttributeArray(loc_uv)
-            self._shadow_vbo.release()
-            self._shadow_program.release()
-
-        gl.glEnable(_GL_DEPTH_TEST)
-        gl.glDisable(_GL_CULL_FACE)
-        gl.glDepthMask(True)
-
-        yaw_rad = math.radians(yaw)
-        pitch_rad = math.radians(pitch)
-        sx = (2.0 * _FBO_SCALE) / FRAME_WIDTH
-        sy = (2.0 * _FBO_SCALE) / FRAME_HEIGHT
-
-        prog = self._program
-        if not prog.bind() or not self._vbo.bind():
-            return None
-        self._texture.bind(0)
-        prog.setUniformValue("u_tex", 0)
-        for idx, mat in enumerate(_build_part_matrices(part_poses)):
-            prog.setUniformValue(f"u_part_mats[{idx}]", mat)
-        prog.setUniformValue("u_cy", math.cos(yaw_rad))
-        prog.setUniformValue("u_sy", math.sin(yaw_rad))
-        prog.setUniformValue("u_cp", math.cos(pitch_rad))
-        prog.setUniformValue("u_sp", math.sin(pitch_rad))
-        prog.setUniformValue("u_scale", sx, sy)
-        prog.setUniformValue("u_y_offset", _NDC_Y_OFFSET)
-
-        stride = 10 * 4
-        a_pos = prog.attributeLocation("a_pos")
-        a_norm = prog.attributeLocation("a_normal")
-        a_uv = prog.attributeLocation("a_uv")
-        a_shade = prog.attributeLocation("a_shade")
-        a_part = prog.attributeLocation("a_part")
-        for loc, offset, size in (
-            (a_pos, 0, 3),
-            (a_norm, 12, 3),
-            (a_uv, 24, 2),
-            (a_shade, 32, 1),
-            (a_part, 36, 1),
-        ):
-            prog.enableAttributeArray(loc)
-            prog.setAttributeBuffer(loc, 0x1406, offset, size, stride)
-
-        if self._base_count > 0:
-            gl.glDisable(_GL_BLEND)
-            gl.glDrawArrays(_GL_TRIANGLES, 0, self._base_count)
-
-        if self._overlay_count > 0:
-            gl.glEnable(_GL_BLEND)
-            gl.glBlendFunc(_GL_ONE, _GL_ONE_MINUS_SRC_ALPHA)
-            gl.glDrawArrays(_GL_TRIANGLES, self._base_count, self._overlay_count)
-
-        for loc in (a_pos, a_norm, a_uv, a_shade, a_part):
-            prog.disableAttributeArray(loc)
-        self._vbo.release()
-        self._texture.release()
-        prog.release()
-
-        image = self._fbo.toImage()
-        self._fbo.release()
-        return image
-
-    def cleanup(self) -> None:
-        if self._context is not None and self._surface is not None:
-            if self._context.makeCurrent(self._surface):
-                if self._texture is not None:
-                    self._texture.destroy()
-                    self._texture = None
-                if self._vbo is not None:
-                    self._vbo.destroy()
-                    self._vbo = None
-                if self._shadow_vbo is not None:
-                    self._shadow_vbo.destroy()
-                    self._shadow_vbo = None
-                self._fbo = None
-                self._program = None
-                self._shadow_program = None
-                self._context.doneCurrent()
-        if self._surface is not None:
-            self._surface.destroy()
-            self._surface = None
-        self._context = None
-        self._gl = None
-
-
-_worker_app: QGuiApplication | None = None
-_worker_renderer: _OffscreenGLRenderer | None = None
-
-
-def initialize() -> bool:
-    """Start Qt and the OpenGL context on the helper process's main thread."""
-    global _worker_app, _worker_renderer
-    _worker_app = QGuiApplication(["Wisc skin preview"])
-    _worker_renderer = _OffscreenGLRenderer()
-    atexit.register(_worker_renderer.cleanup)
-    return _worker_renderer.initialize()
-
-
-def render_frame(
-    yaw: float,
-    pitch: float,
-    faces: list | None,
-    part_poses: dict[str, tuple[float, float, float, float, float, float]] | None = None,
-) -> bytes | None:
-    """Upload changed geometry and return pixels ready to composite in the launcher."""
-    renderer = _worker_renderer
-    assert renderer is not None
-    if faces is not None and not renderer.set_mesh(*_pack_skin_atlas(faces)):
-        return None
-    image = renderer.render_image(yaw, pitch, part_poses)
-    if image is None or image.isNull():
-        return None
-    image = image.convertToFormat(FRAME_FORMAT)
-    return image.constBits().asstring(image.sizeInBytes())
-
-
+    def cleanup(self, ctx: GLRenderContext) -> None:
+        if self._texture is not None:
+            self._texture.destroy()
+            self._texture = None
+        if self._vbo is not None:
+            self._vbo.destroy()
+            self._vbo = None
+        if self._shadow_vbo is not None:
+            self._shadow_vbo.destroy()
+            self._shadow_vbo = None

@@ -1,41 +1,64 @@
-"""Interactive Skins preview with background software and OpenGL rendering."""
+"""Interactive Skins preview with background software and shared OpenGL rendering."""
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
 import math
-from multiprocessing import get_context
+from threading import Event
 import time
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QImage, QPainter, QPalette, QPen, QPixmap
-from PyQt6.QtWidgets import QSizePolicy, QWidget
+from PyQt6.QtWidgets import QScrollArea, QSizePolicy, QWidget
 
-from wisc.ui import skin_gl, theme
+from wisc.services.skins import PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET
+from wisc.ui import performance, theme
 from wisc.ui.skin_animator import SkinAnimator
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 
 if TYPE_CHECKING:
     from wisc.services.skins import SkinPose, SkinRenderer
+    from wisc.ui.gl_service import GLRenderService
 
 
-_FRAME_INTERVAL = 0.016
-_IDLE_INTERVAL_MS = 33
+_FRAME_INTERVAL = 1 / 60
+_IDLE_INTERVAL_MS = 34
+_THUMBNAIL_SIZE = (150, 200)
 _DRAG_DAMPING = 8.0
 _MAX_PITCH = 35.0
+_PreviewView = tuple[tuple[str, str, bytes], float, float]
+
+
+@performance.timed("skins.software_frame")
+def _render_software(renderer: SkinRenderer, yaw: float, pitch: float, part_poses: SkinPose | None) -> QImage:
+    image = renderer.render(yaw, pitch, width=PREVIEW_WIDTH, height=PREVIEW_HEIGHT,
+                            scale=PREVIEW_SCALE, part_poses=part_poses)
+    return QImage(
+        image.tobytes(),
+        image.width,
+        image.height,
+        image.width * 4,
+        QImage.Format.Format_RGBA8888,
+    ).copy()
 
 
 class SkinPreview(QWidget):
     rotated = pyqtSignal()
     render_failed = pyqtSignal(str)
 
-    def __init__(self, runner: ServiceRunner, parent: QWidget | None = None):
+    def __init__(self, runner: ServiceRunner, parent: QWidget | None = None,
+                 *, scroll_area: QScrollArea | None = None, gl_service: GLRenderService | None = None):
         super().__init__(parent)
         self._runner = runner
+        self._viewport = scroll_area.viewport() if scroll_area is not None else None
+        self._host: QWidget | None = None
+        self._active = False
         self._renderer: SkinRenderer | None = None
         self._frame = QPixmap()
+        self._frame_view: _PreviewView | None = None
+        self._render_view: _PreviewView | None = None
         self._task = LatestServiceTask(runner)
+        self._inactive = Event()
         self._frame_requested = False
         self._rendering = False
         self._next_frame_at = 0.0
@@ -50,8 +73,8 @@ class SkinPreview(QWidget):
         self._inspect_view = False
         self._animator = SkinAnimator()
         self._part_poses: SkinPose | None = None
-        self._gl_pool: ProcessPoolExecutor | None = None
-        self._gl_token: int | None = None
+        self._gl_service = gl_service
+        self._gl_client_id: int | None = None
         self._gl_ready = False
         self._gl_disabled = False
         self._uploaded_renderer: SkinRenderer | None = None
@@ -73,6 +96,10 @@ class SkinPreview(QWidget):
         self._frame_timer.setSingleShot(True)
         self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._frame_timer.timeout.connect(self._render_frame)
+        if scroll_area is not None:
+            scroll_area.horizontalScrollBar().valueChanged.connect(self._sync_visibility)
+            scroll_area.verticalScrollBar().valueChanged.connect(self._sync_visibility)
+            self._viewport.installEventFilter(self)
         runner.closing.connect(self.shutdown)
 
         self.setMinimumSize(240, 260)
@@ -102,7 +129,6 @@ class SkinPreview(QWidget):
             self._animator.reset()
             self._part_poses = None
             self._anim_timer.stop()
-            self._generation += 1
             self.request_frame()
         elif not reduce_motion:
             self._start_animation()
@@ -110,11 +136,13 @@ class SkinPreview(QWidget):
     def set_renderer(self, renderer: SkinRenderer | None) -> None:
         if self._closed or renderer is self._renderer:
             return
+        if renderer is not None and self._renderer is not None and renderer.preview_key == self._renderer.preview_key:
+            return
         self.suspend()
         self._renderer = renderer
         self._animator.reset()
         self._part_poses = None
-        self._frame = QPixmap()
+        self._restore_thumbnail()
         self.update()
         self.request_frame()
         self._start_animation()
@@ -130,7 +158,7 @@ class SkinPreview(QWidget):
             self._target_yaw -= 360.0
         self._target_pitch = max(-_MAX_PITCH, min(_MAX_PITCH, pitch))
         distance = max(abs(self._target_yaw - self.yaw), abs(self._target_pitch - self.pitch))
-        self._gliding = animate and not self._reduce_motion and self.isVisible() and distance > 0.0
+        self._gliding = animate and not self._reduce_motion and self._active and distance > 0.0
         if self._gliding:
             self._glide_from = (self.yaw, self.pitch)
             self._glide_started = time.perf_counter()
@@ -141,10 +169,10 @@ class SkinPreview(QWidget):
         self._start_animation()
 
     def _start_animation(self) -> None:
-        if self._closed or self._reduce_motion or self._renderer is None or not self.isVisible():
+        if self._closed or self._reduce_motion or self._renderer is None or not self._active:
             return
         moving = self._gliding or self._vel_yaw or self._vel_pitch or self._drag is not None
-        interval = 16 if moving else _IDLE_INTERVAL_MS
+        interval = 17 if moving else _IDLE_INTERVAL_MS
         if self._anim_timer.interval() != interval:
             self._anim_timer.setInterval(interval)
         if not self._anim_timer.isActive():
@@ -155,13 +183,13 @@ class SkinPreview(QWidget):
         if self._hover_pos is None or self._drag is not None or not self._cursor_tracking:
             return None
         rect = self._preview_rect()
-        scale = rect.height() / skin_gl.PREVIEW_HEIGHT
+        scale = rect.height() / PREVIEW_HEIGHT
         if scale <= 0.0:
             return None
         pitch = math.radians(self.pitch)
         yaw = math.radians(self.yaw + renderer.rest_pose["head"][4])
         head_y = renderer.rest_pose["head"][1] + 4.0
-        center_offset = skin_gl.PREVIEW_Y_OFFSET - head_y * math.cos(pitch) * skin_gl.PREVIEW_SCALE
+        center_offset = PREVIEW_Y_OFFSET - head_y * math.cos(pitch) * PREVIEW_SCALE
         center_y = rect.center().y() + scale * center_offset
         dx = (self._hover_pos.x() - rect.center().x()) / (scale * 106.0)
         dy = (self._hover_pos.y() - center_y) / (scale * 116.0)
@@ -172,7 +200,7 @@ class SkinPreview(QWidget):
 
     def _tick_animation(self) -> None:
         renderer = self._renderer
-        if renderer is None or self._reduce_motion or not self.isVisible():
+        if renderer is None or self._reduce_motion or not self._active:
             self._anim_timer.stop()
             return
         now = time.perf_counter()
@@ -225,7 +253,7 @@ class SkinPreview(QWidget):
             self._anim_timer.stop()
 
     def request_frame(self) -> None:
-        if self._closed or not self.isVisible() or self._renderer is None:
+        if self._closed or not self._active or self._renderer is None:
             return
         self._frame_requested = True
         self._schedule_frame()
@@ -236,9 +264,15 @@ class SkinPreview(QWidget):
             delay = max(0, math.ceil((self._next_frame_at - time.perf_counter()) * 1000))
             self._frame_timer.start(delay)
 
+    def _target_gl_size(self) -> tuple[int, int]:
+        pixels = self._preview_rect().width() * self.devicePixelRatioF()
+        # Reuse a few aspect-preserving sizes as the window or display changes.
+        width = max(PREVIEW_WIDTH, min(450, math.ceil(pixels / 60) * 60))
+        return width, width * PREVIEW_HEIGHT // PREVIEW_WIDTH
+
     def _render_frame(self) -> None:
         renderer = self._renderer
-        if renderer is None or not self.isVisible():
+        if renderer is None or not self._active:
             return
         self._frame_requested = False
         self._rendering = True
@@ -246,94 +280,107 @@ class SkinPreview(QWidget):
         generation = self._generation
         yaw, pitch = self.yaw, self.pitch
         part_poses = self._part_poses
-        pool = self._gl_pool
-        if self._gl_ready and pool is not None and renderer.rig_faces:
-            faces = None if renderer is self._uploaded_renderer else renderer.rig_faces
-            gl_pose = renderer.rest_pose if part_poses is None else part_poses
+        self._render_view = (renderer.preview_key, yaw, pitch)
 
-            def render_gl() -> QImage:
-                pixels = pool.submit(skin_gl.render_frame, yaw, pitch, faces, gl_pose).result()
-                if pixels is None:
-                    return QImage()
-                return QImage(pixels, skin_gl.FRAME_WIDTH, skin_gl.FRAME_HEIGHT, skin_gl.FRAME_FORMAT).copy()
-
-            def gl_failed(_error: Exception | None = None) -> None:
-                self._stop_gl()
-                self._finish_frame(generation)
-                self.request_frame()
-
-            def gl_ready(image: QImage) -> None:
-                if image.isNull():
-                    gl_failed()
-                    return
-                self._uploaded_renderer = renderer
-                self._finish_frame(generation, image)
-
-            self._task.submit(render_gl, gl_ready, gl_failed)
+        if self._request_gl_frame(renderer, generation, yaw, pitch, part_poses):
             return
 
-        def render_software() -> QImage:
-            image = renderer.render(yaw, pitch, width=skin_gl.PREVIEW_WIDTH, height=skin_gl.PREVIEW_HEIGHT,
-                                    scale=skin_gl.PREVIEW_SCALE, part_poses=part_poses)
-            return QImage(
-                image.tobytes(),
-                image.width,
-                image.height,
-                image.width * 4,
-                QImage.Format.Format_RGBA8888,
-            ).copy()
+        inactive = self._inactive
+
+        def render_software() -> QImage | None:
+            if inactive.is_set():
+                return None
+            return _render_software(renderer, yaw, pitch, part_poses)
 
         self._task.submit(
             render_software,
             lambda image: self._finish_frame(generation, image),
             lambda error: self._finish_frame(generation, error=error),
         )
-        if renderer.faces and pool is None and not self._gl_disabled:
-            self._start_gl()
 
+    def _request_gl_frame(self, renderer: SkinRenderer, generation: int, yaw: float, pitch: float,
+                          part_poses: SkinPose | None) -> bool:
+        service = self._gl_service
+        if service is None or self._gl_disabled or not service.is_available or not renderer.rig_faces:
+            return False
+        from wisc.ui.skin_gl import SkinGLScene, SkinRenderPayload
+
+        if self._gl_client_id is None:
+            self._gl_client_id = service.register_client(SkinGLScene(), self._on_gl_frame, self._on_gl_error, owner=self)
+        faces = None if renderer is self._uploaded_renderer else renderer.rig_faces
+        width, height = self._target_gl_size()
+        payload = SkinRenderPayload(yaw, pitch, faces, part_poses or renderer.rest_pose, width, height)
+        if self._gl_client_id is not None and service.request_render(self._gl_client_id, generation, payload):
+            return True
+        self._gl_disabled = True
+        self._release_gl()
+        return False
+
+    def _on_gl_frame(self, generation: int, image: QImage | None) -> None:
+        if self._closed or generation != self._generation:
+            return
+        if image is None or image.isNull():
+            self._on_gl_error(generation, "Empty OpenGL frame.")
+            return
+        self._gl_ready = True
+        self._uploaded_renderer = self._renderer
+        self._finish_frame(generation, image)
+
+    def _on_gl_error(self, generation: int, _message: str) -> None:
+        if self._closed or generation != self._generation:
+            return
+        self._gl_disabled = True
+        self._release_gl()
+        self._finish_frame(generation)
+        self.request_frame()
+
+    @performance.timed("skins.publish_frame")
     def _finish_frame(self, generation: int, image: QImage | None = None,
                       *, error: Exception | None = None) -> None:
+        if self._closed or generation != self._generation:
+            return
         self._rendering = False
-        if generation == self._generation and self.isVisible():
+        if self._active:
             if error is not None:
                 self.render_failed.emit(f"Could not render the skin: {error}")
             elif image is not None:
                 self._frame = QPixmap.fromImage(image)
+                self._frame_view = self._render_view
                 self.update()
+        self._render_view = None
         self._schedule_frame()
 
-    def _start_gl(self) -> None:
-        def ready(initialized: bool) -> None:
-            self._gl_token = None
-            if initialized:
-                self._gl_ready = True
-                if self._renderer is not None and self._renderer.rig_faces:
-                    self.request_frame()
-            else:
-                self._stop_gl()
-
-        try:
-            # PyQt's native OpenGL calls can hold the GIL through startup and readback.
-            self._gl_pool = pool = ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn"))
-            self._gl_token = self._runner.submit(
-                lambda: pool.submit(skin_gl.initialize).result(), ready, lambda _error: ready(False),
-            )
-        except (OSError, RuntimeError):
-            self._stop_gl()
-
-    def _stop_gl(self) -> None:
-        self._runner.cancel(self._gl_token)
-        self._gl_token = None
+    def _release_gl(self) -> None:
         self._gl_ready = False
-        self._gl_disabled = True
         self._uploaded_renderer = None
-        if self._gl_pool is not None:
-            self._gl_pool.shutdown(wait=False, cancel_futures=True)
-            self._gl_pool = None
+        if self._gl_client_id is not None:
+            self._gl_service.unregister_client(self._gl_client_id)
+            self._gl_client_id = None
+
+    def _restore_thumbnail(self) -> None:
+        cached = getattr(self._runner, "_skin_thumbnail", None)
+        if self._active and self._renderer is not None and cached is not None:
+            view, thumbnail = cached
+            if view == (self._renderer.preview_key, self.yaw, self.pitch):
+                self._frame = thumbnail
+                self.update()
 
     def suspend(self) -> None:
+        if not self._closed and self._frame_view is not None:
+            # The launcher retains one small recent view across every preview.
+            thumbnail = self._frame.scaled(*_THUMBNAIL_SIZE, Qt.AspectRatioMode.KeepAspectRatio,
+                                           Qt.TransformationMode.SmoothTransformation)
+            self._runner._skin_thumbnail = (self._frame_view, thumbnail)
+        self._frame = QPixmap()
+        self._frame_view = self._render_view = None
         self._generation += 1
+        self._inactive.set()
+        self._inactive = Event()
+        self._task.invalidate()
         self._frame_requested = False
+        self._rendering = False
+        self._next_frame_at = 0.0
+        self._release_gl()
         self._anim_timer.stop()
         self._frame_timer.stop()
         if self._gliding:
@@ -348,18 +395,52 @@ class SkinPreview(QWidget):
         self._closed = True
         self.suspend()
         self._task.close()
-        self._stop_gl()
         self._renderer = None
-        self._frame = QPixmap()
 
     def hideEvent(self, event) -> None:
-        self.suspend()
+        if self._active:
+            self._active = False
+            self.suspend()
         super().hideEvent(event)
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
-        self.request_frame()
-        self._start_animation()
+        host = self.window()
+        if host is not self._host:
+            if self._host is not None:
+                self._host.removeEventFilter(self)
+            self._host = host
+            host.installEventFilter(self)
+        self._sync_visibility()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_visibility()
+        if self._gl_service is not None:
+            self.request_frame()
+
+    def eventFilter(self, watched, event) -> bool:
+        if ((watched is self._host and event.type() == QEvent.Type.WindowStateChange)
+                or (watched is self._viewport and event.type() == QEvent.Type.Resize)):
+            self._sync_visibility()
+        return super().eventFilter(watched, event)
+
+    def _sync_visibility(self) -> None:
+        if self._closed:
+            return
+        active = self.isVisible() and not self.window().isMinimized()
+        if active and self._viewport is not None:
+            offset = self._viewport.mapFromGlobal(self.mapToGlobal(QPoint()))
+            active = self._viewport.rect().intersects(self.rect().translated(offset))
+        if active == self._active:
+            return
+        self._active = active
+        if active:
+            self._restore_thumbnail()
+            self.request_frame()
+            self._start_animation()
+        else:
+            self.suspend()
 
     def enterEvent(self, event) -> None:
         if self.hasMouseTracking():
@@ -472,8 +553,8 @@ class SkinPreview(QWidget):
         event.accept()
 
     def _preview_rect(self) -> QRectF:
-        scale = min(self.width() / skin_gl.PREVIEW_WIDTH, self.height() / skin_gl.PREVIEW_HEIGHT, 1.5)
-        width, height = skin_gl.PREVIEW_WIDTH * scale, skin_gl.PREVIEW_HEIGHT * scale
+        scale = min(self.width() / PREVIEW_WIDTH, self.height() / PREVIEW_HEIGHT, 1.5)
+        width, height = PREVIEW_WIDTH * scale, PREVIEW_HEIGHT * scale
         return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
 
     def paintEvent(self, event) -> None:
