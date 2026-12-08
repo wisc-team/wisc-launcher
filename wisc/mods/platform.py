@@ -126,10 +126,10 @@ class ModPlatformClient(ModrinthClient):
                                    "facets": json.dumps([[f"project_type:{kind}"], [f"versions:{minecraft_version}"]])})
         if not isinstance(data, dict) or not isinstance(data.get("hits"), list):
             raise ValueError("Modrinth returned an invalid content search result.")
-        if any(not isinstance(hit, dict) or hit.get("project_type") != kind or not hit.get("project_id")
-               for hit in data["hits"]):
-            raise ValueError("Modrinth returned a different content type.")
-        return data
+        # Search facets may include cross-listed projects with a different primary type.
+        hits = [hit for hit in data["hits"]
+                if isinstance(hit, dict) and hit.get("project_type") == kind and hit.get("project_id")]
+        return {**data, "hits": hits}
 
     def content_project(self, project_id: str, kind: str) -> dict:
         """Load the full, validated shader or texture pack project."""

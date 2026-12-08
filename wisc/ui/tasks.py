@@ -1,8 +1,8 @@
 """Application-owned service runner with results delivered on the Qt GUI thread."""
 
+from collections import deque
 from itertools import count
-from queue import SimpleQueue
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from time import perf_counter
 from typing import Any, Callable
 
@@ -15,32 +15,36 @@ class ServiceRunner(QObject):
     closing = pyqtSignal()
     _delivered = pyqtSignal(int, object, object)
 
-    def __init__(self, parent: QObject | None = None, *, workers: int = 4, name: str = "services"):
+    def __init__(self, parent: QObject | None = None, *, workers: int = 4, name: str = "services",
+                 reserve_foreground: bool = False):
         super().__init__(parent)
         self._name = name
         self._ids = count(1)
         self._lock = Lock()
-        self._queue: SimpleQueue[tuple[int, Callable[[], Any], float | None] | None] = SimpleQueue()
+        self._work = Condition(self._lock)
+        self._queue: deque[tuple[int, Callable[[], Any], float | None]] = deque()
+        self._foreground: deque[tuple[int, Callable[[], Any], float | None]] = deque()
         self._callbacks: dict[int, tuple[Callable, Callable]] = {}
         self._cancelled: set[int] = set()
         self._closed = False
         self._delivered.connect(self._deliver, Qt.ConnectionType.QueuedConnection)
         self._workers = [
-            Thread(target=self._worker, name=f"Wisc {name} {index}", daemon=True)
+            Thread(target=self._worker, args=(reserve_foreground and workers > 1 and index == 1,),
+                   name=f"Wisc {name} {index}", daemon=True)
             for index in range(1, workers + 1)
         ]
         for worker in self._workers:
             worker.start()
 
-    def _worker(self) -> None:
+    def _worker(self, foreground_only: bool) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
-                return
-            token, operation, queued_at = item
-            del item
-            with self._lock:
-                if self._closed or token in self._cancelled:
+            with self._work:
+                self._work.wait_for(lambda: self._closed or self._foreground or (not foreground_only and self._queue))
+                if self._closed:
+                    return
+                queue = self._foreground or self._queue
+                token, operation, queued_at = queue.popleft()
+                if token in self._cancelled:
                     self._cancelled.discard(token)
                     del operation
                     continue
@@ -66,14 +70,16 @@ class ServiceRunner(QObject):
                     performance.mark("worker.run", lane=self._name, duration_ms=round((perf_counter() - started) * 1000, 2))
 
     def submit(self, operation: Callable[[], Any], success: Callable[[Any], None],
-               failure: Callable[[Exception], None]) -> int:
-        with self._lock:
+               failure: Callable[[Exception], None], *, foreground: bool = False) -> int:
+        with self._work:
             if self._closed:
                 raise RuntimeError("The launcher is closing.")
             token = next(self._ids)
             self._callbacks[token] = (success, failure)
-        self._queue.put((token, operation, perf_counter() if performance.current is not None else None))
-        return token
+            queue = self._foreground if foreground else self._queue
+            queue.append((token, operation, perf_counter() if performance.current is not None else None))
+            self._work.notify_all()
+            return token
 
     @performance.timed("worker.deliver")
     def _deliver(self, token: int, result: Any, error: Exception | None) -> None:
@@ -93,15 +99,16 @@ class ServiceRunner(QObject):
             self._cancelled.add(token)
 
     def close(self, *, wait: bool = True) -> None:
-        with self._lock:
+        with self._work:
             if self._closed:
                 return
             self._closed = True
             self._callbacks.clear()
             self._cancelled.clear()
+            self._queue.clear()
+            self._foreground.clear()
+            self._work.notify_all()
         self.closing.emit()
-        for _ in self._workers:
-            self._queue.put(None)
         if wait:
             for worker in self._workers:
                 worker.join(timeout=0.05)
@@ -114,8 +121,9 @@ class LatestServiceTask:
     only the latest request can deliver a result. All methods run on the GUI thread.
     """
 
-    def __init__(self, runner: ServiceRunner):
+    def __init__(self, runner: ServiceRunner, *, foreground: bool = False):
         self._runner = runner
+        self._foreground = foreground
         self._generation = 0
         self._pending: tuple | None = None
         self._token: int | None = None
@@ -144,7 +152,8 @@ class LatestServiceTask:
             finally:
                 self._start_pending()
 
-        self._token = self._runner.submit(operation, complete, lambda error: complete(None, error))
+        self._token = self._runner.submit(operation, complete, lambda error: complete(None, error),
+                                         foreground=self._foreground)
 
     def close(self) -> None:
         self.invalidate()

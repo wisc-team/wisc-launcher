@@ -7,7 +7,8 @@ from dataclasses import dataclass
 import time
 
 from PyQt6.QtCore import (
-    QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, QSize, QTimer, Qt, QVariantAnimation, pyqtSignal,
+    QAbstractAnimation, QEasingCurve, QEvent, QPointF, QPropertyAnimation, QRectF, QSize, QTimer, Qt, QVariantAnimation,
+    pyqtSignal,
 )
 from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
@@ -354,8 +355,10 @@ class _SidebarScrim(QWidget):
         self.hide()
 
     def set_progress(self, progress: float) -> None:
-        self._progress = max(0.0, min(1.0, float(progress)))
-        self.update()
+        progress = max(0.0, min(1.0, float(progress)))
+        if self._progress != progress:
+            self._progress = progress
+            self.update()
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -407,6 +410,9 @@ class NotificationSidebar(QWidget):
         self._scrim.clicked.connect(self.close_sidebar)
 
         self._anim = QVariantAnimation(self)
+        self._anim.setDuration(200)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
         self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
         self._anim.valueChanged.connect(self._on_slide_step)
         self._anim.finished.connect(self._on_slide_finished)
@@ -435,6 +441,7 @@ class NotificationSidebar(QWidget):
         self.clear_button.setAccessibleName("Clear notifications")
         self.clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_button.clicked.connect(self.clear_requested.emit)
+        self.clear_button.hide()
         header_layout.addWidget(self.clear_button)
         layout.addWidget(header)
 
@@ -467,6 +474,7 @@ class NotificationSidebar(QWidget):
 
         parent.installEventFilter(self)
         self.hide()
+        self._scrim.setGeometry(parent.rect())
         self._position_sidebar()
 
     def is_opened(self) -> bool:
@@ -477,6 +485,10 @@ class NotificationSidebar(QWidget):
         self._rebuild_list()
 
     def sync_appearance(self) -> None:
+        if reduced_motion(self) and self._anim.state() == QAbstractAnimation.State.Running:
+            self._anim.stop()
+            self._on_slide_step(float(self._opened))
+            self._on_slide_finished()
         self.update()
 
     def set_notifications(self, entries: list[NotificationEntry]) -> None:
@@ -501,14 +513,10 @@ class NotificationSidebar(QWidget):
         parent = self.parentWidget()
         if parent is None:
             return
-        self._scrim.setGeometry(0, 0, parent.width(), parent.height())
         self._scrim.set_progress(self._slide)
         w = min(self._SIDEBAR_WIDTH, max(260, parent.width() - 32))
         x = round(parent.width() - w * self._slide)
         self.setGeometry(x, 0, w, parent.height())
-        if self.isVisible():
-            self._scrim.raise_()
-            self.raise_()
 
     def _on_slide_step(self, value: object) -> None:
         self._slide = float(value)
@@ -524,22 +532,15 @@ class NotificationSidebar(QWidget):
             return
         self._opened = True
         self.opened_changed.emit(True)
-        self._rebuild_list()
-        self._position_sidebar()
         self._scrim.show()
         self._scrim.raise_()
         self.show()
         self.raise_()
         if reduced_motion(self) or not self.parentWidget().isVisible():
             self._anim.stop()
-            self._slide = 1.0
-            self._position_sidebar()
+            self._on_slide_step(1.0)
             return
-        self._anim.stop()
-        self._anim.setDuration(200)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.setStartValue(self._slide)
-        self._anim.setEndValue(1.0)
+        self._anim.setDirection(QAbstractAnimation.Direction.Forward)
         self._anim.start()
 
     def close_sidebar(self) -> None:
@@ -549,16 +550,10 @@ class NotificationSidebar(QWidget):
         self.opened_changed.emit(False)
         if reduced_motion(self) or not self.isVisible():
             self._anim.stop()
-            self._slide = 0.0
-            self._scrim.set_progress(0.0)
-            self._scrim.hide()
-            self.hide()
+            self._on_slide_step(0.0)
+            self._on_slide_finished()
             return
-        self._anim.stop()
-        self._anim.setDuration(160)
-        self._anim.setEasingCurve(QEasingCurve.Type.InCubic)
-        self._anim.setStartValue(self._slide)
-        self._anim.setEndValue(0.0)
+        self._anim.setDirection(QAbstractAnimation.Direction.Backward)
         self._anim.start()
 
     def toggle(self) -> None:
@@ -569,6 +564,7 @@ class NotificationSidebar(QWidget):
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self.parentWidget() and event.type() == QEvent.Type.Resize:
+            self._scrim.setGeometry(watched.rect())
             self._position_sidebar()
         return super().eventFilter(watched, event)
 

@@ -2,7 +2,7 @@
 
 import time
 from functools import lru_cache
-from math import ceil, exp, hypot
+from math import ceil, exp, hypot, sqrt
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -248,16 +248,18 @@ class ArtworkBackground(QWidget):
             self._frames.pop(False, None)
         self.update()
 
-    def set_frosted(self, frosted: bool) -> None:
-        if self._frosted != frosted:
-            self._frosted = frosted
-            self._frost_anim.stop()
-            if self.appearance.reduce_motion:
-                self._on_frost_step(float(frosted))
-                return
-            self._frost_anim.setStartValue(self._frost_progress)
-            self._frost_anim.setEndValue(1.0 if frosted else 0.0)
-            self._frost_anim.start()
+    def set_frosted(self, frosted: bool, *, animate: bool = True) -> None:
+        target = float(frosted)
+        if self._frosted == frosted and (animate or self._frost_progress == target):
+            return
+        self._frosted = frosted
+        self._frost_anim.stop()
+        if not animate or self.appearance.reduce_motion:
+            self._on_frost_step(target)
+            return
+        self._frost_anim.setStartValue(self._frost_progress)
+        self._frost_anim.setEndValue(target)
+        self._frost_anim.start()
 
     def set_home_shading(self, enabled: bool) -> None:
         if self._home_shading != enabled:
@@ -305,7 +307,7 @@ class ArtworkBackground(QWidget):
         self._artwork_anim.setEndValue(1.0)
         self._artwork_anim.start()
 
-    def _paint_current_artwork(self, painter: QPainter) -> None:
+    def paint_current_artwork(self, painter: QPainter) -> None:
         if self._frost_progress <= 0.0:
             self.paint_artwork(painter, frosted=False)
         elif self._frost_progress >= 1.0:
@@ -320,7 +322,7 @@ class ArtworkBackground(QWidget):
     @performance.timed("backdrop.paint")
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        self._paint_current_artwork(painter)
+        self.paint_current_artwork(painter)
 
     def paint_artwork(self, painter: QPainter, *, frosted: bool = False) -> None:
         """Reuse one opaque frame per size/DPR for the backdrop and glass controls."""
@@ -683,6 +685,145 @@ class GlassLineEdit(QLineEdit):
 _DROPDOWN_SHADOW_PAD_X = 12
 _DROPDOWN_SHADOW_PAD_TOP = 8
 _DROPDOWN_SHADOW_PAD_BOTTOM = 16
+
+
+class AnchoredGlassPopup(QWidget):
+    """Title-bar popup that composites its fade inside a stationary window."""
+
+    closed = pyqtSignal()
+
+    def __init__(self, anchor: QWidget | None, *, card_width: int):
+        super().__init__(
+            anchor.window() if anchor is not None else None,
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
+        )
+        self._anchor = anchor
+        self._closing = False
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAutoFillBackground(False)
+        self.setFixedWidth(card_width + 2 * _DROPDOWN_SHADOW_PAD_X)
+
+        self._content_layout = QVBoxLayout(self)
+        self._content_layout.setContentsMargins(
+            _DROPDOWN_SHADOW_PAD_X + 1, _DROPDOWN_SHADOW_PAD_TOP + 1,
+            _DROPDOWN_SHADOW_PAD_X + 1, _DROPDOWN_SHADOW_PAD_BOTTOM + 1,
+        )
+        self._content_layout.setSpacing(0)
+
+        self._fade = QGraphicsOpacityEffect(self)
+        self._fade.setOpacity(1.0)
+        self._fade.setEnabled(False)
+        self.setGraphicsEffect(self._fade)
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(180)
+        self._anim.setStartValue(0.0)
+        self._anim.setEndValue(1.0)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._fade.setOpacity)
+        self._anim.finished.connect(self._finish_animation)
+
+    def is_open(self) -> bool:
+        return self.isVisible() and not self._closing
+
+    def _place(self, anchor: QWidget) -> None:
+        self.adjustSize()
+        point = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
+        x = point.x() - self.width() + _DROPDOWN_SHADOW_PAD_X
+        y = point.y() + 14 - _DROPDOWN_SHADOW_PAD_TOP
+        screen = QApplication.screenAt(point) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
+        self.move(x, y)
+
+    def open_for(self, anchor: QWidget) -> None:
+        self._anchor = anchor
+        self._closing = False
+        fresh = not self.isVisible()
+        if fresh:
+            self._place(anchor)
+        animate = not reduced_motion(self)
+        if animate:
+            self._anim.setDirection(QAbstractAnimation.Direction.Forward)
+            if fresh:
+                self._fade.setOpacity(0.0)
+            self._fade.setEnabled(True)
+        else:
+            self._anim.stop()
+            self._finish_animation()
+        self.show()
+        self.raise_()
+        if animate:
+            self._anim.start()
+
+    def close_animated(self, *, animate: bool = True) -> None:
+        if not self.isVisible():
+            return
+        if not animate or reduced_motion(self):
+            self.hide()
+        elif not self._closing:
+            self._closing = True
+            self._fade.setEnabled(True)
+            # Reversing the running animation preserves the current opacity.
+            self._anim.setDirection(QAbstractAnimation.Direction.Backward)
+            self._anim.start()
+            if self._anchor is not None:
+                self._anchor.update()
+
+    def _finish_animation(self) -> None:
+        if self._closing:
+            self.hide()
+        else:
+            self._fade.setOpacity(1.0)
+            self._fade.setEnabled(False)
+
+    def sync_appearance(self) -> None:
+        if reduced_motion(self) and self._anim.state() == QAbstractAnimation.State.Running:
+            self._anim.stop()
+            self._finish_animation()
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        if self.rect().contains(event.position().toPoint()):
+            super().mousePressEvent(event)
+            return
+        anchor = self._anchor
+        on_anchor = anchor is not None and anchor.rect().contains(
+            anchor.mapFromGlobal(event.globalPosition().toPoint())
+        )
+        if on_anchor:
+            self.setAttribute(Qt.WidgetAttribute.WA_NoMouseReplay)
+        if (on_anchor and self._closing and isinstance(anchor, QAbstractButton)
+                and event.button() == Qt.MouseButton.LeftButton):
+            anchor.click()
+        else:
+            self.close_animated()
+        event.accept()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.close_animated()
+            event.accept()
+        else:
+            super().keyPressEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._anim.stop()
+        self._closing = False
+        self._fade.setEnabled(False)
+        super().hideEvent(event)
+        self.closed.emit()
+
+    def paintEvent(self, event) -> None:
+        card = QRectF(self.rect()).adjusted(_DROPDOWN_SHADOW_PAD_X, _DROPDOWN_SHADOW_PAD_TOP,
+                                          -_DROPDOWN_SHADOW_PAD_X, -_DROPDOWN_SHADOW_PAD_BOTTOM)
+        if card.isEmpty():
+            return
+        with QPainter(self) as painter:
+            draw_edge_glow(painter, card, radius=float(theme.scaled_radius(theme.RADIUS_CARD)),
+                           spread=11.0, y_offset=3.0, max_alpha=68)
+            paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=card)
 
 
 class GlassMenu(QMenu):
@@ -1955,305 +2096,328 @@ class StaggeredReveal(QObject):
         self.stop()
 
 
-class _RadialRevealOverlay(QWidget):
-    """Paints a page snapshot expanding radially over the previous page with a soft edge."""
+def content_tile_icon_rect(rect: QRect, size: int = 48) -> QRect:
+    return QRect(rect.x() + 16, rect.y() + 20, size, size)
 
-    def __init__(
-        self,
-        parent: QWidget,
-        pixmap: QPixmap,
-        origin: QPointF,
-        *,
-        previous_pixmap: QPixmap | None = None,
-        feather_px: float = 56.0,
-    ):
+
+class SkeletonList(QWidget):
+    """Lightweight placeholder rows or cards shown while content or pages are loading."""
+
+    def __init__(self, parent: QWidget | None = None, *, rows: int = 5, scrollbar: QScrollBar | None = None):
         super().__init__(parent)
-        self._pixmap = pixmap
-        self._previous_pixmap = previous_pixmap if previous_pixmap is not None and not previous_pixmap.isNull() else None
-        self._origin = origin
-        self._feather_px = max(1.0, float(feather_px))
-        self._progress = 0.0
-        w = float(max(1, parent.width()))
-        h = float(max(1, parent.height()))
-        # Start right where the circle first enters the page so no frames are wasted off-screen.
-        dx_min = 0.0 if 0.0 <= origin.x() <= w else min(abs(origin.x()), abs(origin.x() - w))
-        dy_min = 0.0 if 0.0 <= origin.y() <= h else min(abs(origin.y()), abs(origin.y() - h))
-        self._min_r = hypot(dx_min, dy_min)
-        self._max_r = max(
-            hypot(origin.x() - x, origin.y() - y)
-            for x in (0.0, w)
-            for y in (0.0, h)
-        )
-        self._new_buffer: QImage | None = None
-        self._old_buffer: QImage | None = None
-        self.set_pixmap(pixmap)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._rows = rows
+        self._scrollbar = scrollbar
+        self._layout_mode = "tiles"
+        self._phase = 0
+        self._timer = QTimer(self)
+        self._timer.setInterval(80)
+        self._timer.timeout.connect(self._tick)
 
-    def set_pixmap(self, pixmap: QPixmap) -> None:
-        self._pixmap = pixmap
-        self._new_buffer = self._old_buffer = None
-        opaque_previous = self._previous_pixmap is not None and not self._previous_pixmap.hasAlphaChannel()
-        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, opaque_previous and not pixmap.hasAlphaChannel())
-        if pixmap.isNull():
+    def set_layout_mode(self, mode: str) -> None:
+        mode = "cards" if mode == "cards" else "tiles"
+        if mode != self._layout_mode:
+            self._layout_mode = mode
+            self.update()
+
+    def _tick(self) -> None:
+        if reduced_motion(self):
+            self._timer.stop()
             return
-        dpr = max(1.0, float(pixmap.devicePixelRatio()))
-        self._new_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
-        self._new_buffer.setDevicePixelRatio(dpr)
-        if pixmap.hasAlphaChannel() and self._previous_pixmap is not None:
-            self._old_buffer = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
-            self._old_buffer.setDevicePixelRatio(dpr)
+        self._phase = (self._phase + 1) % 20
+        self.update()
 
-    def set_progress(self, progress: float) -> None:
-        following = max(0.0, min(1.0, float(progress)))
-        radius = self._radius(max(self._progress, following))
-        self._progress = following
-        self.update(self._reveal_rect(radius))
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not reduced_motion(self):
+            self._timer.start()
+
+    def hideEvent(self, event) -> None:
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _paint_card_skeletons(self, painter: QPainter, w: int, base_alpha: int, muted_alpha: int) -> None:
+        gap = theme.CONTENT_CARD_GAP
+        card_h = theme.CONTENT_CARD_HEIGHT
+        banner_h = theme.CONTENT_BANNER_HEIGHT
+        columns = max(1, (w + gap) // 272)
+        cell_w = max(192, w // columns)
+        card_w = max(180, cell_w - gap)
+        row_count = max(1, min(3, ceil(self.height() / (card_h + gap))))
+        btn_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
+        card_radius = float(theme.scaled_radius(theme.RADIUS_CARD))
+        for r in range(row_count):
+            y = r * (card_h + gap)
+            for c in range(columns):
+                x = c * cell_w
+                bounds = QRectF(x, y, card_w, card_h).adjusted(0, 0, -1, -1)
+                paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=bounds)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(255, 255, 255, muted_alpha))
+                inner_banner = QRectF(bounds.left() + 1.0, bounds.top() + 1.0,
+                                      max(1.0, bounds.width() - 2.0), float(banner_h))
+                painter.save()
+                clip = QPainterPath()
+                clip.addRoundedRect(bounds.adjusted(1, 1, -1, -1), max(1.0, card_radius - 1.0), max(1.0, card_radius - 1.0))
+                painter.setClipPath(clip)
+                painter.drawRect(inner_banner)
+                painter.restore()
+                pad_x = 14
+                icon_top = int(bounds.top()) + banner_h + 10
+                icon_rect = QRectF(bounds.left() + pad_x, icon_top, 38, 38)
+                painter.setBrush(QColor(255, 255, 255, base_alpha))
+                painter.drawRoundedRect(icon_rect, btn_radius, btn_radius)
+                text_left = icon_rect.right() + 10
+                text_w = max(40.0, bounds.right() - pad_x - text_left)
+                painter.drawRoundedRect(QRectF(text_left, icon_top + 2, min(140.0, text_w * 0.72), 13), 4, 4)
+                painter.setBrush(QColor(255, 255, 255, muted_alpha))
+                painter.drawRoundedRect(QRectF(text_left, icon_top + 22, min(100.0, text_w * 0.52), 10), 4, 4)
+                desc_top = icon_top + 48
+                desc_w = max(60.0, bounds.width() - 2 * pad_x)
+                painter.drawRoundedRect(QRectF(bounds.left() + pad_x, desc_top, desc_w * 0.9, 10), 4, 4)
+                painter.drawRoundedRect(QRectF(bounds.left() + pad_x, desc_top + 18, desc_w * 0.68, 10), 4, 4)
+                painter.setBrush(QColor(255, 255, 255, base_alpha))
+                painter.drawRoundedRect(QRectF(bounds.right() - pad_x - 34, bounds.bottom() - 46, 34, 34), btn_radius, btn_radius)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pulse = abs(self._phase - 10) / 10.0
+        base_alpha = round(14 + 12 * pulse)
+        muted_alpha = round(9 + 8 * pulse)
+        gutter = self._scrollbar.sizeHint().width() if self._scrollbar is not None else 0
+        w = max(1, self.width() - gutter)
+        if self._layout_mode == "cards":
+            self._paint_card_skeletons(painter, w, base_alpha, muted_alpha)
+            return
+        row_h = theme.CONTENT_TILE_HEIGHT
+        count = min(self._rows, ceil(self.height() / row_h))
+        for i in range(count):
+            y = i * row_h
+            row = QRect(0, y, w, row_h)
+            paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=QRectF(row.adjusted(0, 0, -1, -theme.CONTENT_ROW_GAP)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(255, 255, 255, base_alpha))
+            icon = content_tile_icon_rect(row)
+            painter.drawRoundedRect(QRectF(icon), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
+            left = icon.right() + 16
+            max_bar = max(120, w - left - 76)
+            title_w = min(220, max_bar * 0.42)
+            desc_w = min(460, max_bar * 0.85)
+            meta_w = min(170, max_bar * 0.30)
+            painter.drawRoundedRect(QRectF(left, y + 16, title_w, 13), 4, 4)
+            painter.setBrush(QColor(255, 255, 255, muted_alpha))
+            painter.drawRoundedRect(QRectF(left, y + 39, desc_w, 11), 4, 4)
+            painter.drawRoundedRect(QRectF(left, y + 61, meta_w, 10), 4, 4)
+
+
+class _RadialRevealOverlay(QWidget):
+    """Keep the outgoing frame visible outside a feathered opening onto the live tab."""
+
+    FEATHER_ROWS = 112
+
+    def __init__(self, parent: QWidget, frame: QImage, origin: QPointF, feather: float):
+        super().__init__(parent)
+        self._frame = frame
+        self._strip = QImage()
+        self._origin = origin
+        self._feather = feather
+        self._progress = 0.0
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.fit_parent()
+
+    def fit_parent(self) -> None:
+        bounds = self.parentWidget().rect()
+        width, height = bounds.width(), bounds.height()
+        x, y = self._origin.x(), self._origin.y()
+        self._start_radius = hypot(max(0.0, -x, x - width), max(0.0, -y, y - height))
+        self._end_radius = hypot(max(abs(x), abs(width - x)), max(abs(y), abs(height - y))) + self._feather
+        self.setGeometry(bounds)
 
     def _radius(self, progress: float) -> float:
-        # InOutQuad matches the expansion and settling of the original reveal.
-        eased = 2.0 * progress * progress if progress < 0.5 else 1.0 - ((-2.0 * progress + 2.0) ** 2) / 2.0
-        return max(1.0, self._min_r + (self._max_r + self._feather_px - self._min_r) * eased)
+        return max(1.0, self._start_radius + (self._end_radius - self._start_radius) * progress)
 
-    def _reveal_rect(self, radius: float) -> QRect:
-        return QRectF(self._origin.x() - radius, self._origin.y() - radius,
-                      radius * 2.0, radius * 2.0).toAlignedRect().intersected(self.rect())
+    def _disk(self, radius: float) -> QRegion:
+        x, y = self._origin.x() - radius, self._origin.y() - radius
+        bounds = QRectF(x, y, radius * 2, radius * 2).toAlignedRect()
+        return QRegion(bounds, QRegion.RegionType.Ellipse)
 
-    def release(self) -> None:
-        self._pixmap = QPixmap()
-        self._previous_pixmap = None
-        self._new_buffer = self._old_buffer = None
+    def opening(self) -> QRegion:
+        if self._progress <= 0.0:
+            return QRegion()
+        return self._disk(self._radius(self._progress) + 2).intersected(self.rect())
+
+    def set_progress(self, progress: float) -> None:
+        if progress == self._progress:
+            return
+        old_radius, new_radius = self._radius(self._progress), self._radius(progress)
+        self._progress = progress
+        # Only the union of the old and new feather can change between frames.
+        damage = self._disk(max(old_radius, new_radius) + 2)
+        inner = min(old_radius, new_radius) - self._feather - 2
+        if inner > 0:
+            damage -= self._disk(inner)
+        self.update(damage.intersected(self.rect()))
 
     @performance.timed("navigation.animation_paint")
     def paintEvent(self, event) -> None:
-        t = self._progress
-        if t <= 0.001 or self._new_buffer is None or self._new_buffer.isNull():
-            if self._previous_pixmap is not None:
-                painter = QPainter(self)
-                painter.drawPixmap(0, 0, self._previous_pixmap)
+        if self._progress >= 1.0 or self._frame.isNull():
             return
-
-        outer_r = self._radius(t)
-        inner_r = max(0.0, outer_r - self._feather_px)
-        inner_stop = min(0.95, inner_r / outer_r) if outer_r > 0.0 else 0.0
-        center_alpha = round(255 * min(1.0, t / 0.12))
-
-        clip_i = self._reveal_rect(outer_r).intersected(event.rect())
-        if clip_i.isEmpty():
-            if self._previous_pixmap is not None:
-                painter = QPainter(self)
-                painter.drawPixmap(0, 0, self._previous_pixmap)
-            return
-
-        grad = QRadialGradient(self._origin, outer_r)
-        grad.setColorAt(0.0, QColor(0, 0, 0, center_alpha))
-        if inner_stop > 0.01:
-            grad.setColorAt(inner_stop, QColor(0, 0, 0, center_alpha))
-        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-
-        clip_f = QRectF(clip_i)
-        new_painter = QPainter(self._new_buffer)
-        new_painter.setClipRect(clip_i)
-        new_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-        new_painter.drawPixmap(0, 0, self._pixmap)
-        new_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        new_painter.fillRect(clip_f, grad)
-        new_painter.end()
-
         painter = QPainter(self)
-        if self._previous_pixmap is not None and self._old_buffer is not None:
-            old_painter = QPainter(self._old_buffer)
-            old_painter.setClipRect(clip_i)
-            old_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
-            old_painter.drawPixmap(0, 0, self._previous_pixmap)
-            old_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
-            old_painter.fillRect(clip_f, grad)
-            old_painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-            old_painter.drawImage(0, 0, self._new_buffer)
-            old_painter.end()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        if self._progress <= 0.0:
+            painter.drawImage(self.rect(), self._frame)
+            return
+        radius = self._radius(self._progress)
+        inner = max(0.0, radius - self._feather)
+        dirty = event.region()
+        opening = self._disk(radius)
+        solid = dirty - opening
+        if not solid.isEmpty():
+            painter.setClipRegion(solid)
+            painter.drawImage(self.rect(), self._frame)
+        feather = dirty.intersected(opening)
+        if inner:
+            feather -= self._disk(inner)
+        if not feather.isEmpty():
+            self._paint_feather(painter, feather, radius, inner)
 
-            outside = QRegion(self.rect()) - QRegion(clip_i)
-            if not outside.isEmpty():
-                painter.setClipRegion(outside)
-                painter.drawPixmap(0, 0, self._previous_pixmap)
-            painter.setClipRect(clip_i)
-            painter.drawImage(0, 0, self._old_buffer)
-        else:
-            if self._previous_pixmap is not None:
-                # Source-over gives the same blend for an opaque target under the radial mask.
-                painter.drawPixmap(0, 0, self._previous_pixmap)
-            painter.setClipRect(clip_i)
-            painter.drawImage(0, 0, self._new_buffer)
+    def _paint_feather(self, painter: QPainter, feather: QRegion, radius: float, inner: float) -> None:
+        gradient = QRadialGradient(self._origin, radius)
+        gradient.setColorAt(0.0, Qt.GlobalColor.transparent)
+        if inner:
+            gradient.setColorAt(inner / radius, Qt.GlobalColor.transparent)
+        gradient.setColorAt(1.0, Qt.GlobalColor.black)
+        if self._strip.isNull():
+            self._strip = QImage(self._frame.width(), min(self.FEATHER_ROWS, self._frame.height()),
+                                 QImage.Format.Format_ARGB32_Premultiplied)
+        if self._strip.isNull():
+            return
+        scale_x = self._frame.width() / self.width()
+        scale_y = self._frame.height() / self.height()
+        rows = max(1, int(self._strip.height() / scale_y))
+        bounds = feather.boundingRect()
+        # Reuse a small strip for the alpha blend. The stable parts of the page need no mask.
+        with QPainter(self._strip) as mask:
+            for top in range(bounds.top(), bounds.bottom() + 1, rows):
+                strip = QRect(bounds.left(), top, bounds.width(), min(rows, bounds.bottom() - top + 1))
+                clip = feather.intersected(strip)
+                if clip.isEmpty():
+                    continue
+                mask.save()
+                mask.scale(scale_x, scale_y)
+                mask.translate(0, -top)
+                mask.setClipRect(clip.boundingRect().adjusted(-2, -2, 2, 2))
+                mask.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+                mask.drawImage(self.rect(), self._frame)
+                mask.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
+                mask.fillRect(strip.adjusted(-2, -2, 2, 2), gradient)
+                mask.restore()
+                painter.setClipRegion(clip)
+                painter.drawImage(QRectF(0, top, self.width(), strip.height()), self._strip,
+                                  QRectF(0, 0, self._strip.width(), strip.height() * scale_y))
+
+    @property
+    def buffer_bytes(self) -> int:
+        return self._frame.sizeInBytes() + self._strip.sizeInBytes()
+
+    def release(self) -> None:
+        self._frame = self._strip = QImage()
 
 
 class RadialPageReveal(QObject):
-    """Radial page-appear transition anchored at the selected tab button."""
+    """Reveal a live incoming tab over a bounded frame of the outgoing tab."""
 
-    def __init__(self, parent: QObject | None = None, *, duration_ms: int = 380, feather_px: float = 56.0):
+    MAX_FRAME_PIXELS = 768 * 1024
+    MAX_FRAME_WIDTH = 1600
+
+    def __init__(self, parent: QObject | None = None, *, duration_ms: int = 430, feather_px: float = 68.0):
         super().__init__(parent)
-        self._duration_ms = duration_ms
-        self._feather_px = feather_px
-        self._container: QWidget | None = None
-        self._target: QWidget | None = None
-        self._effect: QGraphicsOpacityEffect | None = None
-        self._previous_pixmap: QPixmap | None = None
+        self._feather = max(1.0, feather_px)
         self._overlay: _RadialRevealOverlay | None = None
-        self._generation = 0
         self._anim = QVariantAnimation(self)
-        self._anim.setDuration(self._duration_ms)
+        self._anim.setDuration(duration_ms)
         self._anim.setStartValue(0.0)
         self._anim.setEndValue(1.0)
-        self._anim.setEasingCurve(QEasingCurve.Type.Linear)
-        self._anim.valueChanged.connect(self._on_step)
-        self._anim.finished.connect(self._on_finished)
+        self._anim.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._anim.valueChanged.connect(self._advance)
+        self._anim.finished.connect(self.stop)
 
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if watched is self._container:
-            if event.type() == QEvent.Type.Hide:
-                self.stop()
-            elif event.type() == QEvent.Type.Resize and event.size() != event.oldSize():
-                self.stop()
-        return super().eventFilter(watched, event)
-
-    def stop(self) -> None:
-        self._generation += 1
-        if self._anim.state() != QAbstractAnimation.State.Stopped:
-            self._anim.stop()
-        if self._container is not None:
-            try:
-                self._container.removeEventFilter(self)
-            except RuntimeError:
-                pass
-            self._container = None
-        if self._overlay is not None:
-            try:
-                self._overlay.hide()
-                self._overlay.release()
-                self._overlay.deleteLater()
-            except RuntimeError:
-                pass
-            self._overlay = None
-        if self._target is not None:
-            try:
-                if self._effect is not None and self._target.graphicsEffect() is self._effect:
-                    self._target.setGraphicsEffect(None)
-                self._target.update()
-                for area in self._target.findChildren(QAbstractScrollArea):
-                    vp = area.viewport()
-                    if vp is not None:
-                        vp.update()
-            except RuntimeError:
-                pass
-            self._target = None
-        self._effect = None
-        self._previous_pixmap = None
-
-    @staticmethod
-    def capture_widget(container: QWidget, widget: QWidget | None,
-                       *, backdrop: Callable[[QPainter], None] | None = None) -> QPixmap | None:
-        if widget is None or not container.isVisible() or container.width() <= 0 or container.height() <= 0:
-            return None
-        try:
-            if widget.size() != container.size():
-                widget.resize(container.size())
-            if widget.layout() is not None:
-                widget.layout().activate()
-            dpr = max(1.0, float(container.devicePixelRatioF()))
-            pixmap = QPixmap(int(round(container.width() * dpr)), int(round(container.height() * dpr)))
-            pixmap.setDevicePixelRatio(dpr)
-            pixmap.fill(QColor(SURFACE) if backdrop is not None else Qt.GlobalColor.transparent)
-            prev_effect = widget.graphicsEffect()
-            was_enabled = prev_effect.isEnabled() if prev_effect is not None else False
-            if was_enabled:
-                prev_effect.setEnabled(False)
-            try:
-                if backdrop is None:
-                    widget.render(pixmap, QPoint(), flags=QWidget.RenderFlag.DrawChildren)
-                else:
-                    painter = QPainter(pixmap)
-                    try:
-                        backdrop(painter)
-                        widget.render(painter, QPoint(), QRegion(), QWidget.RenderFlag.DrawChildren)
-                    finally:
-                        painter.end()
-            finally:
-                if was_enabled:
-                    prev_effect.setEnabled(True)
-            return pixmap
-        except RuntimeError:
-            return None
-
-    def reveal(
-        self,
-        container: QWidget,
-        target: QWidget,
-        *,
-        origin: QPoint | None = None,
-        previous_pixmap: QPixmap | None = None,
-        target_pixmap: QPixmap | None = None,
-        capture: Callable[[], QPixmap | None] | None = None,
-    ) -> None:
-        self.stop()
-        if not container.isVisible() or container.width() <= 0 or container.height() <= 0:
-            return
-        self._container = container
-        self._target = target
-        self._previous_pixmap = previous_pixmap
-        container.installEventFilter(self)
-        if capture is not None and previous_pixmap is not None and not previous_pixmap.hasAlphaChannel():
-            self._show_overlay(container, QPixmap(), origin)
-        else:
-            self._effect = QGraphicsOpacityEffect(target)
-            self._effect.setOpacity(0.0)
-            target.setGraphicsEffect(self._effect)
-
-        generation = self._generation
-        if capture is None:
-            self._begin(generation, origin, target_pixmap=target_pixmap)
-        else:
-            QTimer.singleShot(0, lambda: self._begin(generation, origin, capture=capture))
-
-    def _begin(self, gen: int, origin: QPoint | None, *, target_pixmap: QPixmap | None = None,
-               capture: Callable[[], QPixmap | None] | None = None) -> None:
-        if gen != self._generation or self._container is None or self._target is None:
-            return
-        container = self._container
-        target = self._target
-        pixmap = target_pixmap
-        if pixmap is None or pixmap.isNull():
-            pixmap = capture() if capture is not None else self.capture_widget(container, target)
-        if gen != self._generation:
-            return
-        if pixmap is None or pixmap.isNull():
+    def reveal(self, container: QWidget, *, origin: QPoint | None = None,
+               backdrop: Callable[[QPainter], None] | None = None) -> None:
+        if not container.isVisible() or container.size().isEmpty() or reduced_motion(container):
             self.stop()
             return
-        if self._overlay is not None:
-            self._overlay.set_pixmap(pixmap)
-        else:
-            self._show_overlay(container, pixmap, origin)
-        self._anim.setDuration(self._duration_ms)
+        # Capture the visible composition before removing an interrupted reveal.
+        frame = self._capture_outgoing(container, backdrop)
+        self.stop()
+        if frame.isNull():
+            return
+        point = QPointF(origin if origin is not None else container.rect().center())
+        self._overlay = _RadialRevealOverlay(container, frame, point, self._feather)
+        container.installEventFilter(self)
+        self.raise_overlay()
+        self._overlay.show()
         self._anim.start()
 
-    def _show_overlay(self, container: QWidget, pixmap: QPixmap, origin: QPoint | None) -> None:
-        origin_pt = QPointF(origin) if origin is not None else QPointF(container.rect().center())
-        self._overlay = _RadialRevealOverlay(
-            container,
-            pixmap,
-            origin_pt,
-            previous_pixmap=self._previous_pixmap,
-            feather_px=self._feather_px,
-        )
-        self._previous_pixmap = None
-        self._overlay.setGeometry(container.rect())
-        self._overlay.show()
-        self._overlay.raise_()
+    @performance.timed("navigation.capture_outgoing")
+    def _capture_outgoing(self, container: QWidget, backdrop: Callable[[QPainter], None] | None) -> QImage:
+        outgoing = self._overlay
+        if outgoing is not None and outgoing.parentWidget() is container:
+            visible = outgoing.opening()
+            if visible.isEmpty():
+                return QImage(outgoing._frame)
+        else:
+            outgoing = None
+            visible = QRegion(container.rect())
+        width, height = container.width(), container.height()
+        scale = min(1.0, sqrt(self.MAX_FRAME_PIXELS / (width * height)), self.MAX_FRAME_WIDTH / width)
+        frame = QImage(max(1, int(width * scale)), max(1, int(height * scale)), QImage.Format.Format_RGB32)
+        if frame.isNull():
+            return frame
+        if outgoing is None:
+            frame.fill(QColor(SURFACE))
+        with QPainter(frame) as painter:
+            painter.scale(frame.width() / width, frame.height() / height)
+            if outgoing is not None:
+                # Preserve the area that the current sweep has yet to reach.
+                painter.drawImage(container.rect(), outgoing._frame)
+                painter.setClipRegion(visible)
+            if backdrop is not None:
+                backdrop(painter)
+            elif outgoing is not None:
+                painter.fillRect(container.rect(), QColor(SURFACE))
+            container.render(painter, visible.boundingRect().topLeft(), visible, QWidget.RenderFlag.DrawChildren)
+        return frame
 
-    def _on_step(self, value: object) -> None:
+    @property
+    def buffer_bytes(self) -> int:
+        return self._overlay.buffer_bytes if self._overlay is not None else 0
+
+    def raise_overlay(self) -> None:
+        if self._overlay is not None:
+            self._overlay.raise_()
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if self._overlay is not None and watched is self._overlay.parent():
+            if event.type() == QEvent.Type.Hide:
+                self.stop()
+            elif event.type() == QEvent.Type.Resize:
+                self._overlay.fit_parent()
+        return super().eventFilter(watched, event)
+
+    def _advance(self, value: object) -> None:
         if self._overlay is not None:
             self._overlay.set_progress(float(value))
 
-    def _on_finished(self) -> None:
-        self.stop()
+    def stop(self) -> None:
+        self._anim.stop()
+        if self._overlay is not None:
+            overlay, self._overlay = self._overlay, None
+            overlay.parent().removeEventFilter(self)
+            overlay.hide()
+            overlay.release()
+            overlay.deleteLater()
 
 
 class _ScrollAxis:

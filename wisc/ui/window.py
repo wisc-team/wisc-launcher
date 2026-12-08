@@ -8,7 +8,7 @@ from math import ceil
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QAbstractAnimation, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow,
     QPushButton, QScrollArea, QVBoxLayout, QWidget,
@@ -17,8 +17,8 @@ from PyQt6.QtWidgets import (
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    ElidedLabel, GlassButton, GlassPanel, artwork_image, asset_icon, draw_edge_glow, paint_glass,
-    paint_glass_control, reduced_motion, text_label,
+    AnchoredGlassPopup, ElidedLabel, GlassButton, GlassPanel, artwork_image, asset_icon, paint_glass,
+    paint_glass_control, text_label,
 )
 from wisc.ui.geometry import WindowGeometry
 from wisc.ui.icons import ui_pixmap
@@ -647,44 +647,16 @@ class _AccountRowButton(QAbstractButton):
         painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
 
 
-class AccountViewerPopup(QWidget):
+class AccountViewerPopup(AnchoredGlassPopup):
     """Glass popup listing all accounts for one-tap switching plus a Manage button."""
 
     account_selected = pyqtSignal(str)
     manage_requested = pyqtSignal()
-    closed = pyqtSignal()
-
-    _CARD_WIDTH = 280
-    _SHADOW_PAD_X = 12
-    _SHADOW_PAD_TOP = 8
-    _SHADOW_PAD_BOTTOM = 16
 
     def __init__(self, anchor: QWidget | None = None):
-        super().__init__(
-            anchor.window() if anchor is not None else None,
-            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
-        )
-        self._anchor = anchor
+        super().__init__(anchor, card_width=280)
         self._accent = theme.DEFAULT_ACCENT
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAutoFillBackground(False)
-        self.setFixedWidth(self._CARD_WIDTH + self._SHADOW_PAD_X * 2)
-
-        self._closing = False
-        self._target_pos = QPoint(0, 0)
-        self._anim = QVariantAnimation(self)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.valueChanged.connect(self._on_anim_step)
-        self._anim.finished.connect(self._on_anim_finished)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(
-            self._SHADOW_PAD_X + 1,
-            self._SHADOW_PAD_TOP + 1,
-            self._SHADOW_PAD_X + 1,
-            self._SHADOW_PAD_BOTTOM + 1,
-        )
-        outer.setSpacing(0)
+        outer = self._content_layout
 
         header = QWidget()
         header_layout = QHBoxLayout(header)
@@ -741,7 +713,7 @@ class AccountViewerPopup(QWidget):
         self.update()
 
     def _on_manage(self) -> None:
-        self.close_animated(animate=not reduced_motion(self))
+        self.close_animated()
         self.manage_requested.emit()
 
     def set_accounts(self, accounts: list[dict], active_id: str | None) -> None:
@@ -766,7 +738,7 @@ class AccountViewerPopup(QWidget):
         self._sync_height()
 
     def _pick(self, account_id: str) -> None:
-        self.close_animated(animate=not reduced_motion(self))
+        self.close_animated()
         self.account_selected.emit(account_id)
 
     def _sync_height(self) -> None:
@@ -774,117 +746,6 @@ class AccountViewerPopup(QWidget):
         content_h = self._list_host.sizeHint().height()
         self._scroll.setFixedHeight(min(220, max(48, content_h)))
         self.adjustSize()
-
-    def _on_anim_step(self, value: object) -> None:
-        progress = float(value)
-        offset = round((1.0 - progress) * -8.0)
-        self.move(self._target_pos.x(), self._target_pos.y() + offset)
-        self.setWindowOpacity(max(0.0, min(1.0, progress)))
-
-    def _on_anim_finished(self) -> None:
-        if self._closing:
-            self._closing = False
-            self.hide()
-            self.setWindowOpacity(1.0)
-        else:
-            self.move(self._target_pos)
-            self.setWindowOpacity(1.0)
-
-    def open_for(self, anchor: QWidget) -> None:
-        self._anchor = anchor
-        self._closing = False
-        self._anim.stop()
-        self._sync_height()
-        anchor_bottom_right = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
-        x = anchor_bottom_right.x() - (self.width() - self._SHADOW_PAD_X)
-        y = anchor_bottom_right.y() + 14 - self._SHADOW_PAD_TOP
-        screen = QApplication.screenAt(anchor_bottom_right) or QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
-            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
-        self._target_pos = QPoint(x, y)
-        if reduced_motion(self):
-            self.move(self._target_pos)
-            self.setWindowOpacity(1.0)
-            self.show()
-        else:
-            self.move(x, y - 8)
-            self.setWindowOpacity(0.0)
-            self.show()
-            self._anim.setDuration(180)
-            self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._anim.setStartValue(0.0)
-            self._anim.setEndValue(1.0)
-            self._anim.start()
-        self.raise_()
-
-    def close_animated(self, *, animate: bool = True) -> None:
-        if not self.isVisible():
-            self._closing = False
-            self._anim.stop()
-            return
-        if not animate or reduced_motion(self):
-            self._closing = False
-            self._anim.stop()
-            self.hide()
-            self.setWindowOpacity(1.0)
-            return
-        if self._closing:
-            return
-        self._closing = True
-        current = self.windowOpacity()
-        self._anim.stop()
-        self._anim.setDuration(140)
-        self._anim.setEasingCurve(QEasingCurve.Type.InCubic)
-        self._anim.setStartValue(current)
-        self._anim.setEndValue(0.0)
-        self._anim.start()
-
-    def mousePressEvent(self, event) -> None:
-        if not self.rect().contains(event.pos()):
-            if isinstance(self._anchor, AccountViewerButton):
-                local = self._anchor.mapFromGlobal(event.globalPosition().toPoint())
-                if self._anchor.rect().contains(local):
-                    self._anchor.mark_popup_dismissed_by_anchor()
-                    self.close_animated(animate=not reduced_motion(self))
-                    event.accept()
-                    return
-            self.close_animated(animate=not reduced_motion(self))
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def hideEvent(self, event) -> None:
-        self._anim.stop()
-        self._closing = False
-        if isinstance(self._anchor, AccountViewerButton):
-            local = self._anchor.mapFromGlobal(QCursor.pos())
-            if self._anchor.rect().contains(local):
-                self._anchor.mark_popup_dismissed_by_anchor()
-        super().hideEvent(event)
-        self.closed.emit()
-
-    def paintEvent(self, event) -> None:
-        card_rect = QRectF(
-            float(self._SHADOW_PAD_X),
-            float(self._SHADOW_PAD_TOP),
-            max(0.0, float(self.width() - self._SHADOW_PAD_X * 2)),
-            max(0.0, float(self.height() - self._SHADOW_PAD_TOP - self._SHADOW_PAD_BOTTOM)),
-        )
-        if card_rect.width() <= 0.0 or card_rect.height() <= 0.0:
-            return
-        painter = QPainter(self)
-        draw_edge_glow(
-            painter,
-            card_rect,
-            radius=float(theme.scaled_radius(theme.RADIUS_CARD)),
-            spread=11.0,
-            y_offset=3.0,
-            max_alpha=68,
-        )
-        paint_glass(self, painter, radius=theme.RADIUS_CARD, opacity=theme.GLASS_OPACITY, bounds=card_rect, border=True)
-        painter.end()
 
 
 class AccountViewerButton(QAbstractButton):
@@ -903,7 +764,6 @@ class AccountViewerButton(QAbstractButton):
         self._hovered = False
         self._accent = theme.DEFAULT_ACCENT
         self._popup: AccountViewerPopup | None = None
-        self._suppress_next_toggle = False
 
         self.setFixedHeight(self._HEIGHT)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -913,13 +773,6 @@ class AccountViewerButton(QAbstractButton):
         self.setFont(ui_font(theme.FONT_DETAIL, bold=True))
         self.clicked.connect(self.toggle_popup)
         self._sync_width()
-
-    def mark_popup_dismissed_by_anchor(self) -> None:
-        self._suppress_next_toggle = True
-        QTimer.singleShot(350, self._clear_suppress_toggle)
-
-    def _clear_suppress_toggle(self) -> None:
-        self._suppress_next_toggle = False
 
     def _sync_width(self) -> None:
         text_w = self.fontMetrics().horizontalAdvance(self._username)
@@ -940,7 +793,7 @@ class AccountViewerButton(QAbstractButton):
 
     def sync_appearance(self) -> None:
         if self._popup is not None:
-            self._popup.update()
+            self._popup.sync_appearance()
         self.update()
 
     def _ensure_popup(self) -> AccountViewerPopup:
@@ -959,24 +812,20 @@ class AccountViewerButton(QAbstractButton):
             self.account_switched.emit(account_id)
 
     def toggle_popup(self) -> None:
-        if self._suppress_next_toggle:
-            self._suppress_next_toggle = False
-            return
         popup = self._ensure_popup()
-        if popup.isVisible() and not popup._closing:
-            popup.close_animated(animate=not reduced_motion(self))
-            self.update()
-            return
-        from wisc.core.storage import load_accounts
+        if popup.is_open():
+            popup.close_animated()
+        else:
+            if not popup.isVisible():
+                from wisc.core.storage import load_accounts
 
-        data = load_accounts()
-        accounts = [
-            {**a, "_skin_path": a.get("_skin_path") or _resolve_account_skin_path(a)}
-            for a in data.get("accounts", []) if isinstance(a, dict)
-        ]
-        active_id = data.get("active_account_id")
-        popup.set_accounts(accounts, active_id)
-        popup.open_for(self)
+                data = load_accounts()
+                accounts = [
+                    {**a, "_skin_path": a.get("_skin_path") or _resolve_account_skin_path(a)}
+                    for a in data.get("accounts", []) if isinstance(a, dict)
+                ]
+                popup.set_accounts(accounts, data.get("active_account_id"))
+            popup.open_for(self)
         self.update()
 
     def enterEvent(self, event) -> None:
@@ -991,7 +840,7 @@ class AccountViewerButton(QAbstractButton):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        popup_open = self._popup is not None and self._popup.isVisible() and not self._popup._closing
+        popup_open = self._popup is not None and self._popup.is_open()
         paint_glass_control(
             self,
             painter,

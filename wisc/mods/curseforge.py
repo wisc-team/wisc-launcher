@@ -197,7 +197,7 @@ class CurseForgeClient(ModrinthClient):
                 "project_url": website, "source_url": links.get("sourceUrl"), "issues_url": links.get("issuesUrl"),
                 "wiki_url": links.get("wikiUrl"), "license": {"name": "See CurseForge project"},
                 "client_side": "unknown", "server_side": "unknown",
-                "gallery": [{"url": item.get("url"), "title": item.get("title", ""),
+                "gallery": [{"url": item.get("url"), "thumbnail_url": item.get("thumbnailUrl"), "title": item.get("title", ""),
                              "description": item.get("description", "")} for item in data.get("screenshots", [])]}
 
     def _file(self, data: dict, *, expected_project: str | None = None, content_type: str = "mod") -> dict:

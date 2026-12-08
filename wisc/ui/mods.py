@@ -28,11 +28,11 @@ from wisc.mods.modpacks import PackInstaller, PackPlan
 from wisc.mods.platform import ModPlatformClient
 from wisc.ui.components import (
     ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, PageHeader, SlidingTabBar,
-    StaggeredReveal, resolve_profile_icon_path, text_label,
+    SkeletonList, StaggeredReveal, resolve_profile_icon_path, text_label,
 )
 from wisc.ui.content import (
     ContentAction, ContentImages, ContentItem, ContentList, ContentPagination,
-    SkeletonList, format_downloads, format_size,
+    format_downloads, format_size,
 )
 from wisc.ui.content_details import ContentDetails, RELEASE_OPTIONS
 from wisc.ui.content_install import (
@@ -68,14 +68,14 @@ def _project_banner(hit: dict) -> str | None:
     if isinstance(gallery, list):
         for entry in gallery:
             if isinstance(entry, dict) and entry.get("featured"):
-                url = entry.get("url")
+                url = entry.get("thumbnail_url") or entry.get("url")
                 if isinstance(url, str) and url:
                     return url
         for entry in gallery:
             if isinstance(entry, str) and entry:
                 return entry
             if isinstance(entry, dict):
-                url = entry.get("url")
+                url = entry.get("thumbnail_url") or entry.get("url")
                 if isinstance(url, str) and url:
                     return url
     return None
@@ -136,7 +136,7 @@ class ModsPage(QWidget):
                  game_directory: Callable[[dict], Path] = _game_directory,
                  is_running: Callable[[], bool] = _is_running,
                  runtime_directory: Path | None = None, client: ModPlatformClient | None = None,
-                 pack_installer: PackInstaller | None = None):
+                 pack_installer: PackInstaller | None = None, layout_mode: str | None = None):
         super().__init__(parent)
         self.runner = runner
         self.client = client or ModPlatformClient()
@@ -159,7 +159,7 @@ class ModsPage(QWidget):
         self.kind = "mods"
         self.provider = "modrinth"
         self.view = "browse"
-        self._layout_mode = _load_mods_layout()
+        self._layout_mode = layout_mode if layout_mode in {"cards", "tiles"} else _load_mods_layout()
         self._modes = {key: "browse" for key, _ in CONTENT_OPTIONS}
         self._browse: dict[tuple[str, str], BrowseState] = {}
         self._installed_queries: dict[str, str] = {}
@@ -188,17 +188,17 @@ class ModsPage(QWidget):
         self._details = None
         self._detail_item: ContentItem | None = None
         self._detail_loaded = False
-        self._profile_task = LatestServiceTask(runner)
+        self._profile_task = LatestServiceTask(runner, foreground=True)
         self._context_task = LatestServiceTask(runner)
         self._scan_task = LatestServiceTask(runner)
         self._identity_task = LatestServiceTask(runner)
-        self._search_task = LatestServiceTask(runner)
+        self._search_tasks = {kind: LatestServiceTask(runner) for kind, _ in CONTENT_OPTIONS}
         self._details_task = LatestServiceTask(runner)
         self._changelog_task = LatestServiceTask(runner)
         self._check_task = LatestServiceTask(runner)
         self._banner_task = LatestServiceTask(runner)
         self._read_tasks = (self._profile_task, self._context_task, self._scan_task, self._identity_task,
-                            self._search_task, self._details_task, self._changelog_task, self._check_task,
+                            *self._search_tasks.values(), self._details_task, self._changelog_task, self._check_task,
                             self._banner_task)
         self.images = ContentImages(runner, self, mod_artwork=True)
         self._list_images = ContentImages(runner, self, mod_artwork=True)
@@ -231,6 +231,10 @@ class ModsPage(QWidget):
     @property
     def browse_state(self) -> BrowseState:
         return self._browse.setdefault((self.kind, self.provider), BrowseState())
+
+    @property
+    def _search_task(self) -> LatestServiceTask:
+        return self._search_tasks[self.kind]
 
     @property
     def can_cancel_operation(self) -> bool:
@@ -473,7 +477,8 @@ class ModsPage(QWidget):
         self._load_error = ""
         self._restore_fields()
         self._load_context(self.profile)
-        self._reveal.reveal(self.results)
+        if self.results.currentWidget() is self.list:
+            self.list.reveal_wave()
 
     def _provider_changed(self) -> None:
         provider = self.provider_selector.currentData()
@@ -626,6 +631,7 @@ class ModsPage(QWidget):
 
     def _load_context(self, profile: dict | None, *, fresh: bool = False) -> None:
         changed = _profile_key(profile) != _profile_key(self.profile)
+        self._context_task.invalidate()
         self._search_task.invalidate()
         self._scan_task.invalidate()
         self._identity_task.invalidate()
@@ -641,12 +647,20 @@ class ModsPage(QWidget):
             self.local_packs = []
             self._updates.clear()
             self._update_summary = ""
-            for state in self._browse.values():
-                state.hits, state.offset, state.total, state.scroll, state.loaded_key = [], 0, 0, 0, None
+            for (kind, _), state in self._browse.items():
+                if kind != "modpacks":
+                    state.hits, state.offset, state.total, state.scroll, state.loaded_key = [], 0, 0, 0, None
         self.profile = dict(profile) if profile else None
         self.manager = self.content_manager = None
-        self._scanning = bool(profile)
         kind = self.kind
+        self._scanning = bool(profile) and kind != "modpacks"
+        if kind == "modpacks" and self._active:
+            # The modpack catalog has no dependency on the selected instance or its disk.
+            self._load_browse()
+            self._fetch_installed_banners()
+            if self._detail_item is not None and not self._detail_loaded:
+                self._load_details()
+            return
         self._render()
         if not self._active:
             self._scanning = False
@@ -663,7 +677,8 @@ class ModsPage(QWidget):
             manager, content_manager = None, None
             if kind == "mods" and profile.get("is_instance"):
                 if directory not in self._managers:
-                    self._managers[directory] = ModManager(directory, runtime_directory=self._runtime_directory or _runtime_directory())
+                    self._managers[directory] = ModManager(
+                        directory, runtime_directory=self._runtime_directory or _runtime_directory(), defer_artwork=True)
                     if len(self._managers) > 8:
                         self._managers.popitem(last=False)
                 manager = self._managers[directory]
@@ -985,7 +1000,7 @@ class ModsPage(QWidget):
                 self._updating_list = False
             if not was_list:
                 self.list.reveal_wave()
-        elif loading and usable:
+        elif loading:
             self.results.setCurrentWidget(self.skeleton)
         else:
             self.results.setCurrentWidget(self.empty)
@@ -1068,7 +1083,7 @@ class ModsPage(QWidget):
         return hasattr(self, "body") and self._details is not None and self.body.currentWidget() is self._details
 
     def close_details(self) -> None:
-        if not hasattr(self, "body"):
+        if self._detail_item is None:
             return
         self._details_task.invalidate()
         self._changelog_task.invalidate()
@@ -1754,7 +1769,8 @@ class ModsPage(QWidget):
         self.images.set_visible(True)
         if not self._busy:
             self._reload_profiles()
-        self._render()
+        else:
+            self._render()
         if self._pending_review is not None and not self._busy and self._review is None:
             pending = self._pending_review
             self._pending_review = None

@@ -550,6 +550,7 @@ class OptionsPage(QWidget):
         updater=None,
         progress: Callable[[str | None, int | None], None] | None = None,
         curseforge: CurseForgeClient | None = None,
+        settings: dict[str, object] | None = None,
     ):
         super().__init__(parent)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -557,7 +558,7 @@ class OptionsPage(QWidget):
         self._colors = colors
         self._updater = updater
         self._progress_callback = progress
-        self._settings = load_settings()
+        self._settings = dict(settings) if settings is not None else load_settings()
         self._curseforge = curseforge
         self._curseforge_token: int | None = None
         self._cards: list[OptionCard] = []

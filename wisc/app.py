@@ -26,7 +26,8 @@ from wisc.core.paths import ASSETS_DIR
 from wisc.core.themes import get_theme_names
 from wisc.ui import performance, theme
 from wisc.ui.components import (
-    ArtworkBackground, RadialPageReveal, SmoothScrollFilter, StaggeredReveal, resolve_profile_icon_path, text_label,
+    ArtworkBackground, PageHeader, RadialPageReveal, SkeletonList, SmoothScrollFilter, StaggeredReveal,
+    resolve_profile_icon_path, text_label,
 )
 from wisc.ui.home import HomePage, HomeProfile
 from wisc.ui.icons import refresh_themed_icons
@@ -45,6 +46,14 @@ from wisc.ui.window import ChromeBorderOverlay, ChromeJoin, FramelessWindow, Sid
 if TYPE_CHECKING:
     from wisc.mods.curseforge import CurseForgeClient
     from wisc.services.discord_presence import DiscordPresence
+
+
+_TAB_PAGES = {
+    "installations": ("library", "Library"),
+    "skins": ("skins", "Skins"),
+    "mods": ("mods", "Mods & Modpacks"),
+    "options": ("options", "Settings"),
+}
 
 
 def preview_profiles() -> list[HomeProfile]:
@@ -211,17 +220,15 @@ class _ContentBackdrop(QWidget):
             self._cache = self._cache_key = None
         self.update()
 
-    def set_home_gradient(self, enabled: bool) -> None:
-        enabled = bool(enabled)
-        if self._home_gradient == enabled:
+    def set_home_gradient(self, enabled: bool, *, animate: bool = True) -> None:
+        target = float(enabled)
+        if self._home_gradient == enabled and (animate or self._home_gradient_progress == target):
             return
         self._home_gradient = enabled
-        target = 1.0 if enabled else 0.0
-        if not self.isVisible() or self._background.appearance.reduce_motion:
-            self._home_gradient_anim.stop()
+        self._home_gradient_anim.stop()
+        if not animate or not self.isVisible() or self._background.appearance.reduce_motion:
             self._on_home_gradient_step(target)
             return
-        self._home_gradient_anim.stop()
         self._home_gradient_anim.setStartValue(self._home_gradient_progress)
         self._home_gradient_anim.setEndValue(target)
         self._home_gradient_anim.start()
@@ -262,15 +269,56 @@ class _ContentBackdrop(QWidget):
         self._cache_key = None if fading else key
         return img
 
+    def paint_home_gradient(self, painter: QPainter) -> None:
+        if self._home_gradient_progress > 0.005 and (cache := self._ensure_cache()) is not None:
+            painter.save()
+            painter.setOpacity(self._home_gradient_progress)
+            painter.drawImage(0, 0, cache)
+            painter.restore()
+
     def paintEvent(self, event) -> None:
         if self._home_gradient_progress > 0.005:
-            cache = self._ensure_cache()
-            if cache is not None:
-                painter = QPainter(self)
-                painter.setOpacity(self._home_gradient_progress)
-                painter.drawImage(0, 0, cache)
-                painter.end()
+            with QPainter(self) as painter:
+                self.paint_home_gradient(painter)
         super().paintEvent(event)
+
+
+class _TabLoadingPage(QWidget):
+    painted = pyqtSignal(int)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._ticket: int | None = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(*theme.PAGE_MARGINS)
+        layout.setSpacing(theme.PAGE_SPACING)
+        self._heading = PageHeader("")
+        self._skeleton = SkeletonList()
+        self._error = text_label("", theme.FONT_BODY, muted=True)
+        self._error.setAlignment(Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(self._heading)
+        layout.addWidget(self._skeleton, 1)
+        layout.addWidget(self._error, 1)
+
+    def begin(self, title: str, mode: str, ticket: int) -> None:
+        self._ticket = ticket
+        self._heading.title.setText(title)
+        self._error.hide()
+        self._skeleton.set_layout_mode(mode)
+        self._skeleton.show()
+        self.update()
+
+    def fail(self) -> None:
+        self._ticket = None
+        self._skeleton.hide()
+        self._error.setText("Could not open this page. Select the tab to retry.")
+        self._error.show()
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._ticket is not None:
+            ticket, self._ticket = self._ticket, None
+            self.painted.emit(ticket)
 
 
 class QtLauncherWindow(FramelessWindow):
@@ -311,18 +359,20 @@ class QtLauncherWindow(FramelessWindow):
         self._external_sync_timer.timeout.connect(self._poll_external_profiles)
         self._external_sources_stamp = None
         self._external_sync_token: int | None = None
-        self._loading_page = None
+        self._loading_page: _TabLoadingPage | None = None
+        self._loading_ticket = 0
+        self._loading_painted = False
         self._pending_options_subpage: str | None = None
         self._requested_mod_profile = None
         self._launch_token: int | None = None
         self._game_running = False
-        self._focus_search_attempts = 0
+        self._focus_search_page: str | None = None
         self._launch_cancel: threading.Event | None = None
         self._last_launch_context: dict[str, object] = {}
         self._pending_crash_summary: tuple[str, str] | None = None
         self._closing = False
         self._explicit_preview = (not defer_startup) and (profiles is not None)
-        self.services = ServiceRunner(self)
+        self.services = ServiceRunner(self, reserve_foreground=True)
         self.log_line_received.connect(self._append_log_line)
         from wisc.services import launcher as _launcher_service
 
@@ -533,7 +583,8 @@ class QtLauncherWindow(FramelessWindow):
             from wisc.ui.mods import ModsPage
             self._mods = ModsPage(self.services, self._colors,
                                   selected_profile=lambda: getattr(self.home.selected_profile, "id", None),
-                                  client=ModPlatformClient(curseforge=self._curseforge_client()))
+                                  client=ModPlatformClient(curseforge=self._curseforge_client()),
+                                  layout_mode=str(self._settings.get("mods_layout", "cards")))
             self._mods.progress_changed.connect(self._content_progress_changed)
             self._mods.loading_changed.connect(self._content_loading_changed)
             self._mods.body.currentChanged.connect(lambda _index: self._sync_back_button())
@@ -750,6 +801,7 @@ class QtLauncherWindow(FramelessWindow):
                 updater=self.updater,
                 progress=self._report_options_progress,
                 curseforge=self._curseforge_client(),
+                settings=self._settings,
             )
             self._options.theme_requested.connect(self.apply_theme)
             self._options.accounts_changed.connect(self._refresh_home_account)
@@ -810,24 +862,13 @@ class QtLauncherWindow(FramelessWindow):
         QShortcut(QKeySequence("Ctrl+L"), self).activated.connect(self._show_logs)
 
     def _focus_search(self) -> None:
-        if self._current_page == "installations" and self._library is not None:
-            self._library.focus_search()
-            return
-        if self._current_page == "mods" and self._mods is not None:
-            self._mods.focus_search()
-            return
-        self.navigate("installations")
-        self._focus_search_attempts = 0
-        QTimer.singleShot(150, self._focus_search_when_ready)
-
-    def _focus_search_when_ready(self) -> None:
-        if self._library is not None:
-            self._library.focus_search()
-            return
-        # The Library builds on the service worker; wait for it instead of losing focus.
-        self._focus_search_attempts += 1
-        if self._focus_search_attempts < 12:
-            QTimer.singleShot(250, self._focus_search_when_ready)
+        target = "mods" if self._current_page == "mods" else "installations"
+        widget = self._mods if target == "mods" else self._library
+        if widget is not None and self.pages.currentWidget() is widget:
+            widget.focus_search()
+        else:
+            self._focus_search_page = target
+            self.navigate(target)
 
     def _report_options_progress(self, label: str | None, value: int | None = None) -> None:
         if label:
@@ -842,15 +883,17 @@ class QtLauncherWindow(FramelessWindow):
             self.progress_host.set_operation("options-java", None)
 
     def _apply_page_backdrop(self, page: str) -> None:
-        self.background.set_frosted(page != "home")
+        # Switch the backdrop under the page sweep to avoid full-window fades on every frame.
+        self.background.set_frosted(page != "home", animate=False)
         if hasattr(self, "_content_container"):
-            self._content_container.set_home_gradient(page == "home")
+            self._content_container.set_home_gradient(page == "home", animate=False)
 
     def _performance_buffers(self) -> dict[str, int]:
         buffers = {}
         if images := getattr(self.services, "_image_store", None):
             buffers["image_cache"] = images.bytes
             buffers["mods_image_cache"] = images.mod_bytes
+            buffers["mods_banner_preview_cache"] = images.warm_banner_bytes
             buffers["image_downloads_waiting_to_decode"] = sum(
                 len(images.requests[key].payload or b"") for key in images.queue
             )
@@ -870,69 +913,47 @@ class QtLauncherWindow(FramelessWindow):
             background = self.background
             artwork_frames = (*background._frames.values(), *background._artwork_prev_frames.values())
             buffers["composed_artwork"] = sum(frame.width() * frame.height() * 4 for frame in artwork_frames)
+            buffers["tab_reveal"] = self._tab_reveal.buffer_bytes
             if gradient := self._content_container._cache:
                 buffers["home_gradient"] = gradient.sizeInBytes()
-            if overlay := self._tab_reveal._overlay:
-                buffers["transition"] = sum(image.width() * image.height() * 4 for image in (
-                    overlay._pixmap, overlay._previous_pixmap, overlay._new_buffer, overlay._old_buffer,
-                ) if image is not None)
         return buffers
 
-    @performance.timed("navigation.capture")
-    def _capture_page_for_reveal(self, widget: QWidget | None) -> "QPixmap | None":
-        def paint_backdrop(painter: QPainter) -> None:
-            origin = self.background.mapFromGlobal(self.pages.mapToGlobal(QPoint(0, 0)))
-            painter.save()
-            painter.translate(-origin.x(), -origin.y())
-            self.background.paint_artwork(painter, frosted=(widget is not self.home))
-            painter.restore()
-            if widget is self.home and (cache := self._content_container._ensure_cache()) is not None:
-                painter.drawImage(0, 0, cache)
-
-        return RadialPageReveal.capture_widget(self.pages, widget, backdrop=paint_backdrop)
+    def _paint_tab_backdrop(self, painter: QPainter) -> None:
+        painter.save()
+        painter.translate(-self.pages.mapTo(self.background, QPoint()))
+        self.background.paint_current_artwork(painter)
+        painter.restore()
+        painter.save()
+        painter.translate(-self.pages.mapTo(self._content_container, QPoint()))
+        self._content_container.paint_home_gradient(painter)
+        painter.restore()
 
     def _show_page(self, page: str, target: QWidget) -> None:
-        self._tab_reveal.stop()
         self._apply_page_backdrop(page)
-        previous = self.pages.currentWidget()
-        animate = not self.background.appearance.reduce_motion
-        previous_pixmap = (
-            self._capture_page_for_reveal(previous)
-            if animate and previous not in (None, target, self._loading_page)
-            else None
-        )
         self.pages.setCurrentWidget(target)
-        performance.mark("navigation.visible")
-        if animate:
-            self._tab_reveal.reveal(
-                self.pages, target, origin=self._nav_origin(page, self.pages),
-                previous_pixmap=previous_pixmap, capture=lambda: self._capture_page_for_reveal(target),
-            )
+        self._tab_reveal.raise_overlay()
+        loading = target is self._loading_page
+        performance.mark("navigation.visible", page=page, loading=loading)
+        if not loading and self._focus_search_page == page:
+            self._focus_search_page = None
+            target.focus_search()
 
-    def _ensure_loading_page(self) -> QWidget:
+    def _show_loading_page(self, page: str, title: str) -> None:
         if self._loading_page is None:
-            self._loading_page = QWidget()
-            loading_layout = QVBoxLayout(self._loading_page)
-            loading_layout.setContentsMargins(*theme.PAGE_MARGINS)
-            loading_layout.setSpacing(theme.PAGE_SPACING)
-            self._loading_label = text_label("", theme.FONT_BODY, muted=True)
-            loading_layout.addWidget(self._loading_label)
-            loading_layout.addStretch(1)
+            self._loading_page = _TabLoadingPage()
+            self._loading_page.painted.connect(self._loading_page_painted, Qt.ConnectionType.QueuedConnection)
             self.pages.addWidget(self._loading_page)
-        return self._loading_page
+        self._loading_ticket += 1
+        self._loading_painted = False
+        mode = str(self._settings.get("mods_layout", "cards")) if page == "mods" else "tiles"
+        self._loading_page.begin(title, mode, self._loading_ticket)
+        self._show_page(page, self._loading_page)
 
     @performance.timed("navigation.request")
     def navigate(self, page: str) -> None:
         if self._closing or not self._home_ready:
             return
-        attributes = {
-            "home": "home",
-            "installations": "library",
-            "skins": "skins",
-            "mods": "mods",
-            "options": "options",
-        }
-        if page not in attributes:
+        if page != "home" and page not in _TAB_PAGES:
             self.page_requested.emit(page)
             return
         if page == self._current_page and self.pages.currentWidget() not in (
@@ -940,23 +961,34 @@ class QtLauncherWindow(FramelessWindow):
         ):
             return
         self._current_page = page
+        if self._focus_search_page != page:
+            self._focus_search_page = None
+        if page != "options":
+            self._pending_options_subpage = None
+        if page != "mods":
+            self._requested_mod_profile = None
         performance.action("page." + page)
+        if page == "home":
+            widget = self.home
+        else:
+            attribute, title = _TAB_PAGES[page]
+            widget = getattr(self, "_" + attribute)
+            if widget is None and attribute not in self._prepared_modules and page not in self._preparations:
+                self._start_preparation(page, attribute)
+        self._tab_reveal.reveal(
+            self.pages, origin=self._nav_origin(page, self.pages), backdrop=self._paint_tab_backdrop,
+        )
         if self.presence is not None:
             self.presence.set_page("settings" if page == "options" else ("library" if page == "installations" else page))
         self.title_bar.set_current_page(page)
         self.side_rail.set_current_page(page, animate=not self.background.appearance.reduce_motion)
-        attribute = attributes[page]
         self.progress_host.set_operation("navigation", None)
-        if page == "home" or getattr(self, "_" + attribute) is not None or attribute in self._prepared_modules:
+        if widget is not None:
+            self._show_page(page, widget)
             if page == "home":
                 self._refresh_home_account()
-            self._show_page(page, getattr(self, attribute))
-            return
-        title = {"library": "Library", "skins": "Skins", "mods": "Mods & Modpacks", "options": "Settings"}[attribute]
-        self.progress_host.set_operation("navigation", title, priority=10, show_text=False)
-        if page in self._preparations:
-            return
-        self._start_preparation(page, attribute)
+        else:
+            self._show_loading_page(page, title)
 
     def _nav_origin(self, page: str, target_widget: QWidget) -> QPoint | None:
         button = self.side_rail.buttons.get(page)
@@ -999,35 +1031,53 @@ class QtLauncherWindow(FramelessWindow):
             return
 
     def _start_preparation(self, page: str, attribute: str) -> None:
-        def ready(module) -> None:
+        def ready(_module) -> None:
             self._preparations.pop(page, None)
             self._prepared_modules.add(attribute)
-            if not self._closing and self._current_page == page:
-                self.progress_host.set_operation("navigation", None)
-                try:
-                    target_widget = getattr(self, attribute)
-                    if page == "options" and self._pending_options_subpage:
-                        subpage = self._pending_options_subpage
-                        self._pending_options_subpage = None
-                        target_widget.show_subpage(subpage, animate=False)
-                    self._show_page(page, target_widget)
-                except Exception as error:
-                    failed(error)
+            self._finish_loading_page(page)
 
         def failed(error: Exception) -> None:
             self._preparations.pop(page, None)
-            if not self._closing and self._current_page == page:
-                self.progress_host.set_operation("navigation", None)
-                self._apply_page_backdrop(page)
-                loading = self._ensure_loading_page()
-                self._loading_label.setText("Could not open this page. Select the tab to retry.")
-                self._tab_reveal.stop()
-                self.pages.setCurrentWidget(loading)
+            self._page_loading_failed(page, error)
 
         # Imports prepare Python code on a worker; QWidget creation stays on Qt's thread.
         self._preparations[page] = self.services.submit(
-            lambda: importlib.import_module("wisc.ui." + attribute), ready, failed,
+            lambda: importlib.import_module("wisc.ui." + attribute), ready, failed, foreground=True,
         )
+
+    def _loading_page_painted(self, ticket: int) -> None:
+        if self._closing or ticket != self._loading_ticket or self.pages.currentWidget() is not self._loading_page:
+            return
+        self._loading_painted = True
+        performance.mark("navigation.skeleton_painted", page=self._current_page)
+        self._finish_loading_page(self._current_page)
+
+    def _finish_loading_page(self, page: str) -> None:
+        if (self._closing or self._current_page != page or not self._loading_painted
+                or self.pages.currentWidget() is not self._loading_page):
+            return
+        attribute = _TAB_PAGES[page][0]
+        if attribute not in self._prepared_modules:
+            return
+        self._loading_painted = False
+        try:
+            widget = self._build_tab(attribute)
+            self._show_page(page, widget)
+            if page == "options" and self._pending_options_subpage:
+                subpage, self._pending_options_subpage = self._pending_options_subpage, None
+                widget.show_subpage(subpage, animate=False)
+        except Exception as error:
+            self._page_loading_failed(page, error)
+
+    @performance.timed("navigation.build_page")
+    def _build_tab(self, attribute: str) -> QWidget:
+        return getattr(self, attribute)
+
+    def _page_loading_failed(self, page: str, error: Exception) -> None:
+        if not self._closing and self._current_page == page and self.pages.currentWidget() is self._loading_page:
+            performance.mark("navigation.failed", page=page, error=type(error).__name__)
+            self._loading_painted = False
+            self._loading_page.fail()
 
     def _warm_library_modules(self) -> None:
         if not self._closing and self._library is None and "library" not in self._prepared_modules and "installations" not in self._preparations:

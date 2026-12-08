@@ -6,7 +6,7 @@ from pathlib import Path
 import uuid
 
 from PyQt6.QtCore import QSize, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QIcon, QPixmap
+from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -104,6 +104,7 @@ class ProfileEditorPage(QWidget):
 
         # === LEFT COLUMN: Live Preview + 4x4 Icon Grid ===
         left_col = QVBoxLayout()
+        left_col.setContentsMargins(0, 0, 0, 0)
         left_col.setSpacing(14)
 
         self._preview_card = ProfileCard(
@@ -121,20 +122,28 @@ class ProfileEditorPage(QWidget):
 
         self.icon_panel = GlassPanel(radius=theme.RADIUS_CARD)
         self.icon_panel.setObjectName("profileIconPanel")
+        self.icon_panel.setStyleSheet("""
+            QPushButton#profileIconTile, QPushButton#profileBannerReset {
+                padding: 0;
+            }
+        """)
         icon_layout = QVBoxLayout(self.icon_panel)
-        icon_layout.setContentsMargins(14, 14, 14, 14)
+        icon_padding = 14
+        icon_layout.setContentsMargins(icon_padding, icon_padding, icon_padding, icon_padding)
         icon_layout.setSpacing(10)
         icon_layout.addWidget(text_label("Profile icon", theme.FONT_DETAIL, muted=True))
 
+        icon_columns = 4
+        tile_size = theme.FIELD_HEIGHT
         icon_grid = QGridLayout()
-        icon_grid.setSpacing(8)
+        icon_grid.setSpacing(theme.TOOLBAR_GAP)
         self._icon_buttons: dict[str, GlassButton] = {}
         self._icon_group = QButtonGroup(self)
         self._icon_group.setExclusive(True)
-        for idx, (label, path) in enumerate(bundled_profile_icons()[:16]):
+        for idx, (label, path) in enumerate(bundled_profile_icons()[:icon_columns ** 2]):
             btn = GlassButton()
             btn.setObjectName("profileIconTile")
-            btn.setFixedSize(48, 48)
+            btn.setFixedSize(tile_size, tile_size)
             pixmap = QPixmap(str(path)).scaled(
                 34,
                 34,
@@ -149,7 +158,7 @@ class ProfileEditorPage(QWidget):
             btn.clicked.connect(lambda checked=False, name=path.name: self._set_icon(name))
             self._icon_group.addButton(btn)
             self._icon_buttons[path.name] = btn
-            icon_grid.addWidget(btn, idx // 4, idx % 4)
+            icon_grid.addWidget(btn, *divmod(idx, icon_columns))
         icon_layout.addLayout(icon_grid)
 
         custom_icon_btn = GlassButton("Custom image\u2026")
@@ -159,14 +168,17 @@ class ProfileEditorPage(QWidget):
         icon_layout.addWidget(custom_icon_btn)
 
         banner_row = QHBoxLayout()
-        banner_row.setSpacing(6)
+        banner_row.setSpacing(theme.TOOLBAR_GAP)
         custom_banner_btn = GlassButton("Custom banner\u2026")
         custom_banner_btn.setFixedHeight(theme.COMPACT_HEIGHT)
         bind_button_icon(custom_banner_btn, "image", size=theme.ICON_BTN)
         custom_banner_btn.clicked.connect(self._browse_custom_banner)
         banner_row.addWidget(custom_banner_btn, 1)
-        self.clear_banner_btn = GlassButton("Reset")
-        self.clear_banner_btn.setFixedHeight(theme.COMPACT_HEIGHT)
+        self.clear_banner_btn = GlassButton()
+        self.clear_banner_btn.setObjectName("profileBannerReset")
+        self.clear_banner_btn.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
+        self.clear_banner_btn.setToolTip("Reset custom banner")
+        self.clear_banner_btn.setAccessibleName("Reset custom banner")
         bind_button_icon(self.clear_banner_btn, "rotate-ccw", size=theme.ICON_BTN)
         self.clear_banner_btn.clicked.connect(self._clear_custom_banner)
         self.clear_banner_btn.setVisible(False)
@@ -177,7 +189,8 @@ class ProfileEditorPage(QWidget):
         left_col.addStretch(1)
 
         left_widget = QWidget()
-        left_widget.setFixedWidth(252)
+        grid_width = icon_columns * tile_size + (icon_columns - 1) * icon_grid.spacing()
+        left_widget.setFixedWidth(grid_width + 2 * icon_padding)
         left_widget.setLayout(left_col)
         columns.addWidget(left_widget, 0, Qt.AlignmentFlag.AlignTop)
 
@@ -187,7 +200,6 @@ class ProfileEditorPage(QWidget):
 
         self.form_panel = GlassPanel(radius=theme.RADIUS_CARD)
         self.form_panel.setObjectName("profileFormPanel")
-        self._apply_form_field_styles()
         form = QVBoxLayout(self.form_panel)
         form.setContentsMargins(20, 18, 20, 20)
         form.setSpacing(14)
@@ -281,6 +293,7 @@ class ProfileEditorPage(QWidget):
             theme.FONT_DETAIL,
             muted=True,
         )
+        self.instance_hint.setWordWrap(True)
         self.instance_hint.setVisible(False)
         form.addWidget(self.instance_hint)
 
@@ -349,38 +362,11 @@ class ProfileEditorPage(QWidget):
         scroll.setWidget(scroll_body)
         root.addWidget(scroll, 1)
 
-    def _apply_form_field_styles(self) -> None:
-        accent = self._colors["btn_primary"]
-        accent_text = self._colors["btn_primary_text"]
-        accent_color = QColor(accent)
-        tile_fill = f"rgba({accent_color.red()}, {accent_color.green()}, {accent_color.blue()}, 44)"
-        self.icon_panel.setStyleSheet(f"""
-            QWidget#profileIconPanel QPushButton#profileIconTile {{
-                padding: 0px;
-            }}
-            QWidget#profileIconPanel QPushButton#profileIconTile:checked {{
-                background: {tile_fill};
-                border: 2px solid {accent};
-            }}
-        """)
-        self.form_panel.setStyleSheet(f"""
-            QWidget#profileFormPanel QLineEdit {{
-                border-radius: {theme.scaled_radius(theme.RADIUS_FIELD):g}px;
-                padding: 0 12px;
-            }}
-            QWidget#profileFormPanel QPushButton[checkable="true"]:checked {{
-                background: {accent};
-                color: {accent_text};
-                font-weight: 600;
-            }}
-        """)
-
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._colors = colors
         accent = colors["btn_primary"]
         self.snapshots_switch.set_accent(accent)
         self.instance_switch.set_accent(accent)
-        self._apply_form_field_styles()
         self._refresh_preview()
 
     def open_profile(

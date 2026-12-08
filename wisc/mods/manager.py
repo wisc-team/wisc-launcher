@@ -32,8 +32,8 @@ except ImportError:  # Python 3.10
         tomllib = None
 
 import requests
-from PIL import Image, UnidentifiedImageError
 from wisc.core import net as core_net
+from wisc.core.archive_icon import ArchiveIcon, MAX_ICON_BYTES, MAX_ICON_PIXELS
 from wisc.core.paths import launcher_data_dir
 
 from wisc.mods.compatibility import (fabric_loader_satisfies, mod_version_satisfies,
@@ -45,9 +45,7 @@ SUPPORTED_LOADERS = {"fabric", "forge", "neoforge", "quilt"}
 MAX_JAR_BYTES = 512 * 1024 * 1024
 MAX_PACK_BYTES = 2 * 1024 * 1024 * 1024
 MAX_PACK_METADATA_BYTES = 64 * 1024 * 1024
-MAX_ICON_BYTES = 2 * 1024 * 1024
 ICON_THUMBNAIL_SIZE = 128
-MAX_ICON_PIXELS = 16 * 1024 * 1024
 MAX_BUNDLED_JAR_BYTES = 32 * 1024 * 1024
 MAX_BUNDLED_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_BUNDLED_FILES = 128
@@ -196,7 +194,7 @@ class LocalMod:
     mod_id: str = ""
     project_id: str = ""
     version_id: str = ""
-    icon: bytes | None = None
+    icon: ArchiveIcon | bytes | None = None
     mod_ids: tuple[str, ...] = ()
     pack_owned: bool = False
 
@@ -321,10 +319,10 @@ def primary_content_file(version: dict) -> dict:
     return file
 
 
-def _archive_icon(jar: zipfile.ZipFile, reference) -> bytes | None:
-    """Read a bounded raster icon from the JAR without extracting files."""
+def _archive_icon_member(jar: zipfile.ZipFile, reference) -> str | None:
+    """Find an eligible archive entry without loading its contents."""
     if isinstance(reference, dict):
-        choices = [(abs(int(size) - 128), path) for size, path in reference.items()
+        choices = [(abs(int(size) - ICON_THUMBNAIL_SIZE), path) for size, path in reference.items()
                    if re.fullmatch(r"\d{1,5}", str(size)) and isinstance(path, str)]
         reference = min(choices)[1] if choices else None
     if not isinstance(reference, str):
@@ -334,27 +332,29 @@ def _archive_icon(jar: zipfile.ZipFile, reference) -> bytes | None:
         return None
     try:
         info = jar.getinfo(name)
-        if info.is_dir() or info.file_size > MAX_ICON_BYTES:
-            return None
-        data = jar.read(info)
-        if (data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a"))
-                or (data.startswith(b"RIFF") and data[8:12] == b"WEBP")):
-            # This runs in the scan worker. Sending a full-resolution logo to
-            # Flutter repeatedly decodes it whenever the mod row is mounted.
-            with Image.open(io.BytesIO(data)) as icon:
-                if icon.width * icon.height > MAX_ICON_PIXELS:
-                    return None
-                if max(icon.size) <= ICON_THUMBNAIL_SIZE and not getattr(icon, "is_animated", False):
-                    return data
-                icon.thumbnail((ICON_THUMBNAIL_SIZE, ICON_THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
-                thumbnail = icon.convert("RGBA")
-                output = io.BytesIO()
-                thumbnail.save(output, format="PNG")
-                return output.getvalue()
-    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile,
-            UnidentifiedImageError, Image.DecompressionBombError):
+        if not info.is_dir() and info.file_size <= MAX_ICON_BYTES:
+            return name
+    except KeyError:
         pass
     return None
+
+
+def _archive_icon_bytes(source: ArchiveIcon) -> bytes | None:
+    from PIL import Image
+
+    try:
+        data = source.read()
+        with Image.open(io.BytesIO(data)) as icon:
+            if icon.width * icon.height > MAX_ICON_PIXELS:
+                return None
+            if max(icon.size) <= ICON_THUMBNAIL_SIZE and not getattr(icon, "is_animated", False):
+                return data
+            icon.thumbnail((ICON_THUMBNAIL_SIZE, ICON_THUMBNAIL_SIZE), Image.Resampling.LANCZOS)
+            output = io.BytesIO()
+            icon.convert("RGBA").save(output, format="PNG")
+            return output.getvalue()
+    except (KeyError, OSError, ValueError, RuntimeError, zipfile.BadZipFile, Image.DecompressionBombError):
+        return None
 
 
 def _mod_json(payload: bytes, manifest: str) -> object:
@@ -400,7 +400,7 @@ def _metadata(path: Path | io.BytesIO) -> dict:
                         "license": data.get("license") or "",
                         "links": data.get("contact") or {},
                         "dependencies": data.get("depends") or data.get("dependencies") or {},
-                        "icon": _archive_icon(jar, data.get("icon") or data.get("logoFile")),
+                        "icon_member": _archive_icon_member(jar, data.get("icon") or data.get("logoFile")),
                     }
                 if name == "fabric.mod.json" and entries:
                     dependencies = entries[0].get("depends", {})
@@ -438,7 +438,7 @@ def _metadata(path: Path | io.BytesIO) -> dict:
                 if match and "${" not in match[1]:
                     result[target] = match[1]
             logo = re.search(r'(?m)^\s*logoFile\s*=\s*["\']([^"\'\r\n]*)["\']', display)
-            result["icon"] = _archive_icon(jar, logo[1] if logo else None)
+            result["icon_member"] = _archive_icon_member(jar, logo[1] if logo else None)
             description = re.search(r"(?ms)^\s*description\s*=\s*'''(.*?)'''", display)
             if description:
                 result["description"] = description[1].strip()
@@ -1320,7 +1320,8 @@ class ModrinthClient:
 
 
 class ModManager:
-    def __init__(self, game_directory: Path, *, runtime_directory: Path | None = None):
+    def __init__(self, game_directory: Path, *, runtime_directory: Path | None = None,
+                 defer_artwork: bool = False):
         self.game_directory = Path(game_directory).resolve()
         self.runtime_directory = Path(runtime_directory).resolve() if runtime_directory is not None else None
         self.mods_directory = self.game_directory / "mods"
@@ -1330,7 +1331,19 @@ class ModManager:
         self.identities_path = self.data_directory / "mod-identities.json"
         self.updates_path = self.data_directory / "mod-updates.json"
         self._lock = _directory_lock(self.game_directory)
+        self._defer_artwork = defer_artwork
         self._metadata_cache: dict[tuple, dict] = {}
+
+    def _mod_icon(self, metadata: dict, path: Path, stamp: os.stat_result) -> ArchiveIcon | bytes | None:
+        member = metadata.get("icon_member")
+        if not member:
+            return None
+        source = ArchiveIcon(path, member, stamp.st_mtime_ns, stamp.st_size)
+        if self._defer_artwork:
+            return source
+        if "icon" not in metadata:
+            metadata["icon"] = _archive_icon_bytes(source)
+        return metadata["icon"]
 
     def runtime_mods(self, version_id: str) -> tuple[tuple[dict, ...], tuple[tuple[str, str], ...] | None]:
         """Read mod providers from this version's actual inherited launch classpath."""
@@ -1991,7 +2004,7 @@ class ModManager:
                     description=metadata.get("description", ""), enabled=not path.name.lower().endswith(".disabled"),
                     size=stat.st_size, mod_id=metadata.get("mod_id", ""),
                     project_id=managed.get("project_id", ""), version_id=managed.get("version_id", ""),
-                    icon=metadata.get("icon"),
+                    icon=self._mod_icon(metadata, path, stat),
                     mod_ids=metadata.get("mod_ids", ()),
                     pack_owned=base.casefold() in pack_files,
                 ))
@@ -2021,7 +2034,13 @@ class ModManager:
         with self._lock:
             self.recover_pending()
             path = self._path(filename)
-            return {**_metadata(path), "filename": filename, "size": path.stat().st_size,
+            stamp = path.stat()
+            metadata = _metadata(path)
+            icon = self._mod_icon(metadata, path, stamp)
+            if "icon_member" in metadata:
+                del metadata["icon_member"]
+                metadata["icon"] = icon
+            return {**metadata, "filename": filename, "size": stamp.st_size,
                     "sha512": _digest(path), "enabled": not filename.lower().endswith(".disabled")}
 
     def remove(self, filename: str) -> str:

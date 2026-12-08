@@ -4,18 +4,18 @@ from dataclasses import dataclass
 import re
 
 from PyQt6.QtCore import (
-    QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRectF, QSignalBlocker, QSize, Qt, QTimer, QVariantAnimation,
+    QAbstractAnimation, QEasingCurve, QEvent, QPoint, QRectF, QSignalBlocker, QSize, Qt, QVariantAnimation,
     pyqtSignal,
 )
-from PyQt6.QtGui import QColor, QCursor, QLinearGradient, QPainter, QPainterPath, QPen
+from PyQt6.QtGui import QColor, QLinearGradient, QPainter, QPainterPath, QPen
 from PyQt6.QtWidgets import (
-    QAbstractButton, QApplication, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea, QVBoxLayout,
+    QAbstractButton, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea, QVBoxLayout,
     QWidget,
 )
 
 from wisc.ui import theme as theme
 from wisc.ui.components import (
-    ElidedLabel, draw_edge_glow, find_artwork_background, paint_glass, paint_glass_control, reduced_motion,
+    AnchoredGlassPopup, ElidedLabel, find_artwork_background, paint_glass_control, reduced_motion,
 )
 from wisc.ui.icons import ui_icon, ui_pixmap
 from wisc.ui.theme import DIVIDER_STYLESHEET, MUTED, SURFACE, TEXT, ui_font
@@ -707,45 +707,16 @@ class _ProcessRow(QWidget):
         self.progress_bar.set_progress(operation.value)
 
 
-class ProgressViewerPopup(QWidget):
+class ProgressViewerPopup(AnchoredGlassPopup):
     """Theme- and appearance-aware popup listing all active processes with in-out animation."""
 
     cancel_requested = pyqtSignal(str)
-    closed = pyqtSignal()
-
-    _CARD_WIDTH = 320
-    _SHADOW_PAD_X = 12
-    _SHADOW_PAD_TOP = 8
-    _SHADOW_PAD_BOTTOM = 16
 
     def __init__(self, anchor: QWidget | None = None):
-        super().__init__(
-            anchor.window() if anchor is not None else None,
-            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint,
-        )
-        self._anchor = anchor
+        super().__init__(anchor, card_width=320)
         self._accent = theme.DEFAULT_ACCENT
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAutoFillBackground(False)
-        self.setFixedWidth(self._CARD_WIDTH + self._SHADOW_PAD_X * 2)
-
         self._rows: dict[str, _ProcessRow] = {}
-        self._closing = False
-        self._target_pos = QPoint(0, 0)
-        self._open_progress = 1.0
-        self._anim = QVariantAnimation(self)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.valueChanged.connect(self._on_anim_step)
-        self._anim.finished.connect(self._on_anim_finished)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(
-            self._SHADOW_PAD_X + 1,
-            self._SHADOW_PAD_TOP + 1,
-            self._SHADOW_PAD_X + 1,
-            self._SHADOW_PAD_BOTTOM + 1,
-        )
-        outer.setSpacing(0)
+        outer = self._content_layout
 
         header = QWidget()
         header_layout = QHBoxLayout(header)
@@ -802,27 +773,6 @@ class ProgressViewerPopup(QWidget):
             row.set_accent(accent)
         self.update()
 
-    def sync_appearance(self) -> None:
-        self.update()
-
-    def _on_anim_step(self, value: object) -> None:
-        progress = float(value)
-        self._open_progress = progress
-        offset = round((1.0 - progress) * -8.0)
-        self.move(self._target_pos.x(), self._target_pos.y() + offset)
-        self.setWindowOpacity(max(0.0, min(1.0, progress)))
-
-    def _on_anim_finished(self) -> None:
-        if self._closing:
-            self._closing = False
-            self._open_progress = 1.0
-            self.hide()
-            self.setWindowOpacity(1.0)
-        else:
-            self._open_progress = 1.0
-            self.move(self._target_pos)
-            self.setWindowOpacity(1.0)
-
     def set_operations(self, operations: list[tuple[str, _Operation]]) -> None:
         count = len(operations)
         self._count_label.setText(f"{count} Active" if count > 0 else "Idle")
@@ -858,103 +808,6 @@ class ProgressViewerPopup(QWidget):
         self._scroll.setFixedHeight(scroll_h)
         self.adjustSize()
 
-    def open_for(self, anchor: QWidget) -> None:
-        self._anchor = anchor
-        self._closing = False
-        self._anim.stop()
-        self._sync_height()
-        anchor_bottom_right = anchor.mapToGlobal(QPoint(anchor.width(), anchor.height()))
-        x = anchor_bottom_right.x() - (self.width() - self._SHADOW_PAD_X)
-        y = anchor_bottom_right.y() + 14 - self._SHADOW_PAD_TOP
-        screen = QApplication.screenAt(anchor_bottom_right) or QApplication.primaryScreen()
-        if screen is not None:
-            avail = screen.availableGeometry()
-            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
-            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
-        self._target_pos = QPoint(x, y)
-        if reduced_motion(self):
-            self.move(self._target_pos)
-            self.setWindowOpacity(1.0)
-            self.show()
-        else:
-            self._open_progress = 0.0
-            self.move(x, y - 8)
-            self.setWindowOpacity(0.0)
-            self.show()
-            self._anim.setDuration(180)
-            self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-            self._anim.setStartValue(0.0)
-            self._anim.setEndValue(1.0)
-            self._anim.start()
-        self.raise_()
-
-    def close_animated(self, *, animate: bool = True) -> None:
-        if not self.isVisible():
-            self._closing = False
-            self._anim.stop()
-            return
-        if not animate or reduced_motion(self):
-            self._closing = False
-            self._anim.stop()
-            self.hide()
-            self.setWindowOpacity(1.0)
-            return
-        if self._closing:
-            return
-        self._closing = True
-        current = self.windowOpacity()
-        self._anim.stop()
-        self._anim.setDuration(140)
-        self._anim.setEasingCurve(QEasingCurve.Type.InCubic)
-        self._anim.setStartValue(current)
-        self._anim.setEndValue(0.0)
-        self._anim.start()
-
-    def mousePressEvent(self, event) -> None:
-        if not self.rect().contains(event.pos()):
-            if isinstance(self._anchor, ProgressViewerButton):
-                local = self._anchor.mapFromGlobal(event.globalPosition().toPoint())
-                if self._anchor.rect().contains(local):
-                    self._anchor.mark_popup_dismissed_by_anchor()
-                    self.close_animated(animate=not reduced_motion(self))
-                    event.accept()
-                    return
-            self.close_animated(animate=not reduced_motion(self))
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def hideEvent(self, event) -> None:
-        self._anim.stop()
-        self._closing = False
-        if isinstance(self._anchor, ProgressViewerButton):
-            local = self._anchor.mapFromGlobal(QCursor.pos())
-            if self._anchor.rect().contains(local):
-                self._anchor.mark_popup_dismissed_by_anchor()
-        super().hideEvent(event)
-        self.closed.emit()
-
-    def paintEvent(self, event) -> None:
-        card_rect = QRectF(
-            float(self._SHADOW_PAD_X),
-            float(self._SHADOW_PAD_TOP),
-            max(0.0, float(self.width() - self._SHADOW_PAD_X * 2)),
-            max(0.0, float(self.height() - self._SHADOW_PAD_TOP - self._SHADOW_PAD_BOTTOM)),
-        )
-        if card_rect.width() <= 0.0 or card_rect.height() <= 0.0:
-            return
-        painter = QPainter(self)
-        draw_edge_glow(
-            painter,
-            card_rect,
-            radius=float(theme.scaled_radius(theme.RADIUS_CARD)),
-            spread=11.0,
-            y_offset=3.0,
-            max_alpha=68,
-        )
-        paint_glass(self, painter, radius=theme.RADIUS_CARD, opacity=theme.GLASS_OPACITY, bounds=card_rect, border=True)
-        painter.end()
-
 
 class ProgressViewerButton(QAbstractButton):
     """Compact titlebar progress viewer pill: idle icon when quiet, expands with progress when active."""
@@ -973,7 +826,6 @@ class ProgressViewerButton(QAbstractButton):
         self._hovered = False
         self._accent = theme.DEFAULT_ACCENT
         self._popup: ProgressViewerPopup | None = None
-        self._suppress_next_toggle = False
 
         self.setFixedHeight(self._HEIGHT)
         self.setFixedWidth(self._IDLE_WIDTH)
@@ -992,13 +844,6 @@ class ProgressViewerButton(QAbstractButton):
 
         self.clicked.connect(self.toggle_popup)
         self._layout_bar()
-
-    def mark_popup_dismissed_by_anchor(self) -> None:
-        self._suppress_next_toggle = True
-        QTimer.singleShot(350, self._clear_suppress_toggle)
-
-    def _clear_suppress_toggle(self) -> None:
-        self._suppress_next_toggle = False
 
     def _on_width_step(self, value: object) -> None:
         self.setFixedWidth(int(round(float(value))))
@@ -1044,16 +889,12 @@ class ProgressViewerButton(QAbstractButton):
         return self._popup
 
     def toggle_popup(self) -> None:
-        if self._suppress_next_toggle:
-            self._suppress_next_toggle = False
-            return
         popup = self._ensure_popup()
-        if popup.isVisible() and not popup._closing:
-            popup.close_animated(animate=not reduced_motion(self))
-            self.update()
-            return
-        popup.set_operations(self._operations)
-        popup.open_for(self)
+        if popup.is_open():
+            popup.close_animated()
+        else:
+            popup.set_operations(self._operations)
+            popup.open_for(self)
         self.update()
 
     def set_operations(self, operations: list[tuple[str, _Operation]], current_source: str | None = None) -> None:
@@ -1070,7 +911,7 @@ class ProgressViewerButton(QAbstractButton):
         else:
             self.setToolTip("Processes")
 
-        if self._popup is not None and self._popup.isVisible():
+        if self._popup is not None and self._popup.is_open():
             self._popup.set_operations(self._operations)
 
         if self._active != active:
@@ -1090,7 +931,7 @@ class ProgressViewerButton(QAbstractButton):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        popup_open = self._popup is not None and self._popup.isVisible() and not self._popup._closing
+        popup_open = self._popup is not None and self._popup.is_open()
         paint_glass_control(
             self,
             painter,

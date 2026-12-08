@@ -28,14 +28,14 @@ from wisc.ui import performance, theme
 from wisc.ui.icons import ui_icon
 from wisc.ui.components import (
     REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, attach_top_fade,
-    build_profile_actions_menu, compose_profile_surface, draw_cover,
+    build_profile_actions_menu, compose_profile_surface, content_tile_icon_rect, draw_cover,
     enable_smooth_scroll, paint_glass, paint_glass_border, paint_inset_glass, paint_profile_actions,
     paint_profile_caption, paint_switch,
     profile_surface_image_keys,
     reduced_motion, reveal_wave_sample, reveal_wave_window, text_label,
 )
-from wisc.ui.content_text import ContentTextRenderer, TEXT_FLAGS
-from wisc.ui.images import ContentImages, ImageStore, blur_image
+from wisc.ui.content_text import ContentTextRenderer, TEXT_FLAGS, draw_wrapped_description
+from wisc.ui.images import BannerSize, ContentImages, ImageSource, ImageStore, blur_image
 from wisc.ui.theme import GLASS_OPACITY, MUTED, TEXT, ui_font
 
 
@@ -72,12 +72,12 @@ class ContentItem:
     title: str
     description: str = ""
     details: str = ""
-    icon: str | bytes | None = None
+    icon: ImageSource | None = None
     actions: tuple[ContentAction, ...] = ()
     checked: bool | None = None
     payload: Any = field(default=None, compare=False)
     search_text: str = ""
-    banner: str | bytes | None = None
+    banner: ImageSource | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "search_text", " ".join(
@@ -167,7 +167,7 @@ class ContentFilterModel(QSortFilterProxyModel):
 
 class ContentItemDelegate(QStyledItemDelegate):
     ICON_SIZE = 48
-    HEIGHT = 96
+    HEIGHT = theme.CONTENT_TILE_HEIGHT
 
     def __init__(self, view: "ContentList", images: ContentImages):
         super().__init__(view)
@@ -208,9 +208,9 @@ class ContentItemDelegate(QStyledItemDelegate):
 
     @classmethod
     def icon_rect(cls, rect: QRect) -> QRect:
-        return QRect(rect.x() + 16, rect.y() + 20, cls.ICON_SIZE, cls.ICON_SIZE)
+        return content_tile_icon_rect(rect, cls.ICON_SIZE)
 
-    def _resolve_icon(self, source: str | bytes | None, size: int, painter: QPainter, index: QModelIndex) -> tuple[QPixmap | None, float]:
+    def _resolve_icon(self, source: ImageSource | None, size: int, painter: QPainter, index: QModelIndex) -> tuple[QPixmap | None, float]:
         if not source:
             return self.images.fallback, 1.0
         limit = ceil(size * painter.device().devicePixelRatioF())
@@ -247,17 +247,22 @@ class ContentItemDelegate(QStyledItemDelegate):
         single_line = " ".join(text.split())
         if not single_line or rect.width() <= 0 or rect.height() <= 0:
             return
-        # The middle dot is already supported by the Windows UI font.
-        if sys.platform == "win32" and not single_line.replace("·", "").isascii():
-            if self._text_renderer is None:
-                self._text_renderer = ContentTextRenderer.shared(self.images.runner)
-                self._text_renderer.ready.connect(self.view.viewport().update)
-            if self._text_renderer.paint(painter, rect, single_line, font, color):
-                return
+        if self._paint_fallback_text(painter, rect, single_line, font, color):
+            return
         painter.setFont(font)
         painter.setPen(QColor(color))
         value = painter.fontMetrics().elidedText(single_line, Qt.TextElideMode.ElideRight, rect.width())
         painter.drawText(rect, TEXT_FLAGS, value)
+
+    def _paint_fallback_text(self, painter: QPainter, rect: QRect, text: str, font, color: str,
+                             *, wrap: bool = False) -> bool:
+        # The middle dot is already supported by the Windows UI font.
+        if sys.platform != "win32" or text.replace("·", "").isascii():
+            return False
+        if self._text_renderer is None:
+            self._text_renderer = ContentTextRenderer.shared(self.images.runner)
+            self._text_renderer.ready.connect(self.view.viewport().update)
+        return self._text_renderer.paint(painter, rect, text, font, color, wrap=wrap)
 
     def _paint_actions(self, painter: QPainter, actions: list[tuple[ContentAction, QRect]], item: ContentItem) -> None:
         accent = self.view.accent
@@ -351,9 +356,9 @@ class ContentItemDelegate(QStyledItemDelegate):
 class ContentCardDelegate(ContentItemDelegate):
     """Card grid delegate for mods, modpacks, shaders, and resource packs."""
 
-    CARD_HEIGHT = 248
-    GAP = 12
-    BANNER_HEIGHT = 96
+    CARD_HEIGHT = theme.CONTENT_CARD_HEIGHT
+    GAP = theme.CONTENT_CARD_GAP
+    BANNER_HEIGHT = theme.CONTENT_BANNER_HEIGHT
     BANNER_LIMIT = 448
 
     def __init__(self, view: "ContentList", images: ContentImages):
@@ -400,30 +405,30 @@ class ContentCardDelegate(ContentItemDelegate):
             self._icon_backdrops.popitem(last=False)
         return backdrop
 
-    def _banner_limit(self) -> int:
+    def _banner_limit(self, dpr: float = 1.0) -> BannerSize:
         grid = self.view.gridSize()
-        if grid.isEmpty():
-            return self.BANNER_LIMIT
-        size = self.view.viewport().size()
-        columns = max(1, size.width() // grid.width())
-        rows = ceil(size.height() / grid.height()) + 1  # Include partly visible rows.
-        cards = columns * rows
-        # Leave room for icons and recently scrolled artwork within the shared Mods cache.
-        side = isqrt(ImageStore.MOD_BYTES // (6 * cards))
-        return max(32, min(self.BANNER_LIMIT, side // 32 * 32))
+        width = self.BANNER_LIMIT if grid.isEmpty() else max(32, (grid.width() - self.GAP + 5) // 16 * 16)
+        viewport = self.view.viewport().size()
+        columns = max(1, viewport.width() // max(1, grid.width()))
+        rows = ceil(viewport.height() / max(1, grid.height())) + 1
+        # Keep room for icons and full previews opened in the gallery.
+        pixels = ImageStore.MOD_BYTES // (16 * columns * rows)
+        budget_width = isqrt(pixels * width // self.BANNER_HEIGHT)
+        side = min(self.BANNER_LIMIT, ceil(width * dpr), budget_width)
+        side = max(32, side // 16 * 16)
+        return BannerSize(side, max(1, round(side * self.BANNER_HEIGHT / width)))
 
     def _paint_banner(self, painter: QPainter, card_rect: QRectF, item: ContentItem, index: QModelIndex,
                       icon: QPixmap | None, icon_opacity: float) -> None:
         image = None
         opacity = icon_opacity
         if item.banner and item.banner != item.icon:
-            limit = self._banner_limit()
+            limit = self._banner_limit(painter.device().devicePixelRatioF())
             key = self.images.key(item.banner, limit)
-            if not self.images.has_failed(key):
-                image = self.images.get(item.banner, limit)
-                if image is None:
-                    self.view.watch_image(key, index)
-                    return
+            image = self.images.get(item.banner, limit)
+            if image is None:
+                self.view.watch_image(key, index)
+            else:
                 opacity = self.view.image_opacity(key)
         if image is None:
             if not item.icon or icon is None or icon is self.images.fallback or icon.isNull():
@@ -456,36 +461,11 @@ class ContentCardDelegate(ContentItemDelegate):
         cleaned = " ".join(text.split())
         if not cleaned or rect.width() <= 0 or rect.height() <= 0:
             return
+        if self._paint_fallback_text(painter, rect, cleaned, self.body_font, MUTED, wrap=True):
+            return
         painter.setFont(self.body_font)
         painter.setPen(QColor(MUTED))
-        fm = painter.fontMetrics()
-        line_h = max(16, fm.lineSpacing())
-        max_lines = max(1, rect.height() // line_h)
-        words = cleaned.split(" ")
-        lines: list[str] = []
-        current = ""
-        for idx, word in enumerate(words):
-            candidate = f"{current} {word}".strip() if current else word
-            if fm.horizontalAdvance(candidate) <= rect.width():
-                current = candidate
-            else:
-                if len(lines) + 1 >= max_lines:
-                    remainder = f"{current} {' '.join(words[idx:])}".strip()
-                    lines.append(fm.elidedText(remainder, Qt.TextElideMode.ElideRight, rect.width()))
-                    current = ""
-                    break
-                if current:
-                    lines.append(current)
-                    current = word
-                else:
-                    lines.append(fm.elidedText(word, Qt.TextElideMode.ElideRight, rect.width()))
-                    current = ""
-        if current and len(lines) < max_lines:
-            lines.append(fm.elidedText(current, Qt.TextElideMode.ElideRight, rect.width()))
-        y = rect.top()
-        for line in lines:
-            painter.drawText(QRect(rect.left(), y, rect.width(), line_h), TEXT_FLAGS, line)
-            y += line_h
+        draw_wrapped_description(painter, rect, cleaned)
 
     def paint(self, painter: QPainter, option, index) -> None:
         item = index.data(ITEM_ROLE)
@@ -1016,112 +996,6 @@ class _PageArrowButton(QPushButton):
         painter.drawPath(chevron)
 
 
-class SkeletonList(QWidget):
-    """Lightweight placeholder rows or cards shown while content or pages are loading."""
-
-    def __init__(self, parent: QWidget | None = None, *, rows: int = 5, scrollbar: QScrollBar | None = None):
-        super().__init__(parent)
-        self._rows = rows
-        self._scrollbar = scrollbar
-        self._layout_mode = "tiles"
-        self._phase = 0
-        self._timer = QTimer(self)
-        self._timer.setInterval(80)
-        self._timer.timeout.connect(self._tick)
-
-    def set_layout_mode(self, mode: str) -> None:
-        mode = "cards" if mode == "cards" else "tiles"
-        if mode != self._layout_mode:
-            self._layout_mode = mode
-            self.update()
-
-    def _tick(self) -> None:
-        self._phase = (self._phase + 1) % 20
-        self.update()
-
-    def showEvent(self, event) -> None:
-        super().showEvent(event)
-        self._timer.start()
-
-    def hideEvent(self, event) -> None:
-        self._timer.stop()
-        super().hideEvent(event)
-
-    def _paint_card_skeletons(self, painter: QPainter, w: int, base_alpha: int, muted_alpha: int) -> None:
-        gap = ContentCardDelegate.GAP
-        card_h = ContentCardDelegate.CARD_HEIGHT
-        banner_h = ContentCardDelegate.BANNER_HEIGHT
-        columns = max(1, (w + gap) // 272)
-        cell_w = max(192, w // columns)
-        card_w = max(180, cell_w - gap)
-        row_count = max(1, min(3, ceil(self.height() / (card_h + gap))))
-        btn_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
-        card_radius = float(theme.scaled_radius(theme.RADIUS_CARD))
-        for r in range(row_count):
-            y = r * (card_h + gap)
-            for c in range(columns):
-                x = c * cell_w
-                bounds = QRectF(x, y, card_w, card_h).adjusted(0, 0, -1, -1)
-                paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=bounds)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(255, 255, 255, muted_alpha))
-                inner_banner = QRectF(bounds.left() + 1.0, bounds.top() + 1.0,
-                                      max(1.0, bounds.width() - 2.0), float(banner_h))
-                painter.save()
-                clip = QPainterPath()
-                clip.addRoundedRect(bounds.adjusted(1, 1, -1, -1), max(1.0, card_radius - 1.0), max(1.0, card_radius - 1.0))
-                painter.setClipPath(clip)
-                painter.drawRect(inner_banner)
-                painter.restore()
-                pad_x = 14
-                icon_top = int(bounds.top()) + banner_h + 10
-                icon_rect = QRectF(bounds.left() + pad_x, icon_top, 38, 38)
-                painter.setBrush(QColor(255, 255, 255, base_alpha))
-                painter.drawRoundedRect(icon_rect, btn_radius, btn_radius)
-                text_left = icon_rect.right() + 10
-                text_w = max(40.0, bounds.right() - pad_x - text_left)
-                painter.drawRoundedRect(QRectF(text_left, icon_top + 2, min(140.0, text_w * 0.72), 13), 4, 4)
-                painter.setBrush(QColor(255, 255, 255, muted_alpha))
-                painter.drawRoundedRect(QRectF(text_left, icon_top + 22, min(100.0, text_w * 0.52), 10), 4, 4)
-                desc_top = icon_top + 48
-                desc_w = max(60.0, bounds.width() - 2 * pad_x)
-                painter.drawRoundedRect(QRectF(bounds.left() + pad_x, desc_top, desc_w * 0.9, 10), 4, 4)
-                painter.drawRoundedRect(QRectF(bounds.left() + pad_x, desc_top + 18, desc_w * 0.68, 10), 4, 4)
-                painter.setBrush(QColor(255, 255, 255, base_alpha))
-                painter.drawRoundedRect(QRectF(bounds.right() - pad_x - 34, bounds.bottom() - 46, 34, 34), btn_radius, btn_radius)
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pulse = abs(self._phase - 10) / 10.0
-        base_alpha = round(14 + 12 * pulse)
-        muted_alpha = round(9 + 8 * pulse)
-        gutter = self._scrollbar.sizeHint().width() if self._scrollbar is not None else 0
-        w = max(1, self.width() - gutter)
-        if self._layout_mode == "cards":
-            self._paint_card_skeletons(painter, w, base_alpha, muted_alpha)
-            return
-        row_h = ContentItemDelegate.HEIGHT
-        count = min(self._rows, ceil(self.height() / row_h))
-        for i in range(count):
-            y = i * row_h
-            row = QRect(0, y, w, row_h)
-            paint_glass(self, painter, radius=theme.RADIUS_CARD, bounds=ContentItemDelegate.surface_rect(row))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, base_alpha))
-            icon = ContentItemDelegate.icon_rect(row)
-            painter.drawRoundedRect(QRectF(icon), theme.RADIUS_BUTTON, theme.RADIUS_BUTTON)
-            left = icon.right() + 16
-            max_bar = max(120, w - left - 76)
-            title_w = min(220, max_bar * 0.42)
-            desc_w = min(460, max_bar * 0.85)
-            meta_w = min(170, max_bar * 0.30)
-            painter.drawRoundedRect(QRectF(left, y + 16, title_w, 13), 4, 4)
-            painter.setBrush(QColor(255, 255, 255, muted_alpha))
-            painter.drawRoundedRect(QRectF(left, y + 39, desc_w, 11), 4, 4)
-            painter.drawRoundedRect(QRectF(left, y + 61, meta_w, 10), 4, 4)
-
-
 class ContentPagination(QWidget):
     requested = pyqtSignal(int)
 
@@ -1153,7 +1027,7 @@ class ContentPagination(QWidget):
 
 
 class ContentImage(QWidget):
-    def __init__(self, images: ContentImages, source: str | bytes | None = None,
+    def __init__(self, images: ContentImages, source: ImageSource | None = None,
                  parent: QWidget | None = None, *, limit: int = 128):
         super().__init__(parent)
         self.images, self.source, self.limit = images, source, limit
