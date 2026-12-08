@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import platform
 import plistlib
@@ -13,9 +14,9 @@ import struct
 import subprocess
 import sys
 import tarfile
-from tempfile import TemporaryDirectory
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -121,70 +122,52 @@ def default_arch() -> str:
     return "arm64" if machine in ("arm64", "aarch64") else "x64"
 
 
-_MACHO_MAGICS = (
-    b"\xfe\xed\xfa\xce",
-    b"\xfe\xed\xfa\xcf",
-    b"\xce\xfa\xed\xfe",
-    b"\xcf\xfa\xed\xfe",
-    b"\xca\xfe\xba\xbe",
-    b"\xbe\xba\xfe\xca",
-)
-
-
-def _is_macho(path: Path) -> bool:
-    """Return True if path is a regular, non-symlink Mach-O binary."""
-    if path.is_symlink() or not path.is_file():
-        return False
-    try:
-        with path.open("rb") as stream:
-            return stream.read(4) in _MACHO_MAGICS
-    except OSError:
-        return False
-
-
 def adhoc_codesign(app_bundle: Path) -> None:
-    """Apply a bottom-up ad-hoc code signature to nested binaries, frameworks, and the .app bundle."""
+    """Sign the added updater and reseal the bundle after modifying its resources."""
     codesign = shutil.which("codesign")
     if not codesign:
         raise RuntimeError("macOS codesign tool is unavailable.")
-    contents_dir = app_bundle / "Contents"
-    main_bin = contents_dir / "MacOS" / APP_NAME
-
-    macho_files: list[Path] = []
-    nested_bundles: list[Path] = []
-    for root, dirs, files in os.walk(contents_dir, followlinks=False):
-        root_path = Path(root)
-        for dirname in dirs:
-            candidate = root_path / dirname
-            if not candidate.is_symlink() and candidate.suffix in (".framework", ".app", ".xpc"):
-                nested_bundles.append(candidate)
-        for filename in files:
-            candidate = root_path / filename
-            if candidate != main_bin and _is_macho(candidate):
-                macho_files.append(candidate)
-
-    for binary in sorted(macho_files, key=lambda p: len(p.parts), reverse=True):
-        subprocess.run([codesign, "--force", "--sign", "-", str(binary)], check=True)
-    for bundle in sorted(nested_bundles, key=lambda p: len(p.parts), reverse=True):
-        subprocess.run([codesign, "--force", "--sign", "-", str(bundle)], check=True)
+    # PyInstaller already signs the embedded frameworks and libraries.
+    updater = app_bundle / "Contents" / "MacOS" / "updater"
+    subprocess.run([codesign, "--force", "--sign", "-", str(updater)], check=True)
     subprocess.run([codesign, "--force", "--sign", "-", str(app_bundle)], check=True)
-    subprocess.run([codesign, "--verify", "--deep", "--strict", str(app_bundle)], check=True)
+    subprocess.run([codesign, "--verify", "--all-architectures", "--deep", "--strict", str(app_bundle)], check=True)
 
 
 def smoke_test_bundle(app_bundle: Path, work_dir: Path) -> None:
-    """Verify the packaged .app executable starts Qt and shows QtLauncherWindow offscreen."""
-    launcher_bin = app_bundle / "Contents" / "MacOS" / APP_NAME
-    with TemporaryDirectory(dir=work_dir, prefix="smoke-home-") as tmp_home:
-        env = os.environ.copy()
-        env["HOME"] = tmp_home
-        env["QT_QPA_PLATFORM"] = "offscreen"
-        subprocess.run(
-            [str(launcher_bin), "--smoke-test"],
-            cwd=work_dir,
-            env=env,
-            timeout=30,
-            check=True,
-        )
+    """Launch the package through LaunchServices and wait for the native Home window."""
+    print(f"Launching {app_bundle} through macOS LaunchServices.", flush=True)
+    with TemporaryDirectory(dir=work_dir, prefix="smoke-home-") as tmp:
+        home = Path(tmp).resolve()
+        data_dir = home / "Library" / "Application Support" / "minecraft" / "wisc"
+        data_dir.mkdir(parents=True)
+        (data_dir / "installations.json").write_text('{"installations": []}\n', encoding="utf-8")
+        (data_dir / "settings.json").write_text(json.dumps({
+            "check_updates_automatically": False,
+            "discord_rpc": False,
+            "onboarding_completed": True,
+        }), encoding="utf-8")
+        output, errors = home / "stdout.log", home / "stderr.log"
+        output.touch()
+        errors.touch()
+        try:
+            subprocess.run(
+                ["/usr/bin/open", "-n", "-W", "-a", str(app_bundle),
+                 "--env", f"HOME={home}", "--env", "QT_QPA_PLATFORM=cocoa",
+                 "--stdout", str(output), "--stderr", str(errors), "--args", "--smoke-test"],
+                cwd=work_dir, timeout=55, check=True,
+            )
+            if "Wisc window ready (cocoa)" not in output.read_text(encoding="utf-8", errors="replace").splitlines():
+                raise RuntimeError("The installed app never showed its macOS Home window.")
+        except subprocess.TimeoutExpired as error:
+            # `open -W` waits for the app without owning its process. Match only this staged copy.
+            launcher = app_bundle.resolve() / "Contents" / "MacOS" / APP_NAME
+            subprocess.run(["/usr/bin/pkill", "-f", f"^{re.escape(str(launcher))} --smoke-test$"], check=False)
+            raise RuntimeError("The installed app timed out while opening its macOS Home window.") from error
+        finally:
+            for log in (output, errors, data_dir / "launcher-errors.log"):
+                if log.is_file() and log.stat().st_size:
+                    print(log.read_text(encoding="utf-8", errors="replace").rstrip(), flush=True)
 
 
 def create_tar_gz(app_bundle: Path, output_archive: Path) -> Path:
@@ -210,12 +193,12 @@ def estimate_dmg_size_mb(app_bundle: Path) -> int:
     return max(64, estimated_mb)
 
 
-def attach_dmg(hdiutil: str, image_path: Path, mount_dir: Path) -> str:
-    """Attach a read-write disk image privately and return its device node or mountpoint."""
+def attach_dmg(hdiutil: str, image_path: Path, mount_dir: Path, *, read_only: bool = False) -> str:
+    """Attach a disk image privately and return its device node or mountpoint."""
     result = subprocess.run(
         [
             hdiutil, "attach",
-            "-readwrite",
+            "-readonly" if read_only else "-readwrite",
             "-noverify",
             "-noautoopen",
             "-nobrowse",
@@ -279,6 +262,14 @@ def _suppress_volume_indexing(mount_dir: Path) -> None:
         )
 
 
+def copy_app_bundle(source: Path, destination: Path) -> None:
+    ditto = shutil.which("ditto")
+    if ditto:
+        subprocess.run([ditto, str(source), str(destination)], check=True)
+    else:
+        shutil.copytree(source, destination, symlinks=True)
+
+
 def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path, *, attempts: int = 3) -> Path:
     """Create a compressed drag-and-drop .dmg containing Wisc.app and /Applications link."""
     hdiutil = shutil.which("hdiutil")
@@ -318,17 +309,12 @@ def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path, *, attempts: 
             try:
                 attached_target = attach_dmg(hdiutil, sparse_path, mount_dir)
                 _suppress_volume_indexing(mount_dir)
-                ditto = shutil.which("ditto")
-                if ditto:
-                    subprocess.run([ditto, str(app_bundle), str(mount_dir / app_bundle.name)], check=True)
-                else:
-                    shutil.copytree(app_bundle, mount_dir / app_bundle.name, symlinks=True)
+                copy_app_bundle(app_bundle, mount_dir / app_bundle.name)
                 os.symlink("/Applications", mount_dir / "Applications")
                 if hasattr(os, "sync"):
                     os.sync()
-                target = attached_target
+                detach_dmg(hdiutil, attached_target)
                 attached_target = None
-                detach_dmg(hdiutil, target)
             finally:
                 if attached_target is not None:
                     try:
@@ -359,6 +345,38 @@ def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path, *, attempts: 
             sparse_path.unlink(missing_ok=True)
 
     raise RuntimeError("hdiutil did not produce the expected .dmg.")
+
+
+def verify_packages(archive: Path, dmg: Path | None, version: str, work_dir: Path) -> None:
+    """Check the update archive and launch a freshly installed copy of the app."""
+    from threading import Event
+
+    from wisc.services.updates import extract_macos_app_bundle, verify_macos_app_bundle
+
+    with TemporaryDirectory(dir=work_dir, prefix="verify-macos-") as directory:
+        check_dir = Path(directory).resolve()
+        staged = check_dir / "portable"
+        print(f"Verifying update archive {archive.name}.", flush=True)
+        extract_macos_app_bundle(archive, staged, version, Event())
+        app_bundle = staged / f"{APP_NAME}.app"
+        if dmg is not None:
+            print(f"Verifying installation from {dmg.name}.", flush=True)
+            hdiutil = shutil.which("hdiutil")
+            if not hdiutil:
+                raise RuntimeError("macOS hdiutil is required to verify the .dmg installer.")
+            mount_dir = check_dir / "volume"
+            mount_dir.mkdir()
+            device = attach_dmg(hdiutil, dmg, mount_dir, read_only=True)
+            try:
+                if (mount_dir / "Applications").readlink() != Path("/Applications"):
+                    raise RuntimeError("The .dmg is missing its /Applications shortcut.")
+                app_bundle = check_dir / "Applications" / app_bundle.name
+                app_bundle.parent.mkdir()
+                copy_app_bundle(mount_dir / app_bundle.name, app_bundle)
+            finally:
+                detach_dmg(hdiutil, device)
+            verify_macos_app_bundle(app_bundle, version)
+        smoke_test_bundle(app_bundle, work_dir)
 
 
 def build(version: str, *, arch: str | None = None, portable_only: bool = False, skip_codesign: bool = False) -> list[Path]:
@@ -417,14 +435,15 @@ def build(version: str, *, arch: str | None = None, portable_only: bool = False,
 
     app_bundle = work_dir / "dist" / f"{APP_NAME}.app"
     macos_dir = app_bundle / "Contents" / "MacOS"
+    resources = app_bundle / "Contents" / "Resources"
     launcher_bin = macos_dir / APP_NAME
     if not app_bundle.is_dir() or not launcher_bin.is_file():
         raise RuntimeError("PyInstaller did not produce the macOS .app bundle.")
 
     os.chmod(launcher_bin, 0o755)
     for filename in ("LICENSE", "README.md"):
-        shutil.copy2(PROJECT_ROOT / filename, macos_dir / filename)
-    (macos_dir / "VERSION").write_text(f"{version}\n", encoding="utf-8", newline="\n")
+        shutil.copy2(PROJECT_ROOT / filename, resources / filename)
+    (resources / "VERSION").write_text(f"{version}\n", encoding="utf-8", newline="\n")
     updater_dst = macos_dir / "updater"
     shutil.copy2(updater, updater_dst)
     os.chmod(updater_dst, 0o755)
@@ -432,21 +451,23 @@ def build(version: str, *, arch: str | None = None, portable_only: bool = False,
     patch_info_plist(app_bundle / "Contents" / "Info.plist", version, numeric_version)
 
     from wisc.services.update_blocks import write_blockmap
-    from wisc.services.updates import generate_manifest
-    generate_manifest(macos_dir, version)
 
     if not skip_codesign:
         adhoc_codesign(app_bundle)
-
-    smoke_test_bundle(app_bundle, work_dir)
 
     archive_name = f"{APP_NAME}-{version}-{artifact_tag}.tar.gz"
     archive = create_tar_gz(app_bundle, output_dir / archive_name)
     packages = [archive]
 
+    dmg_path = None
     if not portable_only:
         dmg_path = output_dir / f"{APP_NAME}-{version}-{artifact_tag}.dmg"
         packages.append(create_dmg(app_bundle, work_dir, dmg_path))
+
+    if skip_codesign:
+        smoke_test_bundle(app_bundle, work_dir)
+    else:
+        verify_packages(archive, dmg_path, version, work_dir)
 
     blockmaps = [write_blockmap(package) for package in packages]
     packages.extend(blockmaps)
@@ -465,7 +486,7 @@ def main() -> None:
     parser.add_argument("--version", help="Package version (defaults to the VERSION file)")
     parser.add_argument("--arch", choices=tuple(ARCH_SPECS), help="Target macOS architecture (defaults to host)")
     parser.add_argument("--portable-only", action="store_true", help="Build only the .tar.gz archive")
-    parser.add_argument("--skip-codesign", action="store_true", help="Skip ad-hoc codesign verification")
+    parser.add_argument("--skip-codesign", action="store_true", help="Skip ad-hoc signing and package signature checks")
     args = parser.parse_args()
     try:
         version = args.version if args.version is not None else read_project_version()

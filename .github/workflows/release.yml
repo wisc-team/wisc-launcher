@@ -12,6 +12,11 @@ on:
         required: true
         default: "0.0.0-dev"
         type: string
+      platform:
+        description: "Platforms to build"
+        type: choice
+        default: all
+        options: [all, macos]
 
 permissions:
   contents: read
@@ -42,7 +47,7 @@ jobs:
         run: python3 tools/release_plan.py
 
   build:
-    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.platform != 'macos')
     runs-on: windows-2022
     timeout-minutes: 30
     needs: plan
@@ -169,7 +174,7 @@ jobs:
           compression-level: 0
 
   build-linux:
-    if: needs.plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    if: needs.plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.platform != 'macos')
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     needs: plan

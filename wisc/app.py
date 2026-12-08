@@ -363,8 +363,9 @@ class QtLauncherWindow(FramelessWindow):
         formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         log_path = _write_crash_log(f"Startup failed:\n{formatted}")
         if not self._closing:
-            detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
-            QMessageBox.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}{detail}")
+            if not QApplication.instance().property("wiscSmokeTest"):
+                detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
+                QMessageBox.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}{detail}")
             self.close()
 
     @performance.timed("startup.build_home")
@@ -1867,52 +1868,58 @@ def run(started: float | None = None) -> None:
         recorder.attach(application)
     application.setApplicationName("Wisc")
     application.setStyle("Fusion")
+    application.setProperty("wiscSmokeTest", smoke_test)
     window_holder: list[QtLauncherWindow | None] = [None]
     _install_exception_handlers(window_holder)
     try:
-        if smoke_test:
-            install_fonts()
-            window = QtLauncherWindow(profiles=preview_profiles(), play_intro=False)
-        else:
-            window = QtLauncherWindow(defer_startup=True)
+        window = QtLauncherWindow(defer_startup=True)
         window_holder[0] = window
         if recorder is not None:
             recorder.samples = window._performance_buffers
         window.show()
         _bring_window_to_front(window)
-        if sys.platform == "darwin" and not smoke_test:
+        if sys.platform == "darwin":
             QTimer.singleShot(0, lambda: _bring_window_to_front(window))
     except Exception as error:
         import traceback
         formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
         log_path = _write_crash_log(f"Fatal startup error:\n{formatted}")
-        detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
-        QMessageBox.critical(
-            None,
-            "Wisc — Startup Error",
-            f"Wisc encountered an unexpected error while starting:\n\n{type(error).__name__}: {error}{detail}",
-        )
+        if not smoke_test:
+            detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
+            QMessageBox.critical(
+                None,
+                "Wisc — Startup Error",
+                f"Wisc encountered an unexpected error while starting:\n\n{type(error).__name__}: {error}{detail}",
+            )
         if recorder is not None:
             recorder.save()
         sys.exit(1)
+    smoke_ready = False
     if smoke_test:
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            application.processEvents()
-            if window.isVisible() and window._home_ready:
-                break
-            time.sleep(0.02)
-        ok = window.isVisible() and window._home_ready
-        window._shutdown()
-        window.deleteLater()
-        application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-        sys.exit(0 if ok else 1)
+        def check_window() -> None:
+            nonlocal smoke_ready
+            native_window = window.windowHandle()
+            if (native_window is not None and native_window.isExposed()
+                    and window._home_ready and window._intro is None and window.home.isVisible()):
+                smoke_ready = True
+                application.exit(0)
+
+        smoke_timer = QTimer(window)
+        smoke_timer.timeout.connect(check_window)
+        smoke_timer.start(50)
+        QTimer.singleShot(35_000, lambda: application.exit(1))
     exit_code = application.exec()
     window._shutdown()
     window.deleteLater()
     application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     if recorder is not None:
         recorder.save()
+    if smoke_test:
+        if smoke_ready and exit_code == 0:
+            print(f"Wisc window ready ({application.platformName()})", flush=True)
+        else:
+            print("Wisc did not show its Home window.", file=sys.stderr, flush=True)
+            exit_code = 1
     sys.exit(exit_code)
 
 

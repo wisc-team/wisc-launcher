@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -550,21 +551,48 @@ func (e *engine) applyDeb() error {
 	return nil
 }
 
-func (e *engine) launchMacApp(withUpdateEnv bool) (*exec.Cmd, Identity, error) {
+func verifyMacApp(appDir, expectedVersion string) (string, error) {
+	contentsDir := filepath.Join(appDir, "Contents")
+	macosDir := filepath.Join(contentsDir, "MacOS")
+	version, err := os.ReadFile(filepath.Join(contentsDir, "Resources", "VERSION"))
+	legacy := errors.Is(err, os.ErrNotExist)
+	if legacy {
+		version, err = os.ReadFile(filepath.Join(macosDir, "VERSION"))
+	}
+	if err != nil {
+		return "", err
+	}
+	installedVersion := strings.TrimSpace(strings.TrimPrefix(string(version), "\xef\xbb\xbf"))
+	if installedVersion == "" || (expectedVersion != "" && installedVersion != expectedVersion) {
+		return "", errors.New("macOS bundle version does not match the expected version")
+	}
+	if legacy {
+		inv, err := loadManifest(macosDir, installedVersion)
+		if err != nil {
+			return "", err
+		}
+		if err := verifyManifest(macosDir, inv); err != nil {
+			return "", err
+		}
+		return launcherExecutable(inv)
+	}
+	for _, name := range []string{"Wisc", "updater"} {
+		info, err := os.Lstat(filepath.Join(macosDir, name))
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			return "", fmt.Errorf("macOS bundle is missing executable %s", name)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	verify := exec.CommandContext(ctx, "/usr/bin/codesign", "--verify", "--all-architectures", "--deep", "--strict", appDir)
+	if out, err := verify.CombinedOutput(); err != nil {
+		return "", fmt.Errorf("macOS bundle signature verification failed: %w\n%s", err, strings.TrimSpace(string(out)))
+	}
+	return "Wisc", nil
+}
+
+func (e *engine) launchMacApp(exeName string, withUpdateEnv bool) (*exec.Cmd, Identity, error) {
 	macosDir := filepath.Join(e.h.AppDir, "Contents", "MacOS")
-	rawVer, err := os.ReadFile(filepath.Join(macosDir, "VERSION"))
-	if err != nil {
-		return nil, Identity{}, err
-	}
-	ver := strings.TrimSpace(strings.TrimPrefix(string(rawVer), "\xef\xbb\xbf"))
-	inv, err := loadManifest(macosDir, ver)
-	if err != nil {
-		return nil, Identity{}, err
-	}
-	exeName, err := launcherExecutable(inv)
-	if err != nil {
-		return nil, Identity{}, err
-	}
 	exePath, err := safeRelativePath(macosDir, exeName)
 	if err != nil {
 		return nil, Identity{}, err
@@ -608,20 +636,12 @@ func (e *engine) applyMacApp() error {
 	if err := waitForExit(e.h.Launcher, 30*time.Second); err != nil {
 		return err
 	}
-	oldMacOS := filepath.Join(e.h.AppDir, "Contents", "MacOS")
-	oldInv, err := loadManifest(oldMacOS, e.h.OldVersion)
+	oldExe, err := verifyMacApp(e.h.AppDir, e.h.OldVersion)
 	if err != nil {
 		return err
 	}
-	if err := verifyManifest(oldMacOS, oldInv); err != nil {
-		return err
-	}
-	newMacOS := filepath.Join(e.payloadDir, "Contents", "MacOS")
-	newInv, err := loadManifest(newMacOS, e.h.NewVersion)
+	newExe, err := verifyMacApp(e.payloadDir, e.h.NewVersion)
 	if err != nil {
-		return err
-	}
-	if err := verifyManifest(newMacOS, newInv); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(e.backupDir, 0o755); err != nil {
@@ -638,7 +658,7 @@ func (e *engine) applyMacApp() error {
 		_ = os.Rename(backupApp, e.h.AppDir)
 		return err
 	}
-	launched, launchedID, err := e.launchMacApp(true)
+	launched, launchedID, err := e.launchMacApp(newExe, true)
 	if err != nil {
 		_ = os.Rename(e.h.AppDir, failedApp)
 		_ = os.Rename(backupApp, e.h.AppDir)
@@ -651,7 +671,7 @@ func (e *engine) applyMacApp() error {
 		}
 		_ = os.Rename(e.h.AppDir, failedApp)
 		_ = os.Rename(backupApp, e.h.AppDir)
-		_, _, _ = e.launchMacApp(false)
+		_, _, _ = e.launchMacApp(oldExe, false)
 		return err
 	}
 	e.writeResult("succeeded", "Wisc was updated to v"+e.h.NewVersion+".")
@@ -823,11 +843,14 @@ func (e *engine) recover() error {
 				return err
 			}
 			e.writeResult("rolled_back", "Your previous launcher was restored after an interrupted update.")
-			_, _, err := e.launchMacApp(false)
+		} else {
+			e.writeResult("recovered", "The launcher is ready. Check for updates again when convenient.")
+		}
+		exeName, err := verifyMacApp(e.h.AppDir, "")
+		if err != nil {
 			return err
 		}
-		e.writeResult("recovered", "The launcher is ready. Check for updates again when convenient.")
-		_, _, err := e.launchMacApp(false)
+		_, _, err = e.launchMacApp(exeName, false)
 		return err
 	}
 	if e.h.Mode == "appimage" && e.h.AppImage != "" {

@@ -94,9 +94,14 @@ def compare_versions(left: str, right: str) -> int:
 
 
 def read_version(root: Path | None = None) -> str:
+    root = root or application_root()
+    version_path = root / "VERSION"
+    if root.name == "MacOS" and (bundle := macos_bundle_root(root)) is not None:
+        resource_version = bundle / "Contents" / "Resources" / "VERSION"
+        if resource_version.is_file():
+            version_path = resource_version
     try:
-        return normalize_version(((root or application_root()) / "VERSION")
-                                 .read_text(encoding="utf-8-sig"))
+        return normalize_version(version_path.read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeError):
         raise UpdateError("Could not read the launcher VERSION file.") from None
 
@@ -339,6 +344,34 @@ def _extract_tar_bundle(package: Path, destination: Path, cancel: threading.Even
     return bundle_name
 
 
+def verify_macos_app_bundle(bundle: Path, version: str) -> dict:
+    """Verify signed app bundles and read inventories from older macOS packages."""
+    macos_dir = bundle / "Contents" / "MacOS"
+    expected_version = normalize_version(version)
+    if read_version(macos_dir) != expected_version:
+        raise UpdateError("The downloaded bundle does not match the selected release.")
+    if not (bundle / "Contents" / "Resources" / "VERSION").is_file():
+        manifest = load_manifest(macos_dir)
+        if manifest["version"] != expected_version:
+            raise UpdateError("The downloaded bundle does not match the selected release.")
+        verify_manifest(macos_dir, manifest)
+        return manifest
+
+    for name in ("Wisc", "updater"):
+        if not managed_path(macos_dir, name).is_file():
+            raise UpdateError(f"The macOS bundle is missing {name}.")
+    try:
+        result = subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--all-architectures", "--deep", "--strict", str(bundle)],
+            capture_output=True, text=True, errors="replace", timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise UpdateError(f"Could not verify the macOS bundle signature: {error}") from error
+    if result.returncode:
+        raise UpdateError(f"The macOS bundle signature is invalid.\n{result.stderr.strip()}")
+    return {"version": expected_version}
+
+
 def extract_macos_app_bundle(package: Path, destination: Path, version: str, cancel: threading.Event) -> dict:
     """Extract and verify a macOS ``Wisc.app`` tar.gz bundle, preserving internal symlinks."""
     if destination.exists():
@@ -392,12 +425,7 @@ def extract_macos_app_bundle(package: Path, destination: Path, version: str, can
                 with source, target.open("xb") as out:
                     shutil.copyfileobj(source, out, 1024 * 1024)
                 os.chmod(target, 0o755 if (entry.mode & 0o111) else 0o644)
-    macos_dir = destination / app_root_name / "Contents" / "MacOS"
-    manifest = load_manifest(macos_dir)
-    if manifest["version"] != expected_version or read_version(macos_dir) != expected_version:
-        raise UpdateError("The downloaded bundle does not match the selected release.")
-    verify_manifest(macos_dir, manifest)
-    return manifest
+    return verify_macos_app_bundle(app_root, expected_version)
 
 
 def extract_bundle(package: Path, destination: Path, version: str, cancel: threading.Event) -> dict:
@@ -1010,10 +1038,14 @@ class UpdateService:
             package = operation / release.package_name
             partial.rename(package)
             self._save_baseline(package)
-            old_manifest = load_manifest(self.root)
-            if old_manifest["version"] != read_version(self.root):
-                raise UpdateError("The installed bundle inventory does not match VERSION.")
-            verify_manifest(self.root, old_manifest)
+            old_version = read_version(self.root)
+            if self.mode == "macos_app":
+                verify_macos_app_bundle(self.target, old_version)
+            else:
+                old_manifest = load_manifest(self.root)
+                if old_manifest["version"] != old_version:
+                    raise UpdateError("The installed bundle inventory does not match VERSION.")
+                verify_manifest(self.root, old_manifest)
             bundle_root = ""
             if self.mode == "portable":
                 staging = self.target.parent / f".wisc-update-{operation.name}"
@@ -1032,7 +1064,7 @@ class UpdateService:
             handoff = {"schema": 1, "operation_id": operation.name, "nonce": uuid.uuid4().hex,
                        "app_dir": str(self.target), "appimage": str(self.appimage or ""),
                        "mode": self.mode, "scope": self.scope,
-                       "old_version": read_version(self.root), "new_version": release.version,
+                       "old_version": old_version, "new_version": release.version,
                        "package": str(package), "package_hash": expected,
                        "staging": str(staging) if staging else "", "bundle_root": bundle_root,
                        "state_path": str(self.state_path), "release": asdict(release)}

@@ -87,6 +87,24 @@ packages → Run workflow**. Select a branch and enter a version such as
 and try the installer and extracted portable app. Manual branch builds upload
 downloads to Actions without creating a release.
 
+## Verify macOS packages
+
+In **Actions → Build and release desktop packages**, choose the `macos` platform
+for a preview build on the Intel and Apple Silicon runners. Both jobs verify the
+update archive, copy Wisc from the finished DMG, and require the native Home
+window to appear after macOS opens the app. Download `macos-x64` for Intel or
+`macos-arm64` for Apple Silicon from the completed run.
+
+Build locally from a macOS desktop session with the release dependencies and Go
+installed. Run `python tools/build_macos.py` to build and check the native
+packages for that Mac. With `--portable-only`, the launch check opens the app
+from the extracted update archive.
+
+Macs with Wisc 3.4.5 or earlier need to install the new signed bundle from the
+DMG once. Later updates verify the app bundle signature in place of the old
+update inventory. Installing the new app leaves Minecraft data in its existing
+location.
+
 ## Agent-authored release notes
 
 Coding agents record completed user-facing changes in small Markdown fragments

@@ -1891,13 +1891,13 @@ class OptionsPage(QWidget):
 
         from PyQt6.QtCore import PYQT_VERSION_STR, QT_VERSION_STR
 
-        from wisc.core.paths import application_root
         from wisc.core.storage import get_data_dir
+        from wisc.services import updates as launcher_updates
 
         version = "unknown"
         try:
-            version = (application_root() / "VERSION").read_text(encoding="utf-8").strip() or "unknown"
-        except OSError:
+            version = launcher_updates.read_version()
+        except launcher_updates.UpdateError:
             pass
         _, _, component, major = self._java_requirement()
         java_path = str(self._settings.get("java_path", "")).strip()

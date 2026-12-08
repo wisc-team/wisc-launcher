@@ -39,7 +39,7 @@ def _report_early_startup_error(error: BaseException) -> None:
     except Exception:
         log_path = None
 
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and "--smoke-test" not in sys.argv:
         detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
         message = f"Wisc encountered an unexpected error while starting:\n\n{type(error).__name__}: {error}{detail}"
         escaped = message.replace("\\", "\\\\").replace('"', '\\"')
