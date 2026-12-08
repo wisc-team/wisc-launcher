@@ -283,7 +283,8 @@ class QtLauncherWindow(FramelessWindow):
         super().__init__()
         install_focus_cues()
         self.setWindowTitle("Wisc")
-        self.setWindowIcon(QIcon(str(ASSETS_DIR / "icons" / "wisc.ico")))
+        icon_name = "wisc.ico" if sys.platform == "win32" else "wisc.png"
+        self.setWindowIcon(QIcon(str(ASSETS_DIR / "icons" / icon_name)))
         self.resize(theme.WINDOW_MIN_WIDTH, theme.WINDOW_MIN_HEIGHT)
         self.setMinimumSize(theme.WINDOW_MIN_WIDTH, theme.WINDOW_MIN_HEIGHT)
         self._home_ready = False
@@ -357,12 +358,18 @@ class QtLauncherWindow(FramelessWindow):
 
     def _startup_failed(self, error: Exception) -> None:
         self._startup_token = None
+        import traceback
+
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        log_path = _write_crash_log(f"Startup failed:\n{formatted}")
         if not self._closing:
-            QMessageBox.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}")
+            detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
+            QMessageBox.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}{detail}")
             self.close()
 
     @performance.timed("startup.build_home")
     def _build_home(self, data: _StartupData) -> None:
+        self._settings = data.settings
         SmoothScrollFilter.set_scroll_distance(data.settings.get("scroll_distance"))
         self._profiles = data.profiles
         self._raw_profiles = data.raw_profiles
@@ -501,10 +508,11 @@ class QtLauncherWindow(FramelessWindow):
         return self._library
 
     @property
+    @performance.timed("skins.build_page")
     def skins(self):
         if self._skins is None:
             from wisc.ui.skins import SkinsPage
-            self._skins = SkinsPage(self.services, self._colors)
+            self._skins = SkinsPage(self.services, self._colors, settings=self._settings)
             self._skins.progress_changed.connect(self._skin_progress_changed)
             self._skins.cosmetics_changed.connect(lambda _aid: self._refresh_home_account())
             self._skins.accounts_requested.connect(self._open_accounts)
@@ -757,6 +765,7 @@ class QtLauncherWindow(FramelessWindow):
             self._mods.invalidate_curseforge()
 
     def _on_settings_changed(self, settings: dict) -> None:
+        self._settings = settings
         SmoothScrollFilter.set_scroll_distance(settings.get("scroll_distance"))
         self.progress_host.set_legacy_bar_enabled(bool(settings.get("legacy_progress_bar", False)))
         appearance = theme.GlassAppearance.from_settings(settings)
@@ -840,6 +849,7 @@ class QtLauncherWindow(FramelessWindow):
         buffers = {}
         if images := getattr(self.services, "_image_store", None):
             buffers["image_cache"] = images.bytes
+            buffers["mods_image_cache"] = images.mod_bytes
             buffers["image_downloads_waiting_to_decode"] = sum(
                 len(images.requests[key].payload or b"") for key in images.queue
             )
@@ -847,6 +857,14 @@ class QtLauncherWindow(FramelessWindow):
             buffers["text_cache"] = text._cache_bytes
         if self._library is not None:
             buffers["library_cards"] = self._library.scroll.delegate._bytes
+        thumbnail = getattr(self.services, "_skin_thumbnail", (None, None))[1]
+        if thumbnail is not None:
+            buffers["skin_preview_thumbnail"] = thumbnail.width() * thumbnail.height() * 4
+        if self._skins is not None:
+            frame = self._skins.preview._frame
+            buffers["skin_preview_frame"] = 0 if frame is thumbnail else frame.width() * frame.height() * 4
+        if gl := getattr(QApplication.instance(), "_wisc_gl_service", None):
+            buffers["gl_framebuffers_estimated"] = gl.framebuffer_bytes
         if self._home_ready:
             background = self.background
             artwork_frames = (*background._frames.values(), *background._artwork_prev_frames.values())
@@ -1704,9 +1722,20 @@ class QtLauncherWindow(FramelessWindow):
                     self._start_loading_home, Qt.ConnectionType.QueuedConnection,
                 )
             self._intro.start()
+        if not self._home_ready:
+            # Ensure deferred home preparation still starts if the platform delays initial paint.
+            QTimer.singleShot(150, self._start_loading_home)
         # Warm the common next tab's code after Home paints, without constructing it.
         if self._home_ready and "library" not in self._prepared_modules:
             self._library_preload.start(75)
+
+    def paintEvent(self, event) -> None:
+        if not self._home_ready:
+            painter = QPainter(self)
+            painter.fillRect(self.rect(), QColor(theme.SURFACE))
+            painter.end()
+            return
+        super().paintEvent(event)
 
     def _dispose_intro(self) -> None:
         intro, self._intro = self._intro, None
@@ -1811,10 +1840,20 @@ def _install_exception_handlers(window_holder: list[QtLauncherWindow | None]) ->
     threading.excepthook = _thread_excepthook
 
 
+def _bring_window_to_front(window: QtLauncherWindow) -> None:
+    if window._closing:
+        return
+    window.raise_()
+    window.activateWindow()
+
+
 def run(started: float | None = None) -> None:
     arguments = []
+    smoke_test = False
     for argument in sys.argv:
-        if argument == "--perf" or argument.startswith("--perf="):
+        if argument == "--smoke-test":
+            smoke_test = True
+        elif argument == "--perf" or argument.startswith("--perf="):
             from tempfile import gettempdir
 
             path = argument.partition("=")[2]
@@ -1831,11 +1870,18 @@ def run(started: float | None = None) -> None:
     window_holder: list[QtLauncherWindow | None] = [None]
     _install_exception_handlers(window_holder)
     try:
-        window = QtLauncherWindow(defer_startup=True)
+        if smoke_test:
+            install_fonts()
+            window = QtLauncherWindow(profiles=preview_profiles(), play_intro=False)
+        else:
+            window = QtLauncherWindow(defer_startup=True)
         window_holder[0] = window
         if recorder is not None:
             recorder.samples = window._performance_buffers
         window.show()
+        _bring_window_to_front(window)
+        if sys.platform == "darwin" and not smoke_test:
+            QTimer.singleShot(0, lambda: _bring_window_to_front(window))
     except Exception as error:
         import traceback
         formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
@@ -1849,6 +1895,18 @@ def run(started: float | None = None) -> None:
         if recorder is not None:
             recorder.save()
         sys.exit(1)
+    if smoke_test:
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            application.processEvents()
+            if window.isVisible() and window._home_ready:
+                break
+            time.sleep(0.02)
+        ok = window.isVisible() and window._home_ready
+        window._shutdown()
+        window.deleteLater()
+        application.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        sys.exit(0 if ok else 1)
     exit_code = application.exec()
     window._shutdown()
     window.deleteLater()

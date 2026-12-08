@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+from tempfile import TemporaryDirectory
 import time
 from pathlib import Path
 
@@ -108,7 +109,9 @@ def patch_info_plist(plist_path: Path, version: str, numeric_version: str) -> No
     info["CFBundleShortVersionString"] = version
     info["CFBundleVersion"] = numeric_version
     info["LSMinimumSystemVersion"] = MIN_MACOS_VERSION
+    info["LSBackgroundOnly"] = False
     info["NSHighResolutionCapable"] = True
+    info["NSSupportsAutomaticGraphicsSwitching"] = True
     with plist_path.open("wb") as stream:
         plistlib.dump(info, stream)
 
@@ -118,25 +121,70 @@ def default_arch() -> str:
     return "arm64" if machine in ("arm64", "aarch64") else "x64"
 
 
+_MACHO_MAGICS = (
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
+def _is_macho(path: Path) -> bool:
+    """Return True if path is a regular, non-symlink Mach-O binary."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        with path.open("rb") as stream:
+            return stream.read(4) in _MACHO_MAGICS
+    except OSError:
+        return False
+
+
 def adhoc_codesign(app_bundle: Path) -> None:
-    """Apply a free ad-hoc code signature to nested helpers and the .app bundle."""
+    """Apply a bottom-up ad-hoc code signature to nested binaries, frameworks, and the .app bundle."""
     codesign = shutil.which("codesign")
     if not codesign:
         raise RuntimeError("macOS codesign tool is unavailable.")
-    updater_bin = app_bundle / "Contents" / "MacOS" / "updater"
-    if updater_bin.is_file():
+    contents_dir = app_bundle / "Contents"
+    main_bin = contents_dir / "MacOS" / APP_NAME
+
+    macho_files: list[Path] = []
+    nested_bundles: list[Path] = []
+    for root, dirs, files in os.walk(contents_dir, followlinks=False):
+        root_path = Path(root)
+        for dirname in dirs:
+            candidate = root_path / dirname
+            if not candidate.is_symlink() and candidate.suffix in (".framework", ".app", ".xpc"):
+                nested_bundles.append(candidate)
+        for filename in files:
+            candidate = root_path / filename
+            if candidate != main_bin and _is_macho(candidate):
+                macho_files.append(candidate)
+
+    for binary in sorted(macho_files, key=lambda p: len(p.parts), reverse=True):
+        subprocess.run([codesign, "--force", "--sign", "-", str(binary)], check=True)
+    for bundle in sorted(nested_bundles, key=lambda p: len(p.parts), reverse=True):
+        subprocess.run([codesign, "--force", "--sign", "-", str(bundle)], check=True)
+    subprocess.run([codesign, "--force", "--sign", "-", str(app_bundle)], check=True)
+    subprocess.run([codesign, "--verify", "--deep", "--strict", str(app_bundle)], check=True)
+
+
+def smoke_test_bundle(app_bundle: Path, work_dir: Path) -> None:
+    """Verify the packaged .app executable starts Qt and shows QtLauncherWindow offscreen."""
+    launcher_bin = app_bundle / "Contents" / "MacOS" / APP_NAME
+    with TemporaryDirectory(dir=work_dir, prefix="smoke-home-") as tmp_home:
+        env = os.environ.copy()
+        env["HOME"] = tmp_home
+        env["QT_QPA_PLATFORM"] = "offscreen"
         subprocess.run(
-            [codesign, "--force", "--sign", "-", str(updater_bin)],
+            [str(launcher_bin), "--smoke-test"],
+            cwd=work_dir,
+            env=env,
+            timeout=30,
             check=True,
         )
-    subprocess.run(
-        [codesign, "--force", "--deep", "--sign", "-", str(app_bundle)],
-        check=True,
-    )
-    subprocess.run(
-        [codesign, "--verify", "--deep", "--strict", str(app_bundle)],
-        check=True,
-    )
 
 
 def create_tar_gz(app_bundle: Path, output_archive: Path) -> Path:
@@ -270,7 +318,11 @@ def create_dmg(app_bundle: Path, work_dir: Path, output_dmg: Path, *, attempts: 
             try:
                 attached_target = attach_dmg(hdiutil, sparse_path, mount_dir)
                 _suppress_volume_indexing(mount_dir)
-                shutil.copytree(app_bundle, mount_dir / app_bundle.name, symlinks=True)
+                ditto = shutil.which("ditto")
+                if ditto:
+                    subprocess.run([ditto, str(app_bundle), str(mount_dir / app_bundle.name)], check=True)
+                else:
+                    shutil.copytree(app_bundle, mount_dir / app_bundle.name, symlinks=True)
                 os.symlink("/Applications", mount_dir / "Applications")
                 if hasattr(os, "sync"):
                     os.sync()
@@ -385,6 +437,8 @@ def build(version: str, *, arch: str | None = None, portable_only: bool = False,
 
     if not skip_codesign:
         adhoc_codesign(app_bundle)
+
+    smoke_test_bundle(app_bundle, work_dir)
 
     archive_name = f"{APP_NAME}-{version}-{artifact_tag}.tar.gz"
     archive = create_tar_gz(app_bundle, output_dir / archive_name)
