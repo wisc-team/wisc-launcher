@@ -5,10 +5,12 @@ import java.security.ProtectionDomain;
 import wisc.skinbridge.asm.ClassReader;
 import wisc.skinbridge.asm.ClassVisitor;
 import wisc.skinbridge.asm.ClassWriter;
+import wisc.skinbridge.asm.Label;
 import wisc.skinbridge.asm.MethodVisitor;
 import wisc.skinbridge.asm.Opcodes;
 
 public class SkinBridgeTransformer implements ClassFileTransformer {
+    private final boolean wiscMode = SkinBridgeHook.WISC_MODE;
 
     @Override
     public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined,
@@ -20,6 +22,9 @@ public class SkinBridgeTransformer implements ClassFileTransformer {
         try {
             if ("com/mojang/authlib/GameProfile".equals(className)) {
                 return transformGameProfile(classfileBuffer);
+            }
+            if (wiscMode) {
+                return transformWiscTextures(className, classfileBuffer);
             }
             if ("com/mojang/authlib/properties/Property".equals(className)) {
                 return transformProperty(classfileBuffer);
@@ -50,6 +55,81 @@ public class SkinBridgeTransformer implements ClassFileTransformer {
         }
 
         return null;
+    }
+
+    private byte[] transformWiscTextures(String className, byte[] classfileBuffer) {
+        boolean property = "com/mojang/authlib/properties/Property".equals(className);
+        boolean legacySession = "com/mojang/authlib/yggdrasil/YggdrasilMinecraftSessionService".equals(className);
+        boolean session = legacySession
+            || "com/mojang/authlib/services/MinecraftServicesSessionService".equals(className);
+        boolean urlChecker = legacySession || "com/mojang/authlib/yggdrasil/TextureUrlChecker".equals(className)
+            || "com/mojang/authlib/services/MinecraftServicesDiscoveryService".equals(className);
+        if (!property && !session && !urlChecker) return null;
+
+        ClassReader cr = new ClassReader(classfileBuffer);
+        ClassWriter cw = new ClassWriter(cr, ClassWriter.COMPUTE_MAXS);
+        cr.accept(new ClassVisitor(Opcodes.ASM9, cw) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (property && "isSignatureValid".equals(name) && "(Ljava/security/PublicKey;)Z".equals(descriptor)) {
+                    return allowVerifiedTexture(mv, "isWiscTextureProperty", "(Ljava/lang/Object;)Z", 0, false);
+                }
+                int firstArgument = (access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+                if (urlChecker && "(Ljava/lang/String;)Z".equals(descriptor)
+                    && ("isAllowedTextureDomain".equals(name) || "isWhitelistedDomain".equals(name))) {
+                    return allowVerifiedTexture(mv, "isWiscTextureUrl", "(Ljava/lang/String;)Z", firstArgument, false);
+                }
+                if (session && "getPropertySignatureState".equals(name)
+                    && "(Lcom/mojang/authlib/properties/Property;)Lcom/mojang/authlib/SignatureState;".equals(descriptor)) {
+                    return allowVerifiedTexture(mv, "isWiscTextureProperty", "(Ljava/lang/Object;)Z", firstArgument, true);
+                }
+                if (session && ("getPackedTextures".equals(name) || "getTextures".equals(name))
+                    && descriptor.startsWith("(Lcom/mojang/authlib/GameProfile;")) {
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        @Override
+                        public void visitMethodInsn(int opcode, String owner, String method, String type, boolean isInterface) {
+                            boolean readTextures = "com/mojang/authlib/GameProfile".equals(owner)
+                                && ("getProperties".equals(method) || "properties".equals(method))
+                                && "()Lcom/mojang/authlib/properties/PropertyMap;".equals(type);
+                            if (readTextures) super.visitInsn(Opcodes.DUP);
+                            super.visitMethodInsn(opcode, owner, method, type, isInterface);
+                            if (readTextures) {
+                                super.visitInsn(Opcodes.SWAP);
+                                super.visitMethodInsn(Opcodes.INVOKESTATIC, "wisc/skinbridge/SkinBridgeHook",
+                                    "resolveWiscTextureProperties", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;", false);
+                                super.visitTypeInsn(Opcodes.CHECKCAST, "com/mojang/authlib/properties/PropertyMap");
+                            }
+                        }
+                    };
+                }
+                return mv;
+            }
+        }, 0);
+        return cw.toByteArray();
+    }
+
+    private MethodVisitor allowVerifiedTexture(MethodVisitor mv, String hook, String type, int argument, boolean signatureState) {
+        return new MethodVisitor(Opcodes.ASM9, mv) {
+            @Override
+            public void visitCode() {
+                super.visitCode();
+                Label originalCheck = new Label();
+                super.visitVarInsn(Opcodes.ALOAD, argument);
+                super.visitMethodInsn(Opcodes.INVOKESTATIC, "wisc/skinbridge/SkinBridgeHook", hook, type, false);
+                super.visitJumpInsn(Opcodes.IFEQ, originalCheck);
+                if (signatureState) {
+                    super.visitFieldInsn(Opcodes.GETSTATIC, "com/mojang/authlib/SignatureState",
+                        "SIGNED", "Lcom/mojang/authlib/SignatureState;");
+                    super.visitInsn(Opcodes.ARETURN);
+                } else {
+                    super.visitInsn(Opcodes.ICONST_1);
+                    super.visitInsn(Opcodes.IRETURN);
+                }
+                super.visitLabel(originalCheck);
+                super.visitFrame(Opcodes.F_SAME, 0, null, 0, null);
+            }
+        };
     }
 
     private byte[] transformGameProfile(byte[] classfileBuffer) {

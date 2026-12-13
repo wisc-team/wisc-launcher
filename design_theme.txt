@@ -34,9 +34,10 @@ have no visible outlines; keep accent selection and focus feedback visible.
 
 Current mods, modpacks, updater dialogs, notifications, and progress inherit the
 glass palette and selected accents through wisc.ui.theme.apply_legacy_theme. Keep their useful
-behavior integrated into the classic layout. Use bundled Pixelify Sans for the
-launcher title and Home edition label, and system fonts for page headings, profile
-names, controls, and dense details. Retain all bundled font licenses.
+behavior integrated into the classic layout. Use bundled Clash Display for the
+launcher title, page and section headings, profile names, and prominent labels.
+Keep system fonts for small controls, inputs, and dense details, and Pixelify Sans
+for explicitly pixel-styled text. Retain all bundled font licenses.
 
 Use the classic 12px cards with dark glass fills, 8px buttons and
 artwork corners, and visible hover/focus feedback. Page headings are 24px and

@@ -334,7 +334,7 @@ class ContentItemDelegate(QStyledItemDelegate):
         if dy:
             painter.translate(0, dy)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
+        paint_glass(self.view.viewport(), painter, radius=theme.CONTENT_SURFACE_RADIUS,
                     opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=bounds)
         image, icon_fade = self._resolve_icon(item.icon, self.ICON_SIZE, painter, index)
         icon_rect = self.icon_rect(option.rect)

@@ -4,8 +4,8 @@ Matte, high-contrast, premium dark mode palettes.
 """
 
 GLASS_PRESETS = {
-    "glass_opacity": ("Clearer", "Balanced", "More opaque"),
-    "artwork_blur": ("Soft", "Strong", "Extra strong"),
+    "glass_opacity": ("Clearer", "Balanced", "More opaque", "Darker"),
+    "artwork_blur": ("Soft", "Medium", "Strong", "Very strong", "Extra strong"),
     "glass_corners": ("Compact", "Rounded", "Rounder"),
     "glass_border": ("Off", "Thin", "Medium", "Thick"),
 }

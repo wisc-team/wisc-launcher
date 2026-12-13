@@ -23,6 +23,11 @@ BASE = "#161A14"
 ALTERNATE_BASE = "#20251D"
 DISABLED_TEXT = "#74806C"
 DEFAULT_ACCENT = "#46BA34"
+ACTIVE_ACCENT = DEFAULT_ACCENT
+ACTIVE_BG = SURFACE
+ACTIVE_SURFACE = BASE
+ACTIVE_CARD = ALTERNATE_BASE
+ACTIVE_BORDER = "#2B3028"
 SWITCH_TRACK = "#454C40"
 SURFACE_COLORREF = int.from_bytes(bytes.fromhex(SURFACE[1:]), "little")  # Windows 0x00BBGGRR.
 
@@ -60,9 +65,21 @@ ICON_BTN = 16
 ICON_MD = 18
 ICON_LG = 24
 ICON_XL = 36
+ICON_TILE_SIZE = 38
+ICON_TILE_RADIUS = 9
+BADGE_PILL_HEIGHT = 20
 
 PAGE_MARGINS = (28, 20, 28, 16)
 PAGE_SPACING = 16
+DIALOG_MARGINS = (24, 20, 24, 20)
+DIALOG_SPACING = 12
+DIALOG_OUTER_MARGIN = 24
+DIALOG_BACKDROP_LIMIT = 800
+DIALOG_BLUR_MIN = 12
+DIALOG_DIM_ALPHA = 64
+DIALOG_OPEN_MS = 160
+DIALOG_CLOSE_MS = 120
+DIALOG_SLIDE = 12
 TOOLBAR_GAP = 8
 RESULT_STATUS_HEIGHT = 28
 CONTENT_ROW_GAP = 8
@@ -84,11 +101,14 @@ PROFILE_TILE_HEIGHT = 150
 WINDOW_MIN_WIDTH = 1100
 WINDOW_MIN_HEIGHT = 650
 
-GLASS_OPACITY = 0.30
+GLASS_OPACITY = 0.62
+GLASS_TINT_BASE = 0.24
+GLASS_TINT_RANGE = 0.60
+CONTENT_SURFACE_RADIUS = 9
 GLASS_BORDER_ALPHA = 26
 GLASS_INSET_BORDER_ALPHA = 28
 GLASS_PRIMARY_BORDER_ALPHA = 38
-HOME_CONTROL_OPACITY = 0.54
+HOME_CONTROL_OPACITY = 0.72
 GLASS_INSET_OPACITY = 0.055
 GLASS_PRESSED_OPACITY = 0.20
 GLASS_HOVER_OPACITY = 0.11
@@ -98,7 +118,16 @@ ROW_HOVER_OPACITY = 0.06
 DISABLED_CARD_OPACITY = 0.55
 ARTWORK_BLUR_RADIUS = 15
 ARTWORK_BLUR_LIMIT = 1200
-FROSTED_BACKDROP_WASH = 0.68  # extra dark wash baked into frosted backdrop frames
+ARTWORK_FROST_WIDTH = 480
+ARTWORK_FROST_HEIGHT_RATIO = 0.05
+PAGE_BLUR_STRENGTH = 0.50
+PAGE_BLUR_LIMIT = 800
+LIVE_GLASS_MAX_SIDE = 640
+LIVE_GLASS_CACHE_BYTES = 8 * 1024 * 1024
+LIVE_GLASS_MOTION_PADDING = 72
+LIVE_REVIEW_GLASS_OPACITY = 0.66
+FROSTED_BACKDROP_TINT = ((0.0, 128), (0.52, 153), (1.0, 179))
+HOME_CHROME_TINT_ALPHA = 90
 VIGNETTE_HORIZONTAL = ((0, 199), (0.16, 97), (0.34, 20), (0.50, 0), (0.66, 20), (0.84, 97), (1, 199))
 VIGNETTE_VERTICAL = ((0, 158), (0.18, 46), (0.38, 0), (0.54, 0), (0.76, 77), (1, 209))
 FEATURE_VIGNETTE_STRENGTH = 0.48
@@ -106,6 +135,23 @@ SWITCH_ON_ALPHA = 100
 SWITCH_OFF_ALPHA = 180
 SWITCH_DISABLED_ALPHA = 65
 SWITCH_DISABLED_THUMB_ALPHA = 105
+SLIDER_INSET = 16
+SLIDER_TRACK_HEIGHT = 8
+SLIDER_TRACK_ALPHA = (44, 26)
+SLIDER_MIN_TICK_SPACING = 14
+SLIDER_TICK_RADIUS = 1.5
+SLIDER_TICK_ALPHA = 152
+SLIDER_THUMB_SIZE = (17.0, 20.0)
+SLIDER_THUMB_RADIUS = 6.0
+SLIDER_THUMB_GROWTH = 2.0
+SLIDER_SHADOW_ALPHA = 170
+SLIDER_GRIP_SIZE = (1.5, 7.0)
+SLIDER_GRIP_ALPHA = 125
+SLIDER_HALO_RADIUS = 16.0
+SLIDER_HALO_ALPHA = 112
+SLIDER_VALUE_MS = 155
+SLIDER_SNAP_MS = 95
+SLIDER_FEEDBACK_MS = 135
 DROPDOWN_HOVER_ALPHA = 38
 CARD_CAPTION_ALPHA = 100
 CARD_SHADE_TOP_ALPHA = 0
@@ -113,11 +159,43 @@ CARD_SHADE_BOTTOM_ALPHA = 160
 WINDOW_PRESSED_ALPHA = 36
 WINDOW_HOVER_ALPHA = 20
 
-_GLASS_OPACITY_OFFSETS = {"Clearer": -0.12, "Balanced": 0.0, "More opaque": 0.17}
-_ARTWORK_BLUR_RADII = {"Soft": 5, "Strong": ARTWORK_BLUR_RADIUS, "Extra strong": 45}
+_GLASS_OPACITY_OFFSETS = {
+    "Clearer": -0.12,
+    "Balanced": 0.0,
+    "More opaque": 0.17,
+    "Darker": 0.28,
+}
+_ARTWORK_BLUR_RADII = {"Soft": 5, "Medium": 10, "Strong": ARTWORK_BLUR_RADIUS,
+                       "Very strong": 30, "Extra strong": 45}
 _GLASS_CORNER_SCALES = {"Compact": 0.72, "Rounded": 1.0, "Rounder": 1.32}
 _GLASS_BORDER_WIDTHS = {"Off": 0.0, "Thin": 1.0, "Medium": 1.25, "Thick": 1.65}
 CORNER_SCALE = _GLASS_CORNER_SCALES[DEFAULT_GLASS_PRESETS["glass_corners"]]
+
+
+def set_active_accent(accent: str) -> None:
+    """Update the active theme accent color used by painted controls."""
+    global ACTIVE_ACCENT
+    if accent:
+        ACTIVE_ACCENT = str(accent)
+
+
+def set_active_theme(colors: dict[str, str]) -> None:
+    """Update active theme surface, background, border, and accent tokens."""
+    global ACTIVE_BG, ACTIVE_SURFACE, ACTIVE_CARD, ACTIVE_BORDER
+    set_active_accent(colors.get("btn_primary", DEFAULT_ACCENT))
+    if colors.get("bg"):
+        ACTIVE_BG = str(colors["bg"])
+    if colors.get("surface"):
+        ACTIVE_SURFACE = str(colors["surface"])
+    if colors.get("card"):
+        ACTIVE_CARD = str(colors["card"])
+    if colors.get("border"):
+        ACTIVE_BORDER = str(colors["border"])
+
+
+def accent_color() -> QColor:
+    """Return the active theme accent as a QColor."""
+    return QColor(ACTIVE_ACCENT)
 
 
 def set_border_width(width: float) -> None:
@@ -257,12 +335,15 @@ def install_focus_cues() -> FocusCues:
 
 
 def ui_font(size: int, *, bold: bool = False, pixel: bool = False, family: str | None = None) -> QFont:
+    """Use Clash Display for titles and prominent labels, system type for details."""
     return QFont(_font_template(QApplication.font().toString(), size, bold, pixel, family))
 
 
 @lru_cache(maxsize=64)
 def _font_template(base: str, size: int, bold: bool, pixel: bool, family: str | None) -> QFont:
     target_family = PIXEL_FONT_FAMILY if pixel else family
+    if target_family is None and (size >= FONT_ROW_TITLE or (bold and size >= FONT_BODY)):
+        target_family = DISPLAY_FONT_FAMILY
     font = QFont(target_family) if target_family else QFont()
     if not target_family:
         font.fromString(base)
@@ -295,6 +376,7 @@ def install_fonts() -> None:
 
 
 def dark_palette(colors: dict[str, str]) -> QPalette:
+    set_active_theme(colors)
     palette = QPalette()
     for role, value in {
         QPalette.ColorRole.Window: SURFACE,
@@ -325,6 +407,7 @@ def stylesheet(
     corner_scale: float | None = None,
 ) -> str:
     accent = colors["btn_primary"]
+    set_active_theme(colors)
     selection = QColor(accent)
     selection_fill = f"rgba({selection.red()}, {selection.green()}, {selection.blue()}, 46)"
     width = BORDER_WIDTH if border_width is None else max(0.0, float(border_width))
@@ -405,12 +488,27 @@ def stylesheet(
         QCheckBox {{ background: transparent; spacing: 8px; }}
         QCheckBox::indicator {{ width: 16px; height: 16px; }}
         QScrollBar:vertical {{
-            background: rgba(11, 13, 10, 65); width: 8px; margin: 0; border-radius: 4px;
+            background: transparent; width: 6px; margin: 4px 0; border-radius: 3px;
         }}
         QScrollBar::handle:vertical {{
-            background: rgba(177, 186, 173, 100); min-height: 28px; border-radius: 4px;
+            background: rgba(241, 245, 236, 68); min-height: 28px; border-radius: 3px;
         }}
-        QScrollBar::handle:vertical:hover {{ background: rgba(177, 186, 173, 160); }}
+        QScrollBar::handle:vertical:hover {{ background: rgba(241, 245, 236, 128); }}
+        QLabel#badgePill {{
+            background: rgba(255, 255, 255, 14);
+            border: {border_rule};
+            border-radius: {round(6 * scale, 2):g}px;
+            color: {MUTED};
+            padding: 1px 7px;
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.4px;
+        }}
+        QLabel#badgePill[active="true"] {{
+            background: {selection_fill};
+            border: 1px solid rgba({selection.red()}, {selection.green()}, {selection.blue()}, 120);
+            color: {TEXT};
+        }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
         QToolButton#cardActions {{
@@ -434,12 +532,7 @@ def stylesheet(
         QProgressBar::chunk {{ background: {accent}; border-radius: {round(6 * scale, 2):g}px; }}
         QProgressBar[thin="true"] {{ border: 0; border-radius: 3px; }}
         QProgressBar[thin="true"]::chunk {{ border-radius: 3px; }}
-        QSlider::groove:horizontal {{ background: rgba(255, 255, 255, 22); height: 6px; border-radius: 3px; }}
-        QSlider::sub-page:horizontal {{ background: {accent}; border-radius: 3px; }}
-        QSlider::handle:horizontal {{
-            background: {accent}; width: 16px; height: 16px; margin: -5px 0; border-radius: 8px;
-        }}
-        QSlider::handle:horizontal:hover {{ background: {colors['btn_primary_hover']}; }}
+        QSlider#modernSlider {{ background: transparent; border: none; }}
         QLabel[progressStatus="true"] {{ color: {MUTED}; }}
         QToolTip {{ background: #171C14; color: {TEXT}; border: {border_rule}; padding: 8px; }}
     """

@@ -5,12 +5,24 @@ default; Redstone, Sculk, Gold, Lush, Amethyst, Cherry Blossom, and Earth 1 are
 also available. The choice is saved and applies immediately when the launcher
 is idle. Finish active installations or mod operations before switching themes.
 
+The glass opacity choice also darkens the glass surfaces: after Clearer,
+Balanced, and More opaque, use Darker for a near-black glass tint.
+Artwork blur offers Soft, Medium, Strong, Very strong, and Extra strong stops.
+
+Feature pages use a lighter artwork blur than their glass surfaces. Cards and
+rows share the stronger blurred background, while dropdown menus blur the
+actual launcher content beneath them and keep their labels sharp. Enable
+**Live blur on install reviews** for the same effect behind install dialogs.
+Popup captures refresh when the underlying content changes and are released
+when hidden; they do not run continuously while the launcher is idle.
+
 The original top navigation, launch controls, and library cards share Wisc's
 version artwork and dark glass shell. The fixed title bar uses the supplied
-Wisc logo and bundled Pixelify Sans; the Home edition label and pixel selectors
-use the same font. Mods, modpacks, notifications, progress, and update dialogs
-follow the selected palette, rounded cards, compact buttons, and system-font
-headings and details.
+Wisc logo and bundled Clash Display. Page and section headings, profile names,
+and prominent labels also use Clash Display throughout the launcher. Small
+controls, inputs, and dense details use system fonts; explicitly pixel-styled
+text retains Pixelify Sans. Mods, modpacks, notifications, progress, and update
+dialogs follow the selected palette, rounded cards, and compact buttons.
 
 Profiles and the Mods profile selector share their artwork, badges, and build
 details. Drag a profile by its grip to save its order; use its action menu for

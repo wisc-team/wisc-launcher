@@ -315,6 +315,10 @@ class HomePage(QWidget):
             "border-bottom-right-radius: 0px;"
         )
         self._action_pill.update()
+        self.switch_profile_button.update()
+        self.edit_button.update()
+        self.folder_button.update()
+        self.logs_button.update()
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._accent = colors["btn_primary"]

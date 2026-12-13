@@ -22,7 +22,7 @@ from wisc.ui.components import (
 )
 from wisc.ui.content import ContentAction, ContentImages, ContentItem, ContentList, format_size
 from wisc.ui.icons import bind_button_icon
-from wisc.ui.live_glass import LiveReviewBackdrop
+from wisc.ui.dialogs import LauncherDialog
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 
 
@@ -94,7 +94,7 @@ class ManualFiles(QWidget):
             self._sync_watcher(frozenset())
             return
         self._layout.addWidget(text_label("Blocked CurseForge downloads", theme.FONT_ROW_TITLE, bold=True))
-        hint = text_label("These authors don't allow automatic downloads. Click each file below to download it in your browser — Wisc detects it from your Downloads folder automatically, or you can pick it yourself.", theme.FONT_DETAIL, muted=True)
+        hint = text_label("Download these files in your browser. Wisc checks your Downloads folder, or you can select the files below.", theme.FONT_DETAIL, muted=True)
         hint.setWordWrap(True)
         self._layout.addWidget(hint)
         for file in files:
@@ -117,52 +117,26 @@ class ManualFiles(QWidget):
             self.files_selected.emit([Path(file) for file in files])
 
 
-class ReviewDialog(QDialog):
+class ReviewDialog(LauncherDialog):
     link_requested = pyqtSignal(str)
 
     def __init__(self, title: str, runner: ServiceRunner, parent: QWidget, *, action: str = "Install"):
-        super().__init__(parent.window())
-        self.setPalette(parent.window().palette())
-        self.setWindowTitle(title)
-        self.setWindowModality(Qt.WindowModality.WindowModal)
+        super().__init__(title, parent, width=600)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.setObjectName("contentReview")
-        self.setProperty("insetGlassControls", True)
-        self.setMinimumSize(520, 280)
-        self.resize(600, 380)
         self._runner = runner
         self._task = LatestServiceTask(runner)
         self._scan_task = LatestServiceTask(runner)
         self._closed = False
         self._busy = False
-        background = find_artwork_background(self)
-        self._live_backdrop = (
-            LiveReviewBackdrop(self, background, runner)
-            if background is not None and background.appearance.live_review_glass else None
-        )
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 20, 24, 20)
-        layout.setSpacing(theme.PAGE_SPACING)
-        layout.addWidget(PageHeader(title))
-        scroll = QScrollArea()
-        scroll.setObjectName("contentScroll")
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setWidgetResizable(True)
-        scroll.viewport().setAutoFillBackground(False)
-        enable_smooth_scroll(scroll)
-        self.content = QWidget()
-        self.content.setObjectName("contentScrollBody")
-        self.body = QVBoxLayout(self.content)
-        self.body.setContentsMargins(0, 0, 8, 0)
         self.body.setSpacing(theme.CONTENT_ROW_GAP)
-        scroll.setWidget(self.content)
-        layout.addWidget(scroll, 1)
+        background = find_artwork_background(parent)
+        if background is not None and background.appearance.live_review_glass:
+            self.enable_live_backdrop(runner)
         self.error = text_label("", theme.FONT_DETAIL)
         self.error.setWordWrap(True)
         self.error.setVisible(False)
-        layout.addWidget(self.error)
-        footer = QHBoxLayout()
-        footer.setSpacing(theme.TOOLBAR_GAP)
+        self.body.addWidget(self.error)
+        footer = self.footer
         footer.addStretch()
         cancel = GlassButton("Cancel")
         cancel.setFixedHeight(theme.BUTTON_HEIGHT)
@@ -174,24 +148,12 @@ class ReviewDialog(QDialog):
         self.confirm.clicked.connect(self._accept)
         footer.addWidget(cancel)
         footer.addWidget(self.confirm)
-        layout.addLayout(footer)
-        self.finished.connect(self._finished)
+        self.closing.connect(self._stop_tasks)
 
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if self._live_backdrop is not None and self._live_backdrop.sample is not None:
-            painter = QPainter(self)
-            paint_glass(self, painter, radius=0, opacity=0.66, layer=self._live_backdrop.sample, border=False)
-        else:
-            painter = QPainter(self)
-            paint_glass(self, painter, radius=0, border=False)
-
-    def _finished(self, result: int) -> None:
+    def _stop_tasks(self) -> None:
         self._closed = True
         self._task.close()
         self._scan_task.close()
-        if self._live_backdrop is not None:
-            self._live_backdrop.close()
 
     def _accept(self) -> None:
         self.accept()
@@ -313,8 +275,7 @@ class ModInstallReview(ReviewDialog):
         self.manual.display(manual, self._ready_ids)
         self.confirm.setEnabled(not self._busy and not self._manual_failed
                                 and all(str(file.get("id", "")) in self._ready_ids for file in manual))
-        height = 320 + min(288, len(rows) * 96) + min(120, len(notes) * 26) + (140 if manual else 0)
-        self.resize(self.width(), min(550, height))
+        self._fit_timer.start(0)
 
     def _resolve(self, selection: set[str]) -> tuple[InstallPlan, set[str]]:
         roots = tuple(deepcopy(version) for version in self.plan.root_versions)
@@ -500,7 +461,6 @@ class PackInstallReview(ReviewDialog):
     def __init__(self, plan: PackPlan, installer: PackInstaller, runner: ServiceRunner,
                  images: ContentImages, parent: QWidget, *, folder_name: str, ready_ids: set[str]):
         super().__init__("Install " + plan.name, runner, parent)
-        self.resize(600, 530)
         self.plan, self.installer = plan, installer
         self.selected: set[str] = set()
         self._ready_ids = ready_ids

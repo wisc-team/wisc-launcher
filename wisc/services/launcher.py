@@ -22,6 +22,7 @@ import minecraft_launcher_lib
 from minecraft_launcher_lib import _helper as _mcl_helper
 from wisc.services import auth as ely_auth
 from wisc.services import java as java_runtimes
+from wisc.services import wisc_auth
 from wisc.services.profiles import has_pending_pack
 from wisc.core import net as core_net
 from wisc.core.storage import (
@@ -1928,6 +1929,38 @@ async def start_game(
 			active_token = access_token
 		if online_available and not active_token:
 			callback["setStatus"]("Ely.by session unavailable; playing offline. Sign in again for multiplayer.")
+	elif account_type == "wisc":
+		cached_mc_uuid = str(active_account.get("mc_uuid") or "").replace("-", "").strip()
+		if cached_mc_uuid:
+			active_uuid = cached_mc_uuid
+		raw_access = str(active_account.get("access_token") or "").strip()
+		raw_refresh = str(active_account.get("refresh_token") or "").strip()
+		sensitive_values.extend((raw_access, raw_refresh))
+		try:
+			if online_available:
+				callback["setStatus"]("Syncing Wisc Account...")
+			synced = await asyncio.to_thread(
+				wisc_auth.ensure_wisc_session_for_launch,
+				active_account,
+				online_available=online_available,
+				sync_textures=bool((settings or {}).get("enable_custom_skins", True)),
+			)
+			if synced.get("mc_uuid"):
+				active_uuid = str(synced["mc_uuid"]).replace("-", "").strip()
+			if synced.get("username"):
+				account_username = str(synced["username"]).strip() or account_username
+			new_access = str(synced.get("access_token") or "").strip()
+			new_refresh = str(synced.get("refresh_token") or "").strip()
+			sensitive_values.extend((new_access, new_refresh))
+			active_account = synced
+			# The Wisc API session stays in the launcher. The skin bridge uses the cached textures.
+			if synced.get("offline_mode"):
+				callback["setStatus"]("Wisc offline mode; using cached profile.")
+		except wisc_auth.WiscAccountBannedError as exc:
+			raise RuntimeError(exc.message) from exc
+		except (wisc_auth.WiscDeviceRevokedError, wisc_auth.WiscSessionExpiredError):
+			active_token = ""
+			callback["setStatus"]("Wisc session needs sign-in; playing offline with cached profile.")
 
 	launch_options = {
 		"username": account_username,
@@ -1946,14 +1979,17 @@ async def start_game(
 		"jvmArguments": [],
 	}
 
-	if account_type in {"ely", "offline"} and (settings or {}).get("enable_custom_skins", True):
-		active_uuid, skin_jvm_args, skin_server_instance = prepare_skin_launch(
+	if account_type in {"ely", "offline", "wisc"} and (settings or {}).get("enable_custom_skins", True):
+		active_uuid, skin_jvm_args, skin_server_instance = await asyncio.to_thread(
+			prepare_skin_launch,
 			username=account_username,
 			game_dir=game_dir,
 			minecraft_dir=minecraft_directory,
 			is_online=online_available,
-			local_only=account_type == "offline",
+			local_only=account_type in {"offline", "wisc"},
 			account_id=str(active_account.get("id", "")),
+			player_uuid=active_uuid if account_type == "wisc" else None,
+			wisc_account=active_account if account_type == "wisc" else None,
 		)
 		launch_options["jvmArguments"].extend(skin_jvm_args)
 		launch_options["uuid"] = active_uuid

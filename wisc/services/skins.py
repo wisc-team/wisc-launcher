@@ -20,16 +20,19 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterator
 from pathlib import Path
 
-from PIL import Image, ImageChops, ImageDraw, ImageEnhance
+from PIL import Image, ImageDraw, ImageEnhance
 import requests
 
-from wisc.core.storage import get_active_account, get_data_dir, load_settings, save_settings
+from wisc.core.storage import get_active_account, get_data_dir, get_wisc_cache_dir, load_settings, save_settings
 from wisc.core.paths import ASSETS_DIR, RESOURCE_ROOT
+from wisc.services.wisc_skin_profiles import WiscSkinProfiles, get_wisc_skin_profiles
 
 DEFAULT_STEVE_PATH = ASSETS_DIR / "skins" / "default_steve.png"
 DEFAULT_ALEX_PATH = ASSETS_DIR / "skins" / "default_alex.png"
+MAX_WISC_TEXTURE_BYTES = 128 * 1024
 
 PREVIEW_WIDTH = 300
 PREVIEW_HEIGHT = 400
@@ -371,6 +374,56 @@ def get_default_skin_bytes(model: str = "classic") -> bytes:
     return buf.getvalue()
 
 
+def get_wisc_texture_path(account: dict, kind: str) -> Path | None:
+    """Resolve a downloaded texture from this Wisc account's offline cache."""
+    user_id = str(account.get("user_id") or "")
+    if not user_id or kind not in ("skin", "cape"):
+        return None
+    cached = get_wisc_cache_dir(user_id, create=False) / f"{kind}.png"
+    return cached if cached.is_file() else None
+
+
+def get_wisc_skin_path(account: dict) -> Path:
+    """Resolve a Wisc skin from its own cache or the model's bundled texture."""
+    cached = get_wisc_texture_path(account, "skin")
+    if cached is not None:
+        return cached
+    return DEFAULT_ALEX_PATH if account.get("skin_model") == "slim" else DEFAULT_STEVE_PATH
+
+
+def decode_wisc_texture(kind: str, data: bytes) -> Image.Image:
+    """Validate the upload or download before using any pixels."""
+    if len(data) > MAX_WISC_TEXTURE_BYTES:
+        raise ValueError("Choose a PNG that is 128 KB or smaller.")
+    dimensions = ((64, 64), (64, 32)) if kind == "skin" else ((64, 32), (22, 17))
+    try:
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as image:
+            if image.size not in dimensions:
+                expected = "64×64 or 64×32" if kind == "skin" else "64×32 or 22×17"
+                raise ValueError(f"Choose a {kind} PNG that is {expected} pixels.")
+            if getattr(image, "is_animated", False):
+                raise ValueError("Choose a single, unanimated PNG.")
+            image.verify()
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as image:
+            return image.convert("RGBA")
+    except (OSError, SyntaxError, Image.DecompressionBombError) as error:
+        raise ValueError("Choose a complete, unanimated PNG image.") from error
+
+
+def read_wisc_texture(kind: str, path: Path) -> tuple[bytes, Image.Image]:
+    with path.open("rb") as file:
+        data = file.read(MAX_WISC_TEXTURE_BYTES + 1)
+    return data, decode_wisc_texture(kind, data)
+
+
+def _cape_atlas(cape: Image.Image) -> Image.Image:
+    if cape.size != (22, 17):
+        return cape
+    atlas = Image.new("RGBA", (64, 32))
+    atlas.paste(cape, (0, 0))
+    return atlas
+
+
 def _find_affine_coeffs(dst_pts, src_pts):
     """Calculates 6-element affine matrix mapping destination bounding points to source points."""
     (x0, y0), (x1, y1), (x2, y2) = dst_pts
@@ -388,6 +441,24 @@ def _find_affine_coeffs(dst_pts, src_pts):
 
 
 SkinPose = dict[str, tuple[float, float, float, float, float, float]]
+SkinPoint = tuple[float, float, float]
+
+_CAPE_HEIGHT = 16
+CAPE_BAND_HEIGHT = 2
+CAPE_JOINTS = ("cape", *(f"cape_{row}" for row in range(CAPE_BAND_HEIGHT, _CAPE_HEIGHT + 1, CAPE_BAND_HEIGHT)))
+
+
+def cape_joint_vertex(point: SkinPoint) -> tuple[str, SkinPoint]:
+    """Use the same joint for the vertices on either side of a cape seam."""
+    x, y, z = point
+    return CAPE_JOINTS[round(-y / CAPE_BAND_HEIGHT)], (x, 0.0, z)
+
+
+def cape_face_bands(points: list[SkinPoint], band_height: int) -> Iterator[tuple[list[SkinPoint], int, int]]:
+    for top in range(0, _CAPE_HEIGHT, band_height):
+        bottom = top + band_height
+        band = [(x, -top, z) for x, _, z in points[:2]] + [(x, -bottom, z) for x, _, z in points[2:]]
+        yield band, top, bottom
 
 
 def rotate_skin_point(
@@ -582,19 +653,21 @@ def _prepare_skin_rig(skin: Image.Image, model: str, pose: str, cape: Image.Imag
     ]
 
     if cape is not None:
-        cape = cape.convert("RGBA").resize((64, 32), Image.Resampling.NEAREST)
+        cape = _cape_atlas(cape.convert("RGBA")).resize((64, 32), Image.Resampling.NEAREST)
         pivots["cape"] = (0.0, 8.0, -2.5)
         poses["cape"] = (10.0, 0.0, 0.0)
         boxes.append({
             "name": "cape", "bounds": (-5, 5, -8, 8, -3.5, -2.5), "expand": 0,
-            "uv": {"front": (1, 1, 11, 17), "back": (12, 1, 22, 17),
-                   "right": (0, 1, 1, 17), "left": (11, 1, 12, 17),
+            # Minecraft's first cape panel faces away from the wearer.
+            "uv": {"back": (1, 1, 11, 17), "front": (12, 1, 22, 17),
+                   "left": (0, 1, 1, 17), "right": (11, 1, 12, 17),
                    "top": (1, 0, 11, 1), "bottom": (11, 0, 21, 1)},
         })
 
     local_faces = []
     for b_info in boxes:
         part_name = b_info["name"]
+        is_cape = part_name == "cape"
         pivot = pivots[part_name]
         for is_overlay in ((False, True) if "overlay" in b_info else (False,)):
             exp = b_info["expand"] if is_overlay else 0.0
@@ -631,18 +704,41 @@ def _prepare_skin_rig(skin: Image.Image, model: str, pose: str, cape: Image.Imag
             }
 
             for face_name, f_info in face_defs.items():
-                texture = (cape if part_name == "cape" else skin).crop(uv_dict[face_name])
+                texture = (cape if is_cape else skin).crop(uv_dict[face_name])
                 if texture.getextrema()[3][1] == 0:
                     continue
                 local_points = [
                     tuple(value - origin for value, origin in zip(point, pivot))
                     for point in f_info["pts"]
                 ]
+                if is_cape and f_info["normal"][1]:
+                    texture = texture.transpose(Image.Transpose.ROTATE_180)
                 local_faces.append((local_points, f_info["normal"], texture, face_name, is_overlay, part_name))
     return local_faces, pivots, poses
 
 
-def _bake_skin_faces(local_faces: list, pose: SkinPose) -> list:
+def _software_flex_faces(rig_faces: list) -> list:
+    faces = []
+    for points, normal, texture, side, overlay, part in rig_faces:
+        if part == "cape" and not normal[1]:
+            for band, top, bottom in cape_face_bands(points, 2 * CAPE_BAND_HEIGHT):
+                faces.append((band, normal, texture.crop((0, top, texture.width, bottom)), side, overlay, part))
+        else:
+            faces.append((points, normal, texture, side, overlay, part))
+    return faces
+
+
+def _cape_face_normal(points: list[SkinPoint]) -> SkinPoint:
+    # Cross the edges in reverse order because the faces are wound clockwise.
+    origin, right, _, down = points
+    ux, uy, uz = (a - b for a, b in zip(down, origin))
+    vx, vy, vz = (a - b for a, b in zip(right, origin))
+    nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+    length = math.hypot(nx, ny, nz)
+    return nx / length, ny / length, nz / length
+
+
+def _bake_skin_faces(local_faces: list, pose: SkinPose, *, flex_cape: bool = False) -> list:
     """Apply the same joint transforms as the OpenGL renderer."""
     transforms = {
         name: (values[:3], tuple(math.radians(angle) for angle in values[3:]))
@@ -650,12 +746,17 @@ def _bake_skin_faces(local_faces: list, pose: SkinPose) -> list:
     }
     faces = []
     for local_points, local_normal, texture, face_name, is_overlay, part_name in local_faces:
+        flex = flex_cape and part_name == "cape"
         pivot, rotation = transforms[part_name]
         points = []
         for local in local_points:
-            rotated = rotate_skin_point(*local, *rotation)
-            points.append(tuple(value + origin for value, origin in zip(rotated, pivot)))
-        normal = rotate_skin_point(*local_normal, *rotation)
+            origin = pivot
+            if flex:
+                joint, local = cape_joint_vertex(local)
+                origin = transforms[joint][0]
+            x, y, z = rotate_skin_point(*local, *rotation)
+            points.append((x + origin[0], y + origin[1], z + origin[2]))
+        normal = _cape_face_normal(points) if flex else rotate_skin_point(*local_normal, *rotation)
         faces.append((points, normal, texture, face_name, is_overlay, part_name))
     return faces
 
@@ -679,15 +780,16 @@ class SkinRenderer:
         self.preview_key = (model.lower(), pose, digest.digest())
         self.rest_pose: SkinPose = {name: (*pivot, *self.rig_poses[name]) for name, pivot in self.rig_pivots.items()}
         self.faces = _bake_skin_faces(self.rig_faces, self.rest_pose)
+        self._flex_faces = _software_flex_faces(self.rig_faces) if "cape" in self.rest_pose else self.rig_faces
         self._shaded = OrderedDict()
         self._shade_lock = threading.Lock()
 
-    def _texture(self, index, texture, light_mult):
+    def _texture(self, texture, light_mult):
         if abs(light_mult - 1.0) <= 0.03:
             return texture
         # Sub-pixel color differences are rounded to reuse nearby lighting values.
         shade = round(light_mult, 3)
-        key = (index, shade)
+        key = (id(texture), shade)
         with self._shade_lock:
             cached = self._shaded.get(key)
             if cached is not None:
@@ -724,9 +826,18 @@ class SkinRenderer:
             x, y, z = rotate_skin_point(point[0] - head_x, point[1] - head_y, point[2] - head_z, *head_rotation)
             return x + head_x, y + head_y, z + head_z
 
+        faces = self.faces
+        cape_light = None
+        if part_poses is not None:
+            flex_cape = CAPE_JOINTS[-1] in part_poses
+            faces = _bake_skin_faces(self._flex_faces if flex_cape else self.rig_faces, part_poses, flex_cape=flex_cape)
+            if flex_cape:
+                # Light the panel as one piece so its bends have no hard bands.
+                rotation = tuple(map(math.radians, part_poses["cape"][3:]))
+                nx, ny, nz = camera(rotate_skin_point(0.0, 0.0, 1.0, *rotation))
+                cape_light = nx * lx + ny * ly + nz * lz
         visible = []
-        faces = self.faces if part_poses is None else _bake_skin_faces(self.rig_faces, part_poses)
-        for index, (points, normal, texture, face_name, overlay, part_name) in enumerate(faces):
+        for points, normal, texture, face_name, overlay, part_name in faces:
             if part_name == "head" and (head_yaw_deg or head_pitch_deg):
                 points = [turn_head(point) for point in points]
                 normal = rotate_skin_point(*normal, *head_rotation)
@@ -736,22 +847,25 @@ class SkinRenderer:
             camera_points = [camera(point) for point in points]
             screen_points = [(cx + p[0] * scale, cy_scr - p[1] * scale) for p in camera_points]
             depth = sum(point[2] for point in camera_points) / 4.0 + (0.05 if overlay else 0.0)
-            light_mult = 0.55 + 0.45 * max(0.0, nx * lx + ny * ly + nz * lz)
+            diffuse = nx * lx + ny * ly + nz * lz
+            if cape_light is not None and part_name == "cape" and face_name in ("front", "back"):
+                diffuse = cape_light if face_name == "front" else -cape_light
+            light_mult = 0.55 + 0.45 * max(0.0, diffuse)
             if face_name == "top":
                 light_mult *= 1.15
             elif face_name == "bottom":
                 light_mult *= 0.6
             elif face_name in ("right", "left"):
                 light_mult *= 0.88
-            visible.append((depth, index, screen_points, texture, min(1.25, max(0.4, light_mult))))
+            visible.append((depth, screen_points, texture, min(1.25, max(0.4, light_mult))))
         visible.sort(key=lambda face: face[0])
 
         canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
         shadow_y = cy_scr + 16.0 * scale
         ImageDraw.Draw(canvas).ellipse(
-            [cx - 42, shadow_y - 10, cx + 42, shadow_y + 10], fill=(0, 0, 0, 40)
+            [cx - 34, shadow_y - 8, cx + 34, shadow_y + 8], fill=(0, 0, 0, 40)
         )
-        for _, index, screen_points, texture, light_mult in visible:
+        for _, screen_points, texture, light_mult in visible:
             min_x = max(0, math.floor(min(point[0] for point in screen_points)))
             max_x = min(width - 1, math.ceil(max(point[0] for point in screen_points)))
             min_y = max(0, math.floor(min(point[1] for point in screen_points)))
@@ -766,13 +880,11 @@ class SkinRenderer:
             )
             if coeffs is None:
                 continue
-            texture = self._texture(index, texture, light_mult)
+            texture = self._texture(texture, light_mult)
+            # Each affine face samples transparent pixels outside its own texture rectangle.
             warped = texture.transform(
                 (bw, bh), Image.Transform.AFFINE, coeffs, resample=Image.Resampling.NEAREST
             )
-            mask = Image.new("L", (bw, bh), 0)
-            ImageDraw.Draw(mask).polygon(relative, fill=255)
-            warped.putalpha(ImageChops.multiply(warped.getchannel("A"), mask))
             canvas.alpha_composite(warped, (min_x, min_y))
         return canvas
 
@@ -819,6 +931,12 @@ def render_head_avatar_bytes(
 def get_account_head_avatar_bytes(account: dict | None = None, *, scale: int = 4) -> bytes:
     """Render the selected account's face from local skins without network requests."""
     account = get_active_account() if account is None else account
+    if account.get("type") == "wisc":
+        try:
+            return render_head_avatar_bytes(get_wisc_skin_path(account), scale=scale)
+        except (OSError, ValueError):
+            return render_head_avatar_bytes(get_default_skin(account.get("skin_model", "classic")), scale=scale)
+
     if account.get("type") == "offline":
         choice = load_offline_cosmetics(str(account.get("id", "")))
         if choice["custom_path"]:
@@ -1259,6 +1377,7 @@ class LocalSkinServer:
         skin_hash: str = "",
         cape_png_path: Path | None = None,
         local_only: bool = False,
+        wisc_profiles: WiscSkinProfiles | None = None,
     ):
         self.username = username
         self.uuid_str = uuid_str
@@ -1266,13 +1385,14 @@ class LocalSkinServer:
         self.model = model
         self.skin_hash = skin_hash
         self.local_only = local_only
+        self.wisc_profiles = wisc_profiles
         self.cape_bytes = None
         self.cape_hash = ""
         if cape_png_path is not None:
             try:
                 with Image.open(cape_png_path) as cape:
                     buffer = io.BytesIO()
-                    cape.convert("RGBA").save(buffer, format="PNG")
+                    _cape_atlas(cape.convert("RGBA")).save(buffer, format="PNG")
                     self.cape_bytes = buffer.getvalue()
                     self.cape_hash = hashlib.sha1(self.cape_bytes).hexdigest()
             except (OSError, ValueError):
@@ -1313,6 +1433,22 @@ class LocalSkinServer:
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
                 p = parsed.path.rstrip("/")
+                if p.startswith("/wisc-textures/"):
+                    parts = p.split("/")
+                    data = None
+                    if outer.wisc_profiles is not None and len(parts) == 4:
+                        data = outer.wisc_profiles.get_texture_property(parts[2], parts[3])
+                    if data is None:
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=US-ASCII")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
                 if not p or p == "/api/authlib-injector":
                     meta = {
                         "meta": {
@@ -1530,6 +1666,8 @@ def prepare_skin_launch(
     is_online: bool = True,
     local_only: bool = False,
     account_id: str = "",
+    player_uuid: str | None = None,
+    wisc_account: dict | None = None,
 ) -> tuple[str, list[str], LocalSkinServer | None]:
     """Prepares the skin environment for Minecraft launch.
     Returns: (active_uuid, jvm_arguments, local_skin_server_instance)
@@ -1537,35 +1675,68 @@ def prepare_skin_launch(
     - Starts LocalSkinServer on 127.0.0.1 to serve custom and multiplayer skins locally
       with zero internet latency and instant texture decoding.
     - Connects authlib-injector to Ely.by if online, or to LocalSkinServer if offline.
-    - Attaches wisc-skin-bridge.jar companion agent to dynamically populate GameProfile
-      properties and bypass domain restrictions on cracked/offline multiplayer servers.
+    - Attaches the skin bridge to supply cached local textures and verified Wisc
+      textures to the game's skin loader.
     """
     clean_name = username.strip()
     offline_digest = hashlib.md5(f"OfflinePlayer:{clean_name}".encode("utf-8")).digest()
     offline_uuid = str(uuid.UUID(bytes=offline_digest, version=3))
-    active_uuid = offline_uuid
+    effective_local_uuid = str(player_uuid).replace("-", "").strip() if player_uuid else offline_uuid
+    active_uuid = effective_local_uuid
     jvm_args: list[str] = []
     local_server: LocalSkinServer | None = None
 
     if local_only:
-        choice = load_offline_cosmetics(account_id)
-        if not choice["custom_path"] and not choice["cape_path"]:
-            return offline_uuid, [], None
+        wisc_profiles = None
+        if wisc_account is not None:
+            model = "slim" if wisc_account.get("skin_model") == "slim" else "classic"
+            skin_path = get_wisc_texture_path(wisc_account, "skin")
+            cape_path = get_wisc_texture_path(wisc_account, "cape")
+            if is_online:
+                wisc_profiles = get_wisc_skin_profiles()
+        else:
+            choice = load_offline_cosmetics(account_id)
+            model = choice["model"]
+            skin_path = Path(choice["custom_path"]) if choice["custom_path"] else None
+            cape_path = Path(choice["cape_path"]) if choice["cape_path"] else None
+        has_local_textures = skin_path is not None or cape_path is not None
+        if not has_local_textures and wisc_profiles is None:
+            return effective_local_uuid, [], None
         bridge = ensure_skin_bridge()
         if bridge is None or not bridge.is_file():
+            if wisc_account is not None:
+                return effective_local_uuid, [], None
             raise RuntimeError("The local skin bridge is missing. Repair the launcher to use offline skins and capes.")
-        skin_path = Path(choice["custom_path"]) if choice["custom_path"] else offline_cosmetics_dir(account_id) / f"default_{choice['model']}.png"
-        if not skin_path.is_file():
-            skin_path.parent.mkdir(parents=True, exist_ok=True)
-            skin_path.write_bytes(get_default_skin_bytes(choice["model"]))
+        if skin_path is None:
+            if wisc_account is not None:
+                skin_path = get_wisc_skin_path(wisc_account)
+            else:
+                skin_path = offline_cosmetics_dir(account_id) / f"default_{model}.png"
+                if not skin_path.is_file():
+                    skin_path.parent.mkdir(parents=True, exist_ok=True)
+                    skin_path.write_bytes(get_default_skin_bytes(model))
         local_server = LocalSkinServer(
-            clean_name, offline_uuid, skin_path, model=choice["model"], local_only=True,
-            cape_png_path=Path(choice["cape_path"]) if choice["cape_path"] else None,
+            clean_name, effective_local_uuid, skin_path, model=model, local_only=True,
+            cape_png_path=cape_path, wisc_profiles=wisc_profiles,
         )
-        port = local_server.start()
-        return offline_uuid, _bridge_arguments(bridge, port, clean_name, choice["model"],
-                                               local_server.skin_hash, offline_uuid,
-                                               local_server.cape_hash, local_only=True), local_server
+        try:
+            port = local_server.start()
+        except OSError:
+            if wisc_account is not None:
+                return effective_local_uuid, [], None
+            raise
+        jvm_args = _bridge_arguments(
+            bridge, port, clean_name, model, local_server.skin_hash if has_local_textures else "",
+            effective_local_uuid, local_server.cape_hash, local_only=True,
+        )
+        if wisc_account is not None:
+            jvm_args.append("-Dwiscskin.provider=wisc")
+            if wisc_profiles is not None:
+                jvm_args.extend([
+                    f"-Dwiscskin.wiscApi={wisc_profiles.base_url}",
+                    f"-Dwiscskin.wiscPublicKey={wisc_profiles.public_key}",
+                ])
+        return effective_local_uuid, jvm_args, local_server
 
     jar_path = ensure_authlib_injector()
     if not jar_path or not jar_path.is_file():

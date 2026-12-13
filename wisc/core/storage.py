@@ -11,7 +11,7 @@ from pathlib import Path
 
 import minecraft_launcher_lib
 
-from wisc.core.credentials import CredentialStore, _tokens
+from wisc.core.credentials import CredentialStore, _WISC_TOKEN_KEYS, _tokens
 from wisc.core.paths import RESOURCE_ROOT, launcher_data_dir
 from wisc.core.themes import DEFAULT_GLASS_PRESETS, DEFAULT_SCROLL_DISTANCE, GLASS_PRESETS, SCROLL_DISTANCE_STEPS
 
@@ -103,7 +103,6 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "fullscreen": False,
     "launch_action": "Hide launcher",
     "capture_logs": True,
-    "enable_orbs": True,
     **DEFAULT_GLASS_PRESETS,
     "scroll_distance": DEFAULT_SCROLL_DISTANCE,
     "reduce_motion": False,
@@ -138,6 +137,8 @@ def load_settings() -> dict[str, object]:
     # Removed presets follow the defaults. Keep supported named alternatives.
     for key, choices in GLASS_PRESETS.items():
         value = saved.get(key)
+        if key == "glass_opacity" and value in ("Darkest", "Blackout"):
+            value = "Darker"
         if value in choices:
             settings[key] = value
     scroll_distance = saved.get("scroll_distance")
@@ -166,7 +167,6 @@ def load_settings() -> dict[str, object]:
         "allow_newer_java",
         "fullscreen",
         "capture_logs",
-        "enable_orbs",
         "reduce_motion",
         "live_review_glass",
         "legacy_progress_bar",
@@ -512,12 +512,30 @@ def save_pending_installations(version_ids: set[str]) -> bool:
 
 
 # =============================================================================
-# Account Storage and Management (Offline & Ely.by Accounts)
+# Account Storage and Management (Offline, Ely.by & Wisc Accounts)
 # =============================================================================
 
 _ACCOUNTS_LOCK = threading.RLock()
 _CREDENTIAL_STORES: dict[str, CredentialStore] = {}
-_ACCOUNT_FIELDS = ("id", "type", "username", "email", "uuid", "created_at", "credential_id")
+_WISC_CREDENTIAL_STORES: dict[str, CredentialStore] = {}
+_ACCOUNT_FIELDS = (
+    "id",
+    "type",
+    "username",
+    "email",
+    "uuid",
+    "user_id",
+    "mc_uuid",
+    "skin_model",
+    "active_cosmetics",
+    "badges",
+    "last_synced_at",
+    "wisc_session_issue",
+    "wisc_password_used",
+    "created_at",
+    "credential_id",
+)
+_WISC_SESSION_ISSUES = {"DEVICE_REVOKED", "ACCOUNT_BANNED", "SESSION_EXPIRED"}
 
 
 def _account_transaction(function):
@@ -539,22 +557,75 @@ def _credential_store() -> CredentialStore:
     return _CREDENTIAL_STORES[namespace]
 
 
+def _wisc_credential_store() -> CredentialStore:
+    namespace = os.path.normcase(str(ACCOUNTS_FILE.resolve()))
+    if namespace not in _WISC_CREDENTIAL_STORES:
+        # The launcher renamed ``gr8launcher`` to ``wisc``. Credential
+        # references in an existing accounts.json keep their old keyring
+        # namespace, so search that namespace and migrate a verified entry to
+        # the current one on first read.
+        legacy_namespaces = ()
+        if ACCOUNTS_FILE.parent.name == "wisc":
+            legacy = ACCOUNTS_FILE.parent.parent / "gr8launcher" / ACCOUNTS_FILE.name
+            legacy_namespaces = (os.path.normcase(str(legacy.resolve())),)
+        _WISC_CREDENTIAL_STORES[namespace] = CredentialStore(
+            namespace,
+            service_prefix="Wisc.Account",
+            legacy_namespaces=legacy_namespaces,
+            token_keys=_WISC_TOKEN_KEYS,
+        )
+    return _WISC_CREDENTIAL_STORES[namespace]
+
+
+def _store_for_type(account_type: str) -> CredentialStore:
+    return _wisc_credential_store() if account_type == "wisc" else _credential_store()
+
+
+def _extract_account_tokens(raw: dict, account_type: str) -> dict[str, str]:
+    if account_type == "ely":
+        return _tokens(raw)
+    if account_type == "wisc":
+        return _tokens(raw, _WISC_TOKEN_KEYS)
+    return {}
+
+
 def _account_metadata(account) -> dict | None:
     if not isinstance(account, dict) or not isinstance(account.get("id"), str) or not account["id"]:
         return None
     # An allowlist keeps passwords, tokens, and future API response fields out
     # of both the JSON document and its temporary files.
     result = {name: account[name] for name in _ACCOUNT_FIELDS if name in account}
-    result["type"] = "ely" if result.get("type") == "ely" else "offline"
+    raw_type = result.get("type")
+    result["type"] = raw_type if raw_type in ("ely", "wisc") else "offline"
     name = result.get("username")
     result["username"] = name.strip() or "Player" if isinstance(name, str) else "Player"
-    for name in ("email", "uuid"):
-        if name in result and not isinstance(result[name], str):
-            result.pop(name)
+    for field in ("email", "uuid", "user_id", "mc_uuid"):
+        if field in result and not isinstance(result[field], str):
+            result.pop(field)
+    if result["type"] == "wisc":
+        if result.get("skin_model") not in ("classic", "slim"):
+            result["skin_model"] = "classic"
+        if not isinstance(result.get("active_cosmetics"), dict):
+            result["active_cosmetics"] = {}
+        if not isinstance(result.get("badges"), list):
+            result["badges"] = []
+        if "last_synced_at" in result and not isinstance(result["last_synced_at"], (int, float)):
+            result.pop("last_synced_at", None)
+        issue = result.get("wisc_session_issue")
+        if not isinstance(issue, str) or issue not in _WISC_SESSION_ISSUES:
+            result.pop("wisc_session_issue", None)
+        if result.get("wisc_password_used") is not True:
+            result.pop("wisc_password_used", None)
+    else:
+        for field in (
+            "user_id", "mc_uuid", "skin_model", "active_cosmetics", "badges", "last_synced_at",
+            "wisc_session_issue", "wisc_password_used",
+        ):
+            result.pop(field, None)
     if not isinstance(result.get("created_at", 0), (int, float)):
         result.pop("created_at", None)
     reference = result.get("credential_id")
-    if (result["type"] != "ely" or not isinstance(reference, str)
+    if (result["type"] not in ("ely", "wisc") or not isinstance(reference, str)
             or len(reference) != 32 or any(c not in "0123456789abcdef" for c in reference)):
         result.pop("credential_id", None)
     return result
@@ -578,19 +649,22 @@ def _default_account() -> dict:
 
 def _hydrate_account(account: dict) -> dict:
     result = account.copy()
-    if result.get("type") == "ely":
+    acc_type = result.get("type")
+    if acc_type in ("ely", "wisc"):
         reference = result.get("credential_id")
-        result.update(_credential_store().get(reference) if reference else {})
+        if reference:
+            result.update(_store_for_type(acc_type).get(reference))
     return result
 
 
 @_account_transaction
 def get_account_storage_status(account: dict) -> str:
     """Inspect cached session status without opening or unlocking a vault."""
-    if account.get("type") != "ely":
+    acc_type = account.get("type")
+    if acc_type not in ("ely", "wisc"):
         return "offline"
     reference = account.get("credential_id")
-    return _credential_store().status(reference) if reference else "missing"
+    return _store_for_type(acc_type).status(reference) if reference else "missing"
 
 
 def load_accounts(include_credentials: bool = False) -> dict[str, object]:
@@ -617,8 +691,9 @@ def load_accounts(include_credentials: bool = False) -> dict[str, object]:
                 if ely_uuid:
                     seen_uuids.add(ely_uuid)
                 accounts.append(account)
-                if account["type"] == "ely" and _tokens(raw):
-                    legacy_tokens[account["id"]] = _tokens(raw)
+                extracted = _extract_account_tokens(raw, account["type"])
+                if extracted:
+                    legacy_tokens[account["id"]] = extracted
 
         if not accounts:
             accounts = [_default_account()]
@@ -659,13 +734,13 @@ def save_accounts(accounts_data: dict[str, object]) -> bool:
             account = _account_metadata(raw)
             if account is None or any(item["id"] == account["id"] for item in accounts):
                 return False
-            tokens = _tokens(raw) if account["type"] == "ely" else {}
+            tokens = _extract_account_tokens(raw, account["type"])
             if tokens:
                 # New references prevent failed deletion or a later re-login
                 # from accidentally restoring a removed session.
                 reference = uuid.uuid4().hex
                 account["credential_id"] = reference
-                pending_sessions[reference] = tokens
+                pending_sessions[reference] = (account["type"], tokens)
             accounts.append(account)
         if not accounts:
             accounts = [_default_account()]
@@ -675,7 +750,7 @@ def save_accounts(accounts_data: dict[str, object]) -> bool:
         document = {"schema_version": 2, "active_account_id": active_id, "accounts": accounts}
         previous = _read_account_document()
         old_references = {
-            account["credential_id"]
+            (account["type"], account["credential_id"])
             for raw in (previous.get("accounts", []) if isinstance(previous, dict) and isinstance(previous.get("accounts"), list) else [])
             if (account := _account_metadata(raw)) and account.get("credential_id")
         }
@@ -691,21 +766,27 @@ def save_accounts(accounts_data: dict[str, object]) -> bool:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            for reference, tokens in pending_sessions.items():
-                _credential_store().put(reference, tokens)
+            for reference, (acc_type, tokens) in pending_sessions.items():
+                # A missing or locked vault keeps the session in memory for this
+                # run (status "session"); tokens never go to a normal file.
+                _store_for_type(acc_type).put(reference, tokens)
             temporary_file.replace(ACCOUNTS_FILE)
         except (OSError, TypeError, ValueError):
-            for reference in pending_sessions:
-                _credential_store().delete(reference)
+            for reference, (acc_type, _session) in pending_sessions.items():
+                _store_for_type(acc_type).delete(reference)
             if temporary_file is not None:
                 try:
                     temporary_file.unlink(missing_ok=True)
                 except OSError:
                     pass
             return False
-        new_references = {account["credential_id"] for account in accounts if account.get("credential_id")}
-        for reference in old_references - new_references:
-            _credential_store().delete(reference)
+        new_references = {
+            (account["type"], account["credential_id"])
+            for account in accounts
+            if account.get("credential_id")
+        }
+        for acc_type, reference in old_references - new_references:
+            _store_for_type(acc_type).delete(reference)
         # Older releases used accounts.tmp and could leave plaintext behind.
         try:
             ACCOUNTS_FILE.with_suffix(".tmp").unlink(missing_ok=True)
@@ -725,6 +806,14 @@ def get_active_account(include_credentials: bool = False) -> dict[str, object]:
     if accounts:
         return accounts[0]
     return {"id": "offline_default", "type": "offline", "username": "Player"}
+
+
+@_account_transaction
+def get_wisc_account(account_id: str, *, include_credentials: bool = False) -> dict | None:
+    for account in load_accounts()["accounts"]:
+        if account["id"] == account_id and account["type"] == "wisc":
+            return _hydrate_account(account) if include_credentials else account
+    return None
 
 
 @_account_transaction
@@ -761,12 +850,19 @@ def add_or_update_account(account: dict[str, object], set_as_active: bool = True
 
     updated = False
     for i, existing in enumerate(accounts):
-        if existing.get("id") == acc_id or (
+        same_ely = (
             existing.get("type") == "ely"
             and account.get("type") == "ely"
             and existing.get("uuid")
             and str(existing.get("uuid")).replace("-", "").lower() == str(account.get("uuid")).replace("-", "").lower()
-        ):
+        )
+        same_wisc = (
+            existing.get("type") == "wisc"
+            and account.get("type") == "wisc"
+            and existing.get("user_id")
+            and str(existing.get("user_id")) == str(account.get("user_id"))
+        )
+        if existing.get("id") == acc_id or same_ely or same_wisc:
             account = existing | account
             account["id"] = existing["id"]
             accounts[i] = account
@@ -859,3 +955,143 @@ def update_account_session(account_id: str, previous_token: str, refreshed: dict
                 account[field] = refreshed[field]
         return save_accounts(data)
     return False
+
+
+@_account_transaction
+def update_wisc_session(account_id: str, previous_token: str, refreshed: dict) -> bool:
+    """Refresh an existing Wisc Account session without resurrecting a removed account."""
+    tokens = _tokens(refreshed, _WISC_TOKEN_KEYS)
+    if not previous_token or not tokens:
+        return False
+    data = load_accounts()
+    for account in data["accounts"]:
+        if account["id"] != account_id or account["type"] != "wisc":
+            continue
+        current = _hydrate_account(account)
+        if current.get("access_token") != previous_token and current.get("refresh_token") != previous_token:
+            return False
+        current_tokens = _tokens(current, _WISC_TOKEN_KEYS)
+        new_tokens = current_tokens | tokens
+        if new_tokens != current_tokens:
+            account.update(new_tokens)
+        for field in ("username", "mc_uuid", "email", "skin_model", "user_id"):
+            if isinstance(refreshed.get(field), str) and refreshed[field]:
+                account[field] = refreshed[field]
+        if isinstance(refreshed.get("active_cosmetics"), dict):
+            account["active_cosmetics"] = refreshed["active_cosmetics"]
+        if isinstance(refreshed.get("badges"), list):
+            account["badges"] = refreshed["badges"]
+        account["last_synced_at"] = time.time()
+        return save_accounts(data)
+    return False
+
+
+@_account_transaction
+def invalidate_wisc_session(account_id: str, previous_token: str, issue: str) -> bool:
+    """Clear credentials for the session that failed while retaining its cached profile."""
+    if not previous_token or issue not in _WISC_SESSION_ISSUES:
+        return False
+    data = load_accounts()
+    for account in data["accounts"]:
+        if account["id"] != account_id or account["type"] != "wisc":
+            continue
+        current = _hydrate_account(account)
+        if previous_token not in (current.get("access_token"), current.get("refresh_token")):
+            return False
+        account.pop("credential_id", None)
+        account["wisc_session_issue"] = issue
+        return save_accounts(data)
+    return False
+
+
+def get_wisc_cache_dir(user_id: str = "", *, create: bool = True) -> Path:
+    """Return local offline cache folder for Wisc Account profiles and textures."""
+    base = ACCOUNTS_FILE.parent / "wisc_cache"
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(user_id))
+    target = base / safe_id if safe_id else base
+    if create:
+        target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def save_wisc_profile_cache(user_id: str, profile: dict[str, object]) -> bool:
+    """Persist non-secret Wisc profile snapshot for offline compatibility."""
+    if not user_id or not isinstance(profile, dict):
+        return False
+    snapshot = {
+        "id": profile.get("id") or user_id,
+        "username": profile.get("username"),
+        "mc_uuid": profile.get("mc_uuid"),
+        "skin_model": profile.get("skin_model", "classic"),
+        "active_cosmetics": profile.get("active_cosmetics", {}),
+        "badges": profile.get("badges", []),
+        "cached_at": time.time(),
+    }
+    try:
+        cache_file = get_wisc_cache_dir(user_id) / "profile.json"
+        cache_file.write_text(json.dumps(snapshot, indent=2), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def load_wisc_profile_cache(user_id: str) -> dict[str, object] | None:
+    """Read cached Wisc profile snapshot when offline."""
+    if not user_id:
+        return None
+    cache_file = get_wisc_cache_dir(user_id, create=False) / "profile.json"
+    if not cache_file.is_file():
+        return None
+    try:
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
+def clear_wisc_profile_cache(user_id: str) -> None:
+    """Remove all local cached profile and texture data for a deleted/removed Wisc user."""
+    if not user_id:
+        return
+    safe_id = re.sub(r"[^A-Za-z0-9_-]", "", str(user_id))
+    if not safe_id:
+        return
+    target = ACCOUNTS_FILE.parent / "wisc_cache" / safe_id
+    if target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+
+
+@_account_transaction
+def get_or_create_wisc_device_info() -> dict[str, str]:
+    """Return persistent opaque device metadata for multi-PC Wisc sessions."""
+    import platform as _platform
+    import socket
+
+    device_file = ACCOUNTS_FILE.parent / "wisc_device.json"
+    device_id = ""
+    if device_file.is_file():
+        try:
+            saved = json.loads(device_file.read_text(encoding="utf-8"))
+            if isinstance(saved, dict) and isinstance(saved.get("device_id"), str) and len(saved["device_id"]) >= 8:
+                device_id = saved["device_id"]
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            pass
+
+    if not device_id:
+        device_id = f"wisc-{uuid.uuid4().hex}"
+        try:
+            device_file.parent.mkdir(parents=True, exist_ok=True)
+            device_file.write_text(json.dumps({"device_id": device_id}, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    try:
+        host = socket.gethostname().strip() or "Desktop"
+    except OSError:
+        host = "Desktop"
+    sys_name = _platform.system().lower() or "unknown"
+    return {
+        "device_id": device_id,
+        "device_name": host[:64],
+        "platform": sys_name[:32],
+    }

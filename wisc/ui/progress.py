@@ -357,7 +357,7 @@ class ProgressHost(QWidget):
             painter = QPainter(self)
             origin = source.mapFromGlobal(self.mapToGlobal(QPoint(0, 0)))
             painter.translate(-origin.x(), -origin.y())
-            source.paint_artwork(painter, frosted=True)
+            source.paint_current_artwork(painter, for_glass=True)
             painter.end()
         super().paintEvent(event)
 

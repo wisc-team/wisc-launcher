@@ -951,7 +951,9 @@ class ModsPage(QWidget):
         self.heading.setText(dict(CONTENT_OPTIONS)[self.kind])
         self._profile_label.setVisible(not packs)
         self.profile_selector.setVisible(not packs)
-        locked = self._busy or self._review is not None
+        # The review overlay already intercepts input. Keep the underlying
+        # controls visually stable while it fades in and out.
+        locked = self._busy
         for field in (*self._kind_buttons.values(), self.profile_selector, self.search, self.provider_selector, self.sort,
                       self.state_filter, self.release_filter, self.discover, self.installed, self.add, self.updates,
                       self.layout_selector, self.refresh_button):
@@ -1389,7 +1391,7 @@ class ModsPage(QWidget):
         dialog.open()
 
     def _row_action(self, item: ContentItem, action: str) -> None:
-        if item is None:
+        if item is None or self._review is not None:
             return
         payload = item.payload
         if action == "install":

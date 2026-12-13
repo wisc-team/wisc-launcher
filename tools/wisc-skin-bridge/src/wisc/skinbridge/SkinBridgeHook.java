@@ -8,9 +8,11 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class SkinBridgeHook {
+    static final boolean WISC_MODE = "wisc".equals(System.getProperty("wiscskin.provider"));
     public static volatile int localPort = 0;
     public static volatile String activeUser = "";
     public static volatile String activeModel = "classic";
@@ -20,6 +22,10 @@ public class SkinBridgeHook {
     public static volatile boolean localOnly = false;
 
     private static final Set<String> loggedPlayers = Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final Set<Object> localWiscProperties = Collections.newSetFromMap(
+        Collections.synchronizedMap(new WeakHashMap<Object, Boolean>())
+    );
+    private static final String localWiscSignature = UUID.randomUUID().toString();
     private static volatile ReflectionCache cachedReflect = null;
 
     private static class ReflectionCache {
@@ -161,48 +167,97 @@ public class SkinBridgeHook {
         }
     }
 
+    private static Object readMember(Object target, String currentName, String legacyName)
+        throws ReflectiveOperationException {
+        Method method;
+        try {
+            method = target.getClass().getMethod(currentName);
+        } catch (NoSuchMethodException ignored) {
+            method = target.getClass().getMethod(legacyName);
+        }
+        return method.invoke(target);
+    }
+
+    private static int bridgePort() {
+        return localPort > 0 ? localPort : Integer.getInteger("wiscskin.port", 0);
+    }
+
+    private static ClassLoader profileLoader(Object profile) {
+        ClassLoader loader = profile.getClass().getClassLoader();
+        if (loader == null) loader = Thread.currentThread().getContextClassLoader();
+        return loader != null ? loader : ClassLoader.getSystemClassLoader();
+    }
+
+    public static boolean isWiscTextureProperty(Object property) {
+        if (property == null) return false;
+        if (localWiscProperties.contains(property)) return true;
+        try {
+            if (!"textures".equals(readMember(property, "name", "getName"))) return false;
+            return WiscProfileTextures.verify(
+                (String) readMember(property, "value", "getValue"),
+                (String) readMember(property, "signature", "getSignature")
+            );
+        } catch (ReflectiveOperationException | ClassCastException ignored) {
+            return false;
+        }
+    }
+
+    public static boolean isWiscTextureUrl(String url) {
+        if (WiscProfileTextures.isAllowedUrl(url)) return true;
+        int port = bridgePort();
+        if (port <= 0 || url == null) return false;
+        String origin = "http://127.0.0.1:" + port;
+        String name = System.getProperty("wiscskin.user", activeUser);
+        String skin = System.getProperty("wiscskin.hash", activeHash);
+        String cape = System.getProperty("wiscskin.cape", activeCapeHash);
+        return (!skin.isEmpty() && url.equals(origin + "/textures/" + name + "/" + skin + ".png"))
+            || (!cape.isEmpty() && url.equals(origin + "/capes/" + cape + ".png"));
+    }
+
+    public static Object resolveWiscTextureProperties(Object originalMap, Object profile) {
+        if (profile == null) return originalMap;
+        try {
+            ReflectionCache cache = getOrCreateCache(profileLoader(profile));
+            if (originalMap != null) {
+                Object textures = cache.multimapInterface.getMethod("get", Object.class).invoke(originalMap, "textures");
+                if (textures instanceof Collection && !((Collection<?>) textures).isEmpty()) {
+                    return originalMap;
+                }
+            }
+            String name = (String) readMember(profile, "name", "getName");
+            UUID id = (UUID) readMember(profile, "id", "getId");
+            WiscProfileTextures.Texture texture = WiscProfileTextures.find(bridgePort(), id, name);
+            if (texture == null) return originalMap;
+            Object property = cache.createProperty("textures", texture.value, texture.signature);
+            return cache.createPropertyMap(originalMap, property, true);
+        } catch (Exception ignored) {
+            return originalMap;
+        }
+    }
+
     public static Object getOrFillProperties(Object originalMap, Object profile) {
         if (profile == null) {
             return originalMap;
         }
 
         try {
-            // 2. Extract player name
-            String name = null;
-            try {
-                name = (String) profile.getClass().getMethod("name").invoke(profile);
-            } catch (NoSuchMethodException e) {
-                try {
-                    name = (String) profile.getClass().getMethod("getName").invoke(profile);
-                } catch (NoSuchMethodException e2) {
-                    return originalMap;
-                }
-            }
+            String name = (String) readMember(profile, "name", "getName");
             if (name == null || name.trim().isEmpty()) {
                 return originalMap;
             }
             name = name.trim();
 
-            // 3. Extract player UUID
-            UUID id = null;
-            try {
-                id = (UUID) profile.getClass().getMethod("id").invoke(profile);
-            } catch (NoSuchMethodException e) {
-                try {
-                    id = (UUID) profile.getClass().getMethod("getId").invoke(profile);
-                } catch (NoSuchMethodException e2) {
-                    id = null;
-                }
-            }
-            if (id == null) {
-                id = UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
-            }
+            UUID offlineId = UUID.nameUUIDFromBytes(("OfflinePlayer:" + name).getBytes(StandardCharsets.UTF_8));
+            UUID id = (UUID) readMember(profile, "id", "getId");
+            if (id == null) id = offlineId;
+            String rawId = id.toString().replace("-", "");
 
             boolean privateCosmetics = localOnly || Boolean.getBoolean("wiscskin.localOnly");
             String configuredUser = System.getProperty("wiscskin.user", activeUser);
-            String configuredUuid = System.getProperty("wiscskin.uuid", activeUuid);
+            String configuredUuid = System.getProperty("wiscskin.uuid", activeUuid).replace("-", "");
             boolean ownPlayer = name.equalsIgnoreCase(configuredUser)
-                && (configuredUuid.isEmpty() || id.toString().equalsIgnoreCase(configuredUuid));
+                && (configuredUuid.isEmpty() || rawId.equalsIgnoreCase(configuredUuid)
+                    || (WISC_MODE && id.equals(offlineId)));
             if (privateCosmetics && !ownPlayer) {
                 return originalMap;
             }
@@ -216,15 +271,7 @@ public class SkinBridgeHook {
             }
 
             // 4. Resolve port
-            int port = localPort;
-            if (port <= 0) {
-                String sysPort = System.getProperty("wiscskin.port");
-                if (sysPort != null) {
-                    try {
-                        port = Integer.parseInt(sysPort.trim());
-                    } catch (Exception ignored) {}
-                }
-            }
+            int port = bridgePort();
             if (port <= 0) {
                 return originalMap;
             }
@@ -247,7 +294,6 @@ public class SkinBridgeHook {
             }
 
             // 6. Build textures JSON payload
-            String rawId = id.toString().replace("-", "");
             long ts = System.currentTimeMillis();
 
             String skinHash = activeHash;
@@ -255,12 +301,14 @@ public class SkinBridgeHook {
                 skinHash = System.getProperty("wiscskin.hash");
             }
             if (skinHash == null || skinHash.trim().isEmpty()) {
+                if (WISC_MODE) return originalMap;
                 skinHash = rawId;
             }
 
             String textureUrl;
             if (name.equalsIgnoreCase(activeUser) || (sysUser != null && name.equalsIgnoreCase(sysUser))) {
-                textureUrl = "http://127.0.0.1:" + port + "/textures/" + name + "/" + skinHash + ".png";
+                String skinName = WISC_MODE ? configuredUser : name;
+                textureUrl = "http://127.0.0.1:" + port + "/textures/" + skinName + "/" + skinHash + ".png";
             } else {
                 textureUrl = "http://127.0.0.1:" + port + "/textures/" + name + "/" + rawId + ".png";
             }
@@ -283,19 +331,13 @@ public class SkinBridgeHook {
 
             String b64 = Base64.getEncoder().encodeToString(json.toString().getBytes(StandardCharsets.UTF_8));
 
-            ClassLoader cl = profile.getClass().getClassLoader();
-            if (cl == null) {
-                cl = Thread.currentThread().getContextClassLoader();
-            }
-            if (cl == null) {
-                cl = ClassLoader.getSystemClassLoader();
+            ReflectionCache cache = getOrCreateCache(profileLoader(profile));
+            Object prop = cache.createProperty("textures", b64, WISC_MODE ? localWiscSignature : "wiscskin_signature");
+            if (WISC_MODE) {
+                localWiscProperties.add(prop);
             }
 
-            // 7. Instantiate Property and PropertyMap via cached reflection handles
-            ReflectionCache cache = getOrCreateCache(cl);
-            Object prop = cache.createProperty("textures", b64, "wiscskin_signature");
-
-            if (loggedPlayers.add(name)) {
+            if (!WISC_MODE && loggedPlayers.add(name)) {
                 System.out.println("[WiscSkinBridge] Activated skin profile for player: " + name);
             }
 

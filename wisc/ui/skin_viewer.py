@@ -11,7 +11,7 @@ from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyq
 from PyQt6.QtGui import QImage, QPainter, QPalette, QPen, QPixmap
 from PyQt6.QtWidgets import QScrollArea, QSizePolicy, QWidget
 
-from wisc.services.skins import PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET
+from wisc.services.skins import CAPE_JOINTS, PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET
 from wisc.ui import performance, theme
 from wisc.ui.skin_animator import SkinAnimator
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 _FRAME_INTERVAL = 1 / 60
-_IDLE_INTERVAL_MS = 34
+_IDLE_INTERVAL_MS = 67
 _THUMBNAIL_SIZE = (150, 200)
 _DRAG_DAMPING = 8.0
 _MAX_PITCH = 35.0
@@ -57,7 +57,8 @@ class SkinPreview(QWidget):
         self._frame = QPixmap()
         self._frame_view: _PreviewView | None = None
         self._render_view: _PreviewView | None = None
-        self._task = LatestServiceTask(runner)
+        # Visible frames should keep rendering while network jobs occupy the background workers.
+        self._task = LatestServiceTask(runner, foreground=True)
         self._inactive = Event()
         self._frame_requested = False
         self._rendering = False
@@ -172,7 +173,13 @@ class SkinPreview(QWidget):
         if self._closed or self._reduce_motion or self._renderer is None or not self._active:
             return
         moving = self._gliding or self._vel_yaw or self._vel_pitch or self._drag is not None
-        interval = 17 if moving else _IDLE_INTERVAL_MS
+        if moving:
+            interval = 17
+        elif ((self._hover_pos is not None and not self._inspect_view)
+              or (self._part_poses is not None and CAPE_JOINTS[-1] in self._part_poses)):
+            interval = 34
+        else:
+            interval = _IDLE_INTERVAL_MS
         if self._anim_timer.interval() != interval:
             self._anim_timer.setInterval(interval)
         if not self._anim_timer.isActive():
@@ -204,10 +211,12 @@ class SkinPreview(QWidget):
             self._anim_timer.stop()
             return
         now = time.perf_counter()
-        dt = min(0.05, max(0.001, now - self._last_tick))
+        dt = min(0.1, max(0.001, now - self._last_tick))
         self._last_tick = now
 
         moved = False
+        has_cape = "cape" in renderer.rest_pose
+        spin, tilt = self._vel_yaw, self._vel_pitch
         if self._gliding:
             progress = min(1.0, (now - self._glide_started) / self._glide_duration)
             eased = progress * progress * (3.0 - 2.0 * progress)
@@ -218,6 +227,10 @@ class SkinPreview(QWidget):
                 self.pitch = from_pitch + (self._target_pitch - from_pitch) * eased
             else:
                 self.yaw, self.pitch = self._target_yaw % 360.0, self._target_pitch
+            if has_cape and not self._inspect_view:
+                rate = 6.0 * progress * (1.0 - progress) / self._glide_duration
+                spin = (self._target_yaw - from_yaw) * rate
+                tilt = (self._target_pitch - from_pitch) * rate
             moved = True
         elif self._drag is None and (self._vel_yaw or self._vel_pitch):
             decay = math.exp(-_DRAG_DAMPING * dt)
@@ -231,16 +244,18 @@ class SkinPreview(QWidget):
                 self._vel_yaw = 0.0
             if self.pitch != new_pitch or abs(self._vel_pitch) < 1.0:
                 self._vel_pitch = 0.0
+            spin, tilt = self._vel_yaw, self._vel_pitch
             moved = True
 
         idle = self._idle_animations and not self._inspect_view and bool(renderer.rig_faces)
         gaze = None if self._inspect_view else self._pointer_gaze(renderer)
-        if idle or gaze is not None or self._part_poses is not None:
-            spin = self._vel_yaw
-            if self._drag is not None:
-                spin *= math.exp(-16.0 * (now - self._last_drag_time))
-            pose = self._animator.step(dt, renderer.rest_pose, idle=idle, spin_vel=spin,
-                                       gaze=gaze, dragging=self._drag is not None)
+        dragging = self._drag is not None
+        if dragging:
+            drag_decay = math.exp(-16.0 * (now - self._last_drag_time))
+            spin, tilt = spin * drag_decay, tilt * drag_decay
+        if idle or gaze is not None or self._part_poses is not None or (has_cape and (spin or tilt)):
+            pose = self._animator.step(dt, renderer.rest_pose, idle=idle, spin_vel=spin, tilt_vel=tilt,
+                                       gaze=gaze, dragging=dragging)
             pose = None if pose == renderer.rest_pose else pose
             if pose != self._part_poses:
                 self._part_poses = pose

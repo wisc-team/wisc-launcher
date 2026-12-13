@@ -6,16 +6,16 @@ import time
 from typing import Callable
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import QObject, QPointF, QRectF, QUrl, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPainterPath, QPen
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtCore import QObject, QUrl, QTimer, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
-from wisc.core.paths import ASSETS_DIR
 from wisc.core.storage import load_settings
 from wisc.services import updates
 from wisc.ui import theme as theme
-from wisc.ui.components import GlassButton, GlassPanel, text_label
+from wisc.ui.components import GlassButton, text_label
 from wisc.ui.content import ContentMarkdown
+from wisc.ui.dialogs import LauncherDialog
 from wisc.ui.icons import bind_button_icon, ui_pixmap
 from wisc.ui.tasks import ServiceRunner
 
@@ -30,77 +30,8 @@ def open_url(url: str) -> None:
         pass
 
 
-class _DraggableGlassWindow(QWidget):
-    """Independent top-level frameless glass window with a draggable title bar."""
-
-    def __init__(self, title: str, heading: str, width: int, height: int):
-        super().__init__(None)
-        self._drag_offset = None
-        self.setWindowTitle(title)
-        self.setWindowIcon(QIcon(str(ASSETS_DIR / "icons" / "wisc.ico")))
-        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setMinimumSize(520, 440)
-        self.resize(width, height)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        panel = GlassPanel(radius=theme.RADIUS_PANEL, opacity=0.95)
-        outer.addWidget(panel)
-
-        self._body = QVBoxLayout(panel)
-        self._body.setContentsMargins(24, 18, 24, 22)
-        self._body.setSpacing(12)
-
-        self._header = QWidget()
-        header_row = QHBoxLayout(self._header)
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(8)
-        header_row.addWidget(text_label(heading, theme.FONT_DIALOG_TITLE, bold=True))
-        header_row.addStretch(1)
-
-        close_x = GlassButton("")
-        close_x.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
-        close_x.setStyleSheet("padding: 0;")
-        bind_button_icon(close_x, "close", size=theme.ICON_BTN)
-        close_x.setToolTip("Close")
-        close_x.setAccessibleName("Close")
-        close_x.clicked.connect(self.close)
-        header_row.addWidget(close_x)
-        self._body.addWidget(self._header)
-
-    def mousePressEvent(self, event) -> None:
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._header.geometry().contains(event.position().toPoint())
-            and not isinstance(self.childAt(event.position().toPoint()), GlassButton)
-        ):
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-            return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
-            event.accept()
-            return
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event) -> None:
-        self._drag_offset = None
-        super().mouseReleaseEvent(event)
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() == Qt.Key.Key_Escape:
-            self.close()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-
-class _UpdateDialog(_DraggableGlassWindow):
-    """Independent window for reviewing, downloading, or applying a launcher update."""
+class _UpdateDialog(LauncherDialog):
+    """Review, download, or apply a launcher update."""
 
     def __init__(
         self,
@@ -109,10 +40,10 @@ class _UpdateDialog(_DraggableGlassWindow):
         *,
         parent: QWidget | None = None,
     ):
-        super().__init__(f"Wisc \u2014 Update v{release.version}", "Launcher Update", 560, 520)
+        super().__init__("Launcher update", parent, width=640)
         self._controller = controller
         self._release = release
-        body = self._body
+        body = self.body
 
         version_row = QHBoxLayout()
         version_row.setSpacing(14)
@@ -137,7 +68,7 @@ class _UpdateDialog(_DraggableGlassWindow):
             if ready
             else "Downloading the update in the background..."
             if downloading
-            else "Download the new release while you continue using the launcher."
+            else "A new launcher release is available."
         )
         status_lbl = text_label(status_text, theme.FONT_BODY, muted=True)
         status_lbl.setWordWrap(True)
@@ -178,7 +109,7 @@ class _UpdateDialog(_DraggableGlassWindow):
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
-        gh_btn = GlassButton("View on GitHub")
+        gh_btn = GlassButton("GitHub")
         gh_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
         bind_button_icon(gh_btn, "external-link", size=theme.ICON_BTN)
         gh_btn.clicked.connect(lambda: open_url(release.page_url))
@@ -204,14 +135,14 @@ class _UpdateDialog(_DraggableGlassWindow):
             cancel_btn.clicked.connect(self._cancel_download)
             actions.addWidget(cancel_btn)
         else:
-            dl_btn = GlassButton("Download update", accented=True)
+            dl_btn = GlassButton("Download", accented=True)
             dl_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
             bind_button_icon(dl_btn, "download", size=theme.ICON_BTN)
             dl_btn.setEnabled(can_apply)
             dl_btn.clicked.connect(self._download)
             actions.addWidget(dl_btn)
 
-        body.addLayout(actions)
+        self.footer.addLayout(actions)
 
     def _later(self) -> None:
         self._controller.later()
@@ -230,8 +161,8 @@ class _UpdateDialog(_DraggableGlassWindow):
         self._controller.apply()
 
 
-class _ReleaseNotesDialog(_DraggableGlassWindow):
-    """Independent What's New / Release Notes window."""
+class _ReleaseNotesDialog(LauncherDialog):
+    """Release notes in the shared page dialog."""
 
     def __init__(
         self,
@@ -241,13 +172,8 @@ class _ReleaseNotesDialog(_DraggableGlassWindow):
         accent: str,
         parent: QWidget | None = None,
     ):
-        super().__init__(
-            f"Wisc \u2014 What's New ({title_version})",
-            f"What's New ({title_version})",
-            560,
-            500,
-        )
-        body = self._body
+        super().__init__(f"What's new ({title_version})", parent, width=600)
+        body = self.body
 
         markdown = ContentMarkdown()
         markdown.set_accent(accent)
@@ -269,7 +195,7 @@ class _ReleaseNotesDialog(_DraggableGlassWindow):
         bind_button_icon(close_btn, "close", size=theme.ICON_BTN)
         close_btn.clicked.connect(self.close)
         actions.addWidget(close_btn)
-        body.addLayout(actions)
+        self.footer.addLayout(actions)
 
 
 class UpdateController(QObject):

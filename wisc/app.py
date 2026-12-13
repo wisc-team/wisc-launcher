@@ -18,13 +18,14 @@ from typing import TYPE_CHECKING, Sequence
 from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QRectF, Qt, QTimer, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QShortcut
 from PyQt6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QMessageBox, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
 from wisc.core.themes import get_theme_names
 from wisc.ui import performance, theme
+from wisc.ui.dialogs import MessageDialog
 from wisc.ui.components import (
     ArtworkBackground, PageHeader, RadialPageReveal, SkeletonList, SmoothScrollFilter, StaggeredReveal,
     resolve_profile_icon_path, text_label,
@@ -257,10 +258,13 @@ class _ContentBackdrop(QWidget):
         painter.translate(-origin.x(), -origin.y())
         self._background.paint_artwork(painter, frosted=True)
         painter.restore()
+        painter.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QColor(0, 0, 0, 96))
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
-        mask = QLinearGradient(0.0, h * 0.36, 0.0, h * 0.86)
+        mask = QLinearGradient(0.0, h * 0.50, 0.0, h * 0.86)
         mask.setColorAt(0.0, QColor(0, 0, 0, 0))
-        mask.setColorAt(0.55, QColor(0, 0, 0, 175))
+        mask.setColorAt(0.22, QColor(0, 0, 0, 48))
+        mask.setColorAt(0.45, QColor(0, 0, 0, 145))
+        mask.setColorAt(0.70, QColor(0, 0, 0, 225))
         mask.setColorAt(1.0, QColor(0, 0, 0, 255))
         painter.fillRect(QRectF(0.0, 0.0, float(w), float(h)), mask)
         painter.end()
@@ -338,6 +342,7 @@ class QtLauncherWindow(FramelessWindow):
         self._home_ready = False
         self._startup_profiles = profiles if defer_startup else None
         self._startup_token: int | None = None
+        self._account_refresh_generation = 0
         self._intro_played = not play_intro
         self._intro: StartupIntroOverlay | None = None
         self.presence: DiscordPresence | None = None
@@ -415,7 +420,7 @@ class QtLauncherWindow(FramelessWindow):
         if not self._closing:
             if not QApplication.instance().property("wiscSmokeTest"):
                 detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
-                QMessageBox.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}{detail}")
+                MessageDialog.critical(self, "Wisc", f"Could not open the launcher.\n\n{error}{detail}")
             self.close()
 
     @performance.timed("startup.build_home")
@@ -459,6 +464,7 @@ class QtLauncherWindow(FramelessWindow):
         self.side_rail.navigation_requested.connect(self.navigate)
         self.side_rail.back_requested.connect(self._go_back)
         self.pages = QStackedWidget()
+        self.pages.setProperty("dialogPageHost", True)
         self.pages.currentChanged.connect(lambda _index: self._sync_back_button())
         content_container = _ContentBackdrop(self.background)
         self._content_container = content_container
@@ -529,6 +535,7 @@ class QtLauncherWindow(FramelessWindow):
         self._home_ready = True
         self.updater.startup()
         if not self._explicit_preview:
+            self.background.installEventFilter(self)
             self._start_background_maintenance()
         if self._intro is not None:
             self._intro.raise_()
@@ -717,6 +724,53 @@ class QtLauncherWindow(FramelessWindow):
 
         self.services.submit(sync_initial, on_synced, lambda _e: None)
 
+    def _sync_startup_wisc_account(self) -> None:
+        if self._closing:
+            return
+
+        from wisc.core.storage import get_active_account, get_wisc_account
+
+        def sync_active() -> tuple[str, bool, str] | None:
+            account = get_active_account()
+            if account.get("type") != "wisc" or account.get("wisc_session_issue"):
+                return None
+            from wisc.services import wisc_auth
+
+            account_id = str(account["id"])
+            try:
+                synced = wisc_auth.ensure_wisc_session_for_launch(account, online_available=True)
+            except (wisc_auth.WiscDeviceRevokedError, wisc_auth.WiscAccountBannedError,
+                    wisc_auth.WiscSessionExpiredError) as error:
+                return account_id, False, error.session_issue
+            profile_changed = synced.get("synced") and any(
+                synced.get(field) != account.get(field) for field in ("username", "skin_model", "badges")
+            )
+            return account_id, bool(profile_changed), ""
+
+        def apply_sync(result: tuple[str, bool, str] | None) -> None:
+            if self._closing or result is None:
+                return
+            account_id, profile_changed, issue = result
+            if self._options is not None and hasattr(self._options, "_accounts_box"):
+                self._options._refresh_accounts_list()
+            if profile_changed and get_active_account().get("id") == account_id:
+                self._refresh_home_account()
+            if issue not in ("DEVICE_REVOKED", "ACCOUNT_BANNED"):
+                return
+            saved = get_wisc_account(account_id)
+            if saved is None or saved.get("wisc_session_issue") != issue:
+                return
+            username = saved["username"]
+            if issue == "DEVICE_REVOKED":
+                self.notify(
+                    f"This PC was signed out of @{username} remotely. Sign in again in Settings → Accounts.",
+                    "warning", "Wisc Account",
+                )
+            else:
+                self.notify(f"Your Wisc account @{username} was suspended.", "warning", "Wisc Account")
+
+        self.services.submit(sync_active, apply_sync, lambda _error: None)
+
     def _poll_external_profiles(self) -> None:
         if self._closing or self._launch_token is not None or self._external_sync_token is not None:
             return
@@ -883,10 +937,12 @@ class QtLauncherWindow(FramelessWindow):
             self.progress_host.set_operation("options-java", None)
 
     def _apply_page_backdrop(self, page: str) -> None:
-        # Switch the backdrop under the page sweep to avoid full-window fades on every frame.
-        self.background.set_frosted(page != "home", animate=False)
+        # Transition smoothly when crossing between Home and secondary pages.
+        target_frosted = page != "home"
+        crossing_home = self.background._frosted != target_frosted
+        self.background.set_frosted(target_frosted, animate=crossing_home)
         if hasattr(self, "_content_container"):
-            self._content_container.set_home_gradient(page == "home", animate=False)
+            self._content_container.set_home_gradient(page == "home", animate=crossing_home)
 
     def _performance_buffers(self) -> dict[str, int]:
         buffers = {}
@@ -1027,7 +1083,7 @@ class QtLauncherWindow(FramelessWindow):
             self._mods.close_details()
             return
         if self._options is not None and current is self._options and not self._options.is_root_page():
-            self._options.show_subpage("options")
+            self._options.go_back()
             return
 
     def _start_preparation(self, page: str, attribute: str) -> None:
@@ -1088,6 +1144,10 @@ class QtLauncherWindow(FramelessWindow):
         from wisc.core.storage import get_active_account
 
         account = get_active_account()
+        self._account_refresh_generation += 1
+        if self._skins is not None:
+            self._skins.account_changed(account)
+        generation = self._account_refresh_generation
         username = str(account.get("username") or "Player")
         acc_type = str(account.get("type") or "offline")
         skin_path: Path | None = None
@@ -1097,15 +1157,19 @@ class QtLauncherWindow(FramelessWindow):
                 fetch_microsoft_skin,
                 get_account_presence_avatar_bytes,
                 get_skins_dir,
+                get_wisc_skin_path,
                 load_active_skin_choice,
             )
 
+            def is_current() -> bool:
+                return not self._closing and self._account_refresh_generation == generation
+
             def _sync_presence(acc: dict = account, name: str = username) -> None:
-                if self._closing or self.presence is None:
+                if not is_current() or self.presence is None:
                     return
                 self.services.submit(
                     lambda a=acc: get_account_presence_avatar_bytes(a),
-                    lambda face, n=name: self.presence.set_player(n, face) if (not self._closing and self.presence is not None) else None,
+                    lambda face, n=name: self.presence.set_player(n, face) if is_current() and self.presence is not None else None,
                     lambda _err: None,
                 )
 
@@ -1116,7 +1180,7 @@ class QtLauncherWindow(FramelessWindow):
                     skin_path = ely_cache
                 elif clean:
                     def _on_ely_fetched(_res, u=username, p=ely_cache, a=account):
-                        if not self._closing and p.is_file():
+                        if is_current() and p.is_file():
                             self.title_bar.account_button.set_account(u, p)
                             self.home.set_account(u, p)
                             _sync_presence(a, u)
@@ -1124,7 +1188,10 @@ class QtLauncherWindow(FramelessWindow):
                     self.services.submit(
                         lambda u=username: fetch_ely_skin(u),
                         _on_ely_fetched,
+                        lambda _err: None,
                     )
+            elif acc_type == "wisc":
+                skin_path = get_wisc_skin_path(account)
             else:
                 choice = load_active_skin_choice()
                 custom = str(choice.get("custom_path") or "").strip()
@@ -1137,7 +1204,7 @@ class QtLauncherWindow(FramelessWindow):
                         skin_path = ms_cache
                     elif clean:
                         def _on_ms_fetched(_res, u=username, p=ms_cache, a=account):
-                            if not self._closing and p.is_file():
+                            if is_current() and p.is_file():
                                 self.title_bar.account_button.set_account(u, p)
                                 self.home.set_account(u, p)
                                 _sync_presence(a, u)
@@ -1145,6 +1212,7 @@ class QtLauncherWindow(FramelessWindow):
                         self.services.submit(
                             lambda u=username: fetch_microsoft_skin(u),
                             _on_ms_fetched,
+                            lambda _err: None,
                         )
                 elif choice.get("model") == "slim":
                     slim = ASSETS_DIR / "skins" / "default_alex.png"
@@ -1743,8 +1811,17 @@ class QtLauncherWindow(FramelessWindow):
         self._colors = colors
         palette = dark_palette(colors)
         QApplication.instance().setPalette(palette)
-        self.setPalette(palette)
+        # QSS restores its saved widget palette when replaced. Install it
+        # first so that restoration cannot overwrite the new theme palette.
         self.setStyleSheet(stylesheet(colors))
+        self.setPalette(palette)
+        # Popup windows and dialogs may hold a palette copied when opened.
+        # Refresh those explicit palettes as well as the main window's.
+        for widget in self.findChildren(QWidget):
+            if widget.isWindow():
+                widget.setPalette(palette)
+                widget.update()
+        self.background.invalidate_frames()
         self.home.apply_theme(colors)
         self.progress_host.apply_theme(colors)
         for secondary in (self._library, self._skins, self._mods, self._options, self._profile_editor, self._update_ready_page):
@@ -1779,6 +1856,12 @@ class QtLauncherWindow(FramelessWindow):
         # Warm the common next tab's code after Home paints, without constructing it.
         if self._home_ready and "library" not in self._prepared_modules:
             self._library_preload.start(75)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Paint and watched is getattr(self, "background", None):
+            watched.removeEventFilter(self)
+            QTimer.singleShot(0, self._sync_startup_wisc_account)
+        return super().eventFilter(watched, event)
 
     def paintEvent(self, event) -> None:
         if not self._home_ready:
@@ -1936,7 +2019,7 @@ def run(started: float | None = None) -> None:
         log_path = _write_crash_log(f"Fatal startup error:\n{formatted}")
         if not smoke_test:
             detail = f"\n\nDetails logged to:\n{log_path}" if log_path is not None else ""
-            QMessageBox.critical(
+            MessageDialog.critical(
                 None,
                 "Wisc — Startup Error",
                 f"Wisc encountered an unexpected error while starting:\n\n{type(error).__name__}: {error}{detail}",

@@ -24,6 +24,8 @@ from wisc.ui.components import (
 )
 from wisc.ui.components import build_profile_actions_menu as build_profile_actions_menu
 from wisc.ui.icons import bind_button_icon
+from wisc.ui.dialogs import LauncherDialog
+from wisc.ui.dialogs import LauncherDialog
 from wisc.ui.options import GlassSwitch
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 
@@ -727,19 +729,10 @@ def confirm_delete_profile(
     colors: dict[str, str],
 ) -> tuple[bool, bool]:
     """Prompt the user to confirm deleting a profile and optionally its instance files."""
-    dialog = QDialog(parent.window())
-    dialog.setPalette(parent.window().palette())
-    dialog.setWindowTitle("Delete profile")
-    dialog.setWindowModality(Qt.WindowModality.WindowModal)
-    dialog.setObjectName("contentReview")
-    dialog.setMinimumWidth(420)
-
-    layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(24, 20, 24, 20)
-    layout.setSpacing(14)
-    layout.addWidget(text_label(f"Delete '{profile_name}'?", theme.FONT_DIALOG_TITLE, bold=True))
+    dialog = LauncherDialog("Delete profile", parent, width=500)
+    layout = dialog.body
     msg = text_label(
-        "This removes the profile from your library.",
+        f"Remove ‘{profile_name}’ from your library?",
         theme.FONT_BODY,
         muted=True,
     )
@@ -755,8 +748,7 @@ def confirm_delete_profile(
         )
         layout.addWidget(delete_files_switch)
 
-    footer = QHBoxLayout()
-    footer.setSpacing(10)
+    footer = dialog.footer
     footer.addStretch(1)
     cancel_btn = GlassButton("Cancel")
     cancel_btn.setFixedHeight(theme.BUTTON_HEIGHT)
@@ -769,7 +761,6 @@ def confirm_delete_profile(
     bind_button_icon(delete_btn, "trash", size=theme.ICON_BTN, colors=colors)
     delete_btn.clicked.connect(dialog.accept)
     footer.addWidget(delete_btn)
-    layout.addLayout(footer)
 
     confirmed = dialog.exec() == QDialog.DialogCode.Accepted
     delete_files = bool(delete_files_switch and delete_files_switch.isChecked())

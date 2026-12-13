@@ -10,7 +10,10 @@ from PIL import Image
 from PyQt6.QtGui import QImage, QMatrix4x4
 from PyQt6.QtOpenGL import QOpenGLBuffer, QOpenGLTexture
 
-from wisc.services.skins import PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET
+from wisc.services.skins import (
+    CAPE_BAND_HEIGHT, CAPE_JOINTS, PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET, SkinPose,
+    cape_face_bands, cape_joint_vertex,
+)
 from wisc.ui.gl_service import GLRenderContext, GLScene
 
 FRAME_WIDTH = PREVIEW_WIDTH * 3 // 2
@@ -27,20 +30,24 @@ _GL_CULL_FACE = 0x0B44
 
 _NDC_Y_OFFSET = -2.0 * PREVIEW_Y_OFFSET / PREVIEW_HEIGHT
 
-PART_NAMES = ("head", "torso", "right_arm", "left_arm", "right_leg", "left_leg", "cape")
+PART_NAMES = ("head", "torso", "right_arm", "left_arm", "right_leg", "left_leg", *CAPE_JOINTS)
 _PART_INDEX = {name: idx for idx, name in enumerate(PART_NAMES)}
+_CAPE_PART = _PART_INDEX["cape"]
 
 _SKIN_PROG_KEY = "skin_mesh_v1"
 _SHADOW_PROG_KEY = "skin_shadow_v1"
 
-_VERTEX_SHADER = """
+_VERTEX_SHADER = (
+    f"#define SKIN_PART_COUNT {len(PART_NAMES)}\n"
+    f"#define CAPE_FIRST_PART {_CAPE_PART}\n"
+) + """
 attribute vec3 a_pos;
 attribute vec3 a_normal;
 attribute vec2 a_uv;
 attribute float a_shade;
 attribute float a_part;
 
-uniform mat4 u_part_mats[7];
+uniform mat4 u_part_mats[SKIN_PART_COUNT];
 uniform float u_cy;
 uniform float u_sy;
 uniform float u_cp;
@@ -50,6 +57,7 @@ uniform float u_y_offset;
 
 varying vec2 v_uv;
 varying float v_light;
+varying float v_cape;
 
 vec3 rotate_cam(vec3 p) {
     float rx = p.x * u_cy + p.z * u_sy;
@@ -60,9 +68,18 @@ vec3 rotate_cam(vec3 p) {
 }
 
 void main() {
-    mat4 pmat = u_part_mats[int(a_part + 0.5)];
+    int part = int(a_part + 0.5);
+    mat4 pmat = u_part_mats[part];
     vec3 world_pos = (pmat * vec4(a_pos, 1.0)).xyz;
     vec3 world_norm = (pmat * vec4(a_normal, 0.0)).xyz;
+    v_cape = part >= CAPE_FIRST_PART ? 1.0 : 0.0;
+    if (v_cape > 0.5 && a_normal.z != 0.0) {
+        // Average the bend either side of the seam for smooth lighting.
+        int above = part > CAPE_FIRST_PART ? part - 1 : part;
+        int below = part < SKIN_PART_COUNT - 1 ? part + 1 : part;
+        vec3 down = u_part_mats[below][3].xyz - u_part_mats[above][3].xyz;
+        world_norm = cross(down, pmat[0].xyz) * a_normal.z;
+    }
     vec3 cam_pos = rotate_cam(world_pos);
     vec3 cam_norm = normalize(rotate_cam(world_norm));
     vec3 light_dir = normalize(vec3(0.35, 0.75, 0.55));
@@ -80,8 +97,13 @@ _FRAGMENT_SHADER = """
 uniform sampler2D u_tex;
 varying vec2 v_uv;
 varying float v_light;
+varying float v_cape;
 
 void main() {
+    // The rig uses clockwise winding for the outside of each face.
+    if (v_cape > 0.5 && gl_FrontFacing) {
+        discard;
+    }
     vec4 tex = texture2D(u_tex, v_uv);
     if (tex.a < 0.05) {
         discard;
@@ -118,7 +140,7 @@ class SkinRenderPayload:
     yaw: float
     pitch: float
     faces: list | None
-    part_poses: dict[str, tuple[float, float, float, float, float, float]] | None = None
+    part_poses: SkinPose | None = None
     width: int = FRAME_WIDTH
     height: int = FRAME_HEIGHT
 
@@ -164,20 +186,23 @@ def _pack_skin_atlas(faces: list) -> tuple[QImage, bytes, int, int]:
     face_shades = {"top": 1.15, "bottom": 0.60, "left": 0.88, "right": 0.88}
 
     for (points, normal, _tex, face_name, is_overlay, part_name), (px, py, fw, fh) in zip(faces, placements):
+        is_cape = part_name == "cape"
         u0 = px / atlas_w
-        v0 = py / atlas_h
         u1 = (px + fw) / atlas_w
-        v1 = (py + fh) / atlas_h
-        uvs = ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
         shade = face_shades.get(face_name, 1.0)
-        part_id = float(_PART_INDEX.get(part_name, 1))
         nx, ny, nz = normal
         target = overlay_floats if is_overlay else base_floats
-
-        for idx in (0, 1, 2, 0, 2, 3):
-            vx, vy, vz = points[idx]
-            u, v = uvs[idx]
-            target.extend((vx, vy, vz, nx, ny, nz, u, v, shade, part_id))
+        bands = cape_face_bands(points, CAPE_BAND_HEIGHT) if is_cape and not ny else ((points, 0, fh),)
+        for band, top, bottom in bands:
+            # Adjacent cape quads share UVs on the same atlas rectangle.
+            v0, v1 = (py + top) / atlas_h, (py + bottom) / atlas_h
+            uvs = ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
+            for idx in (0, 1, 2, 0, 2, 3):
+                point = band[idx]
+                joint, (vx, vy, vz) = cape_joint_vertex(point) if is_cape else (part_name, point)
+                part_id = float(_PART_INDEX.get(joint, 1))
+                u, v = uvs[idx]
+                target.extend((vx, vy, vz, nx, ny, nz, u, v, shade, part_id))
 
     base_count = len(base_floats) // 10
     overlay_count = len(overlay_floats) // 10
@@ -185,19 +210,27 @@ def _pack_skin_atlas(faces: list) -> tuple[QImage, bytes, int, int]:
     return qimage, combined.tobytes(), base_count, overlay_count
 
 
-def _build_part_matrices(part_poses: dict[str, tuple[float, float, float, float, float, float]] | None) -> list[QMatrix4x4]:
+def _build_part_matrices(part_poses: SkinPose | None) -> list[QMatrix4x4]:
     matrices: list[QMatrix4x4] = []
-    for name in PART_NAMES:
-        mat = QMatrix4x4()
-        if part_poses and name in part_poses:
-            tx, ty, tz, rx, ry, rz = part_poses[name]
-            mat.translate(tx, ty, tz)
-            if ry:
-                mat.rotate(ry, 0.0, 1.0, 0.0)
-            if rx:
-                mat.rotate(rx, 1.0, 0.0, 0.0)
-            if rz:
-                mat.rotate(rz, 0.0, 0.0, 1.0)
+    names = PART_NAMES
+    if part_poses is not None and "cape" not in part_poses:
+        names = PART_NAMES[:_CAPE_PART]
+    for index, name in enumerate(names):
+        values = part_poses.get(name) if part_poses is not None else None
+        if values is None and index > _CAPE_PART:
+            mat = QMatrix4x4(matrices[_CAPE_PART])
+            mat.translate(0.0, -(index - _CAPE_PART) * CAPE_BAND_HEIGHT, 0.0)
+        else:
+            mat = QMatrix4x4()
+            if values is not None:
+                tx, ty, tz, rx, ry, rz = values
+                mat.translate(tx, ty, tz)
+                if ry:
+                    mat.rotate(ry, 0.0, 1.0, 0.0)
+                if rx:
+                    mat.rotate(rx, 1.0, 0.0, 0.0)
+                if rz:
+                    mat.rotate(rz, 0.0, 0.0, 1.0)
         matrices.append(mat)
     return matrices
 
@@ -215,8 +248,8 @@ class SkinGLScene(GLScene):
     def _ensure_shadow_vbo(self) -> QOpenGLBuffer | None:
         if self._shadow_vbo is not None:
             return self._shadow_vbo
-        sw = 84.0 / PREVIEW_WIDTH
-        sh = 20.0 / PREVIEW_HEIGHT
+        sw = 68.0 / PREVIEW_WIDTH
+        sh = 16.0 / PREVIEW_HEIGHT
         sy = (2.0 * PREVIEW_SCALE) / PREVIEW_HEIGHT
         cy_shadow = _NDC_Y_OFFSET - 16.0 * sy
         shadow_quad = array.array(

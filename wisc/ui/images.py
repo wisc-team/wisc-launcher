@@ -215,6 +215,7 @@ class ImageStore(QObject):
     WARM_BANNER_BYTES = 768 * 1024
     MAX_MOD_IMAGES = 256
     MAX_REQUESTS = 256
+    BACKDROP_FRAME_COUNT = 3
     FETCH_SLOTS = 2
     DECODE_SLOTS = 2
 
@@ -248,8 +249,9 @@ class ImageStore(QObject):
             return
         request = self.requests.get(key)
         if request is None:
-            # Reserve space for the sharp and blurred backdrop while lists churn.
-            if len(self.requests) >= (self.MAX_REQUESTS if client.priority else self.MAX_REQUESTS - 2):
+            # Reserve requests for the sharp, page-blurred, and glass-blurred artwork.
+            reserved = 0 if client.priority else self.BACKDROP_FRAME_COUNT
+            if len(self.requests) >= self.MAX_REQUESTS - reserved:
                 return
             request = self.requests[key] = _ImageRequest(source, limit, blur, _is_remote(source))
             self.queue.append(key)
@@ -410,7 +412,7 @@ class ImageStore(QObject):
     def retain_backdrop(self, key: str) -> None:
         self._backdrop_keys[key] = None
         self._backdrop_keys.move_to_end(key)
-        if len(self._backdrop_keys) > 2:
+        if len(self._backdrop_keys) > self.BACKDROP_FRAME_COUNT:
             self._backdrop_keys.popitem(last=False)
             self._trim_cache()
 
@@ -476,7 +478,20 @@ def _read_blurred_image(source: ImageSource, limit: ImageSize, blur: bool | int 
     from wisc.ui.theme import ARTWORK_BLUR_LIMIT, ARTWORK_BLUR_RADIUS
     image = _read_image(source, min(limit if isinstance(limit, int) else max(limit), ARTWORK_BLUR_LIMIT))
     radius = ARTWORK_BLUR_RADIUS if blur is True else blur
-    return blur_image(image, radius)
+    return blur_artwork(image, radius)
+
+
+def blur_artwork(image: QImage, radius: float) -> QImage:
+    """Keep artwork frost proportional to the cover, regardless of decode size."""
+    from PyQt6.QtCore import Qt
+    from wisc.ui import theme
+
+    if image.isNull():
+        return image
+    if image.width() > theme.ARTWORK_FROST_WIDTH:
+        image = image.scaledToWidth(theme.ARTWORK_FROST_WIDTH, Qt.TransformationMode.SmoothTransformation)
+    effective_radius = image.height() * theme.ARTWORK_FROST_HEIGHT_RATIO * radius / theme.ARTWORK_BLUR_RADIUS
+    return blur_image(image, effective_radius)
 
 
 def blur_image(image: QImage, radius: float) -> QImage:

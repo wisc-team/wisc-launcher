@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QPainter
+from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QAbstractButton,
@@ -19,11 +19,11 @@ from PyQt6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QScrollArea,
+    QGridLayout,
     QSlider,
     QStackedWidget,
     QVBoxLayout,
@@ -32,12 +32,16 @@ from PyQt6.QtWidgets import (
 
 from wisc.core.credentials import redact_credentials
 from wisc.core.paths import ASSETS_DIR
-from wisc.ui.icons import bind_button_icon
+from wisc.ui.account_welcome import AccountWelcome, ProviderBadge, account_field
+from wisc.ui.dialogs import LauncherDialog, MessageDialog
+from wisc.ui.icons import bind_button_icon, ui_pixmap
 from wisc.core.storage import (
     DATA_DIR,
     DEFAULT_SETTINGS,
     add_or_update_account,
+    get_account_storage_status,
     get_active_account,
+    get_wisc_account,
     load_accounts,
     load_settings,
     load_theme_choice,
@@ -51,17 +55,22 @@ from wisc.core.themes import (
     DEFAULT_THEME,
     GLASS_PRESETS,
     SCROLL_DISTANCE_STEPS,
+    get_theme,
     get_theme_names,
 )
 from wisc.services import java as java_runtimes
 from wisc.ui import theme as theme
+from wisc.ui.slider import ModernSlider
 from wisc.ui.theme import ui_font
 from wisc.ui.components import (
+    BadgePill,
+    HorizontalDivider,
     ElidedLabel,
     GlassButton,
     enable_smooth_scroll,
     GlassLineEdit,
     GlassPanel,
+    IconTile,
     LauncherComboBox,
     PageHeader,
     StaggeredReveal,
@@ -71,8 +80,47 @@ from wisc.ui.components import (
 )
 from wisc.ui.tasks import ServiceRunner
 
+_DASHBOARD_THOUGHTS: tuple[str, ...] = (
+    '"Keep a water bucket for the fall, and keep trusted people close when life gets steep."',
+    '"Digging straight down is fast until the floor disappears; pack a torch and check your footing."',
+    '"A wooden pickaxe is enough to start—everything else is built one block at a time."',
+    '"Even the longest Nether highway starts with a single obsidian frame."',
+    '"Back up your world before testing that one extra mod."',
+    '"Sleep when phantoms circle, or carry a spare bed for the road."',
+    '"Redstone looks like magic only until you trace where the signal goes."',
+    '"Leave breadcrumbs of torches on the right wall so the way home is always on the left."',
+)
+
+
 if TYPE_CHECKING:
     from wisc.mods.curseforge import CurseForgeClient
+
+
+def _palette_swatch_icon(name: str) -> QPixmap:
+    """Build a 3-swatch color preview pixmap for a Minecraft palette."""
+    colors = get_theme(name)
+    width, height = 42, 14
+    pixmap = QPixmap(width, height)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    gap = max(2, round(width / 24))
+    inset = max(1, round(height / 14))
+    swatch_width = (width - 2 * gap) / 3
+    swatch_height = height - 2 * inset
+    radius = min(5.0, swatch_height / 2)
+    swatches = (
+        colors["btn_primary"],
+        colors["btn_primary_hover"],
+        colors["card_hover"],
+    )
+    for idx, hex_color in enumerate(swatches):
+        painter.setBrush(QColor(hex_color))
+        x = idx * (swatch_width + gap)
+        painter.drawRoundedRect(QRectF(x, inset, swatch_width, swatch_height), radius, radius)
+    painter.end()
+    return pixmap
 
 
 def _open_folder(path: Path) -> None:
@@ -278,46 +326,35 @@ class OptionCard(QAbstractButton):
             painter.restore()
 
 
-class _GlassInputDialog(QDialog):
+class _GlassInputDialog(LauncherDialog):
     """Frameless frosted-glass text prompt matching the launcher theme."""
 
     def __init__(self, title: str, prompt: str, text: str = "", parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setMinimumWidth(360)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        panel = GlassPanel(radius=theme.RADIUS_PANEL)
-        outer.addWidget(panel)
-
-        body = QVBoxLayout(panel)
-        body.setContentsMargins(22, 20, 22, 20)
-        body.setSpacing(12)
-        body.addWidget(text_label(title, theme.FONT_DIALOG_TITLE, bold=True))
-        body.addWidget(text_label(prompt, theme.FONT_BODY, muted=True))
+        super().__init__(title, parent, width=440)
+        self.set_title_icon(ProviderBadge("offline", 36))
 
         self._input = GlassLineEdit()
         self._input.setText(text)
         self._input.selectAll()
-        self._input.returnPressed.connect(self.accept)
-        body.addWidget(self._input)
+        self.body.addWidget(account_field(self._input, prompt))
 
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addStretch(1)
         cancel_btn = GlassButton("Cancel")
         cancel_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(cancel_btn, "close", size=theme.ICON_BTN)
+        bind_button_icon(cancel_btn, "material-close", size=theme.ICON_BTN)
         cancel_btn.clicked.connect(self.reject)
         ok_btn = GlassButton("Save", accented=True)
         ok_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(ok_btn, "check", size=theme.ICON_BTN)
+        bind_button_icon(ok_btn, "material-check", size=theme.ICON_BTN)
         ok_btn.clicked.connect(self.accept)
+        ok_btn.setEnabled(bool(text.strip()))
+        self._input.textChanged.connect(lambda value: ok_btn.setEnabled(bool(value.strip())))
+        self._input.returnPressed.connect(ok_btn.click)
         actions.addWidget(cancel_btn)
         actions.addWidget(ok_btn)
-        body.addLayout(actions)
+        self.footer.addLayout(actions)
 
     def value(self) -> str:
         return self._input.text().strip()
@@ -329,7 +366,7 @@ class _GlassInputDialog(QDialog):
         return dialog.value(), accepted
 
 
-class _ElyLoginDialog(QDialog):
+class _ElyLoginDialog(LauncherDialog):
     """Frameless frosted-glass Ely.by sign-in dialog with 2FA support."""
 
     def __init__(
@@ -337,51 +374,31 @@ class _ElyLoginDialog(QDialog):
         runner: ServiceRunner,
         *,
         login_hint: str = "",
-        title: str = "Sign in with Ely.by",
+        title: str = "Sign in to Ely.by",
         parent: QWidget | None = None,
     ):
-        super().__init__(parent)
+        super().__init__(title, parent, width=440)
+        self.set_title_icon(ProviderBadge("ely", 36))
         self._runner = runner
         self._token: int | None = None
         self._result: dict | None = None
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setMinimumWidth(400)
-
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        panel = GlassPanel(radius=theme.RADIUS_PANEL)
-        outer.addWidget(panel)
-
-        body = QVBoxLayout(panel)
-        body.setContentsMargins(24, 22, 24, 22)
-        body.setSpacing(12)
-        body.addWidget(text_label(title, theme.FONT_DIALOG_TITLE, bold=True))
-        body.addWidget(
-            text_label(
-                "Sign in with your Ely.by username or email to sync skins and play online.",
-                theme.FONT_BODY,
-                muted=True,
-            )
-        )
+        body = self.body
 
         self._login_input = GlassLineEdit()
-        self._login_input.setPlaceholderText("Username or email")
         if login_hint:
             self._login_input.setText(login_hint)
-        body.addWidget(self._login_input)
+        body.addWidget(account_field(self._login_input, "Username or email"))
 
         self._password_input = GlassLineEdit()
-        self._password_input.setPlaceholderText("Password")
         self._password_input.setEchoMode(QLineEdit.EchoMode.Password)
         self._password_input.returnPressed.connect(self._submit)
-        body.addWidget(self._password_input)
+        body.addWidget(account_field(self._password_input, "Password"))
 
         self._totp_input = GlassLineEdit()
-        self._totp_input.setPlaceholderText("2FA code (6 digits)")
         self._totp_input.returnPressed.connect(self._submit)
-        self._totp_input.hide()
-        body.addWidget(self._totp_input)
+        self._totp_row = account_field(self._totp_input, "6-digit authentication code")
+        self._totp_row.hide()
+        body.addWidget(self._totp_row)
 
         self._error_label = text_label("", theme.FONT_DETAIL)
         self._error_label.setStyleSheet("color: #fc8181;")
@@ -389,29 +406,21 @@ class _ElyLoginDialog(QDialog):
         self._error_label.hide()
         body.addWidget(self._error_label)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        register_btn = GlassButton("Register")
-        register_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(register_btn, "user-plus", size=theme.ICON_BTN)
+        self._login_input.returnPressed.connect(self._password_input.setFocus)
+        self._sign_in_btn = GlassButton("Sign in", accented=True)
+        self._sign_in_btn.setAutoDefault(False)
+        self._sign_in_btn.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        self._sign_in_btn.clicked.connect(self._submit)
+        body.addWidget(self._sign_in_btn)
+
+        register_btn = self.add_footer_link("Create an Ely.by account")
         register_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl("https://account.ely.by/register"))
         )
-        actions.addWidget(register_btn)
-        actions.addStretch(1)
-
-        self._cancel_btn = GlassButton("Cancel")
-        self._cancel_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(self._cancel_btn, "close", size=theme.ICON_BTN)
+        self.footer.addStretch()
+        self._cancel_btn = self.add_footer_link("Cancel")
         self._cancel_btn.clicked.connect(self._cancel)
-        actions.addWidget(self._cancel_btn)
-
-        self._sign_in_btn = GlassButton("Sign In", accented=True)
-        self._sign_in_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(self._sign_in_btn, "log-in", size=theme.ICON_BTN)
-        self._sign_in_btn.clicked.connect(self._submit)
-        actions.addWidget(self._sign_in_btn)
-        body.addLayout(actions)
+        (self._password_input if login_hint else self._login_input).setFocus()
 
     @property
     def auth_result(self) -> dict | None:
@@ -422,7 +431,7 @@ class _ElyLoginDialog(QDialog):
         self._password_input.setEnabled(not busy)
         self._totp_input.setEnabled(not busy)
         self._sign_in_btn.setEnabled(not busy)
-        self._sign_in_btn.setText("Signing in..." if busy else "Sign In")
+        self._sign_in_btn.setText("Signing in..." if busy else "Sign in")
 
     def _submit(self) -> None:
         if self._token is not None:
@@ -431,7 +440,7 @@ class _ElyLoginDialog(QDialog):
         password = self._password_input.text()
         totp = self._totp_input.text().strip() or None
         if not login or not password:
-            self._error_label.setText("Enter your Ely.by username/email and password.")
+            self._error_label.setText("Enter your username or email and password.")
             self._error_label.show()
             return
         self._error_label.hide()
@@ -452,7 +461,7 @@ class _ElyLoginDialog(QDialog):
             self._token = None
             self._set_busy(False)
             if isinstance(error, ely_auth.Ely2FARequiredError):
-                self._totp_input.show()
+                self._totp_row.show()
                 self._totp_input.setFocus()
             self._error_label.setText(str(error) or "Sign-in failed.")
             self._error_label.show()
@@ -460,10 +469,126 @@ class _ElyLoginDialog(QDialog):
         self._token = self._runner.submit(run_auth, on_done, on_fail)
 
     def _cancel(self) -> None:
+        self.reject()
+
+    def reject(self) -> None:
         if self._token is not None:
             self._runner.cancel(self._token)
             self._token = None
-        self.reject()
+        super().reject()
+
+
+class _AddAccountTile(QAbstractButton):
+    """One accessible button for the entire provider row."""
+
+    def __init__(self, kind: str, title: str, subtitle: str, accent: str,
+                 badge: str | None = None, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.kind = kind
+        self._accent = QColor(accent)
+
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(subtitle)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setFixedHeight(80)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(16, 0, 16, 0)
+        layout.setSpacing(14)
+
+        layout.addWidget(ProviderBadge(kind, 42))
+        labels = QVBoxLayout()
+        labels.setSpacing(3)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_row.addWidget(text_label(title, theme.FONT_SUBHEADING, bold=True))
+        if badge:
+            title_row.addWidget(BadgePill(badge, active=True), 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        labels.addLayout(title_row)
+        labels.addWidget(text_label(subtitle, theme.FONT_LABEL, muted=True))
+        layout.addLayout(labels, 1)
+        layout.setAlignment(labels, Qt.AlignmentFlag.AlignVCenter)
+        self._arrow = QLabel()
+        self._arrow.setFixedWidth(theme.ICON_BTN + 4)
+        self._arrow.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(self._arrow)
+        self.set_accent(accent)
+
+    def _refresh_arrow(self) -> None:
+        highlighted = self.isEnabled() and (
+            self.underMouse() or (self.hasFocus() and bool(self.property("keyboardFocus")))
+        )
+        color = self._accent.name() if highlighted else theme.MUTED
+        self._arrow.setPixmap(ui_pixmap("material-arrow_forward", color, theme.ICON_BTN))
+        self._arrow.setAlignment(
+            (Qt.AlignmentFlag.AlignRight if highlighted else Qt.AlignmentFlag.AlignLeft)
+            | Qt.AlignmentFlag.AlignVCenter
+        )
+
+    def set_accent(self, accent: str) -> None:
+        self._accent = QColor(accent)
+        self._refresh_arrow()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._refresh_arrow()
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._refresh_arrow()
+
+    def focusInEvent(self, event) -> None:
+        super().focusInEvent(event)
+        self._refresh_arrow()
+
+    def focusOutEvent(self, event) -> None:
+        super().focusOutEvent(event)
+        self._refresh_arrow()
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_glass_control(self, painter, theme.RADIUS_BUTTON, pressed=self.isDown())
+
+
+class _SettingRow(GlassPanel):
+    def paint_surface(self, painter: QPainter) -> None:
+        if not self.property("groupedSetting"):
+            super().paint_surface(painter)
+
+
+class _SettingsLayout(QVBoxLayout):
+    """Join consecutive setting rows; headings start a new glass group."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self._group: QVBoxLayout | None = None
+
+    def addWidget(self, widget: QWidget, stretch: int = 0,
+                  alignment: Qt.AlignmentFlag = Qt.AlignmentFlag(0)) -> None:
+        if not isinstance(widget, _SettingRow):
+            self._group = None
+            super().addWidget(widget, stretch, alignment)
+            return
+        if self._group is None:
+            panel = GlassPanel(radius=theme.RADIUS_CARD)
+            panel.setObjectName("settingsGroup")
+            self._group = QVBoxLayout(panel)
+            self._group.setContentsMargins(0, 0, 0, 0)
+            self._group.setSpacing(0)
+            super().addWidget(panel)
+        else:
+            divider = HorizontalDivider()
+            inset = QHBoxLayout()
+            inset.setContentsMargins(16, 0, 16, 0)
+            inset.addWidget(divider)
+            self._group.addLayout(inset)
+        widget.setProperty("groupedSetting", True)
+        self._group.addWidget(widget, stretch, alignment)
 
 
 def _setting_row(
@@ -471,18 +596,34 @@ def _setting_row(
     description: str,
     control: QWidget | None = None,
     extra: QWidget | None = None,
+    *,
+    icon: str = "",
+    badge: str = "",
+    badge_active: bool = False,
 ) -> GlassPanel:
-    panel = GlassPanel(radius=theme.RADIUS_CARD)
+    panel = _SettingRow(radius=theme.RADIUS_CARD)
     outer = QVBoxLayout(panel)
-    outer.setContentsMargins(16, 12, 16, 12)
+    outer.setContentsMargins(16, 13, 16, 13)
     outer.setSpacing(12)
 
     top = QHBoxLayout()
-    top.setSpacing(16)
+    top.setSpacing(14)
+
+    if icon:
+        top.addWidget(IconTile(icon), 0, Qt.AlignmentFlag.AlignVCenter)
 
     info = QVBoxLayout()
     info.setSpacing(3)
-    info.addWidget(text_label(title, theme.FONT_ROW_TITLE, bold=True))
+    if badge:
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        title_row.addWidget(text_label(title, theme.FONT_ROW_TITLE, bold=True))
+        title_row.addWidget(BadgePill(badge, active=badge_active), 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        info.addLayout(title_row)
+    else:
+        info.addWidget(text_label(title, theme.FONT_ROW_TITLE, bold=True))
     desc = text_label(description, theme.FONT_DETAIL, muted=True)
     desc.setWordWrap(True)
     info.addWidget(desc)
@@ -513,23 +654,11 @@ def _make_scroll_area() -> tuple[QScrollArea, QVBoxLayout]:
 
     body = QWidget()
     body.setObjectName("optionsContent")
-    layout = QVBoxLayout(body)
+    layout = _SettingsLayout(body)
     layout.setContentsMargins(0, 0, 8, 12)
     layout.setSpacing(theme.CONTENT_ROW_GAP)
     scroll.setWidget(body)
     return scroll, layout
-
-
-_DASHBOARD_THOUGHTS: tuple[str, ...] = (
-    '"Keep a water bucket for the fall, and keep trusted people close when life gets steep."',
-    '"Digging straight down is fast until the floor disappears; pack a torch and check your footing."',
-    '"A wooden pickaxe is enough to start—everything else is built one block at a time."',
-    '"Even the longest Nether highway starts with a single obsidian frame."',
-    '"Back up your world before testing that one extra mod."',
-    '"Sleep when phantoms circle, or carry a spare bed for the road."',
-    '"Redstone looks like magic only until you trace where the signal goes."',
-    '"Leave breadcrumbs of torches on the right wall so the way home is always on the left."',
-)
 
 
 class OptionsPage(QWidget):
@@ -562,8 +691,10 @@ class OptionsPage(QWidget):
         self._curseforge = curseforge
         self._curseforge_token: int | None = None
         self._cards: list[OptionCard] = []
+        self._account_cards: list[_AddAccountTile] = []
         self._switches: list[GlassSwitch] = []
         self._update_check_token: int | None = None
+        self._wisc_signouts: dict[str, int] = {}
         self._reveal = StaggeredReveal(self)
         if self._updater is not None:
             self._updater.state_changed.connect(self._on_updater_state_changed)
@@ -613,6 +744,7 @@ class OptionsPage(QWidget):
                 "options_java": self._build_java_page,
                 "options_game": self._build_game_page,
                 "options_accounts": self._build_accounts_page,
+                "options_add_account": self._build_add_account_page,
                 "options_launcher": self._build_launcher_page,
                 "options_about": self._build_about_page,
             }.get(key)
@@ -648,6 +780,7 @@ class OptionsPage(QWidget):
         key: str,
         title: str,
         on_reset: Callable[[], None] | None = None,
+        *, action: QWidget | None = None,
     ) -> QVBoxLayout:
         container = QWidget()
         outer = QVBoxLayout(container)
@@ -655,10 +788,12 @@ class OptionsPage(QWidget):
         outer.setSpacing(theme.PAGE_SPACING)
 
         header = PageHeader(title)
+        if action is not None:
+            header.add_action(action)
         if on_reset is not None:
-            reset_btn = GlassButton("Reset to defaults")
+            reset_btn = GlassButton("Reset to defaults", opacity=theme.HOME_CONTROL_OPACITY)
             reset_btn.setFixedHeight(theme.BUTTON_HEIGHT)
-            bind_button_icon(reset_btn, "rotate-ccw", size=theme.ICON_BTN)
+            bind_button_icon(reset_btn, "material-restart_alt", size=theme.ICON_BTN)
             reset_btn.clicked.connect(on_reset)
             header.add_action(reset_btn)
         outer.addWidget(header)
@@ -699,11 +834,7 @@ class OptionsPage(QWidget):
         dashboard_layout.addLayout(grid)
 
         self._current_thought = random.choice(_DASHBOARD_THOUGHTS)
-        quote = text_label(
-            self._current_thought,
-            theme.FONT_DETAIL,
-            muted=True,
-        )
+        quote = text_label(self._current_thought, theme.FONT_DETAIL, muted=True)
         quote_font = quote.font()
         quote_font.setItalic(True)
         quote.setFont(quote_font)
@@ -716,19 +847,27 @@ class OptionsPage(QWidget):
         centered.addStretch(1)
         centered.addWidget(dashboard, 8)
         centered.addStretch(1)
+
         content.addStretch(1)
         content.addLayout(centered)
         content.addStretch(1)
 
     # ── UI / Appearance ─────────────────────────────────────────────────────
     def _build_appearance_page(self) -> None:
-        content = self._build_subpage_shell("options_ui", "Appearance", self._reset_appearance)
+        content = self._build_subpage_shell(
+            "options_ui",
+            "Appearance",
+            self._reset_appearance,
+        )
 
-        _settings_section(content, "Theme and glass")
+        _settings_section(content, "Style and palette")
         self._theme_combo = LauncherComboBox(min_width=220, max_width=220)
+        self._theme_combo.setIconSize(QSize(42, 14))
         self._theme_combo.setAccessibleName("Minecraft palette")
         for name in get_theme_names():
-            self._theme_combo.addItem(name, name)
+            from PyQt6.QtGui import QIcon
+
+            self._theme_combo.addItem(QIcon(_palette_swatch_icon(name)), name, name)
         current_theme = load_theme_choice(get_theme_names())
         idx = self._theme_combo.findData(current_theme)
         if idx >= 0:
@@ -739,39 +878,77 @@ class OptionsPage(QWidget):
                 "Minecraft palettes",
                 "Choose a Minecraft palette for accents, selections, and focus.",
                 control=self._theme_combo,
+                icon="material-palette",
+                badge="ACTIVE",
+                badge_active=True,
             )
         )
 
         self._appearance_combos = {}
+        self._appearance_sliders = {}
 
-        def add_preset(key: str, title: str, description: str, choices: tuple[str, ...]) -> None:
+        def add_slider(key: str, title: str, description: str, icon: str = "") -> None:
+            choices = GLASS_PRESETS[key]
+            control = QWidget()
+            control.setFixedWidth(260)
+            layout = QVBoxLayout(control)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(0)
+            label = text_label("", theme.FONT_DETAIL, bold=True)
+            label.setAlignment(Qt.AlignmentFlag.AlignRight)
+            label.setContentsMargins(0, 0, theme.SLIDER_INSET - theme.SLIDER_TRACK_HEIGHT // 2, 0)
+            slider = ModernSlider(maximum=len(choices) - 1, snap_step=1)
+            slider.setAccessibleName(title)
+            current = str(self._settings.get(key, DEFAULT_SETTINGS[key]))
+            slider.setValue(choices.index(current) if current in choices else choices.index(DEFAULT_SETTINGS[key]))
+
+            def show_value(value: int) -> None:
+                label.setText(choices[value])
+                slider.setAccessibleDescription(choices[value])
+                slider.setToolTip(choices[value])
+
+            slider.valueChanged.connect(show_value)
+            show_value(slider.value())
+            slider.valueCommitted.connect(lambda value: self._persist(key, choices[value]))
+            layout.addWidget(label)
+            layout.addWidget(slider)
+            self._appearance_sliders[key] = slider
+            content.addWidget(_setting_row(title, description, control=control, icon=icon))
+
+        def add_preset(key: str, title: str, description: str, choices: tuple[str, ...], icon: str = "") -> None:
             combo = LauncherComboBox(min_width=220, max_width=220)
             combo.setAccessibleName(title)
             combo.addItems(choices)
             combo.setCurrentText(str(self._settings.get(key, DEFAULT_SETTINGS[key])))
             combo.currentTextChanged.connect(lambda value, name=key: self._persist(name, value))
             self._appearance_combos[key] = combo
-            content.addWidget(_setting_row(title, description, control=combo))
+            content.addWidget(_setting_row(title, description, control=combo, icon=icon))
 
-        for key, title, description in (
-            ("glass_opacity", "Glass opacity", "Choose how much artwork shows through the glass."),
-            ("artwork_blur", "Artwork blur", "Adjust the softness of the shared backdrop."),
-            ("glass_corners", "Glass corners", "Choose how rounded the glass surfaces are."),
-            ("glass_border", "Glass borders", "Choose the border thickness on glass surfaces and controls."),
+        _settings_section(content, "Glass and artwork")
+        for key, title, description, icon in (
+            ("glass_opacity", "Glass opacity",
+             "Adjust glass darkness from Clearer to Darker.", "material-opacity"),
+            ("artwork_blur", "Artwork blur", "Adjust the softness of the shared backdrop.", "material-blur_on"),
+            ("glass_corners", "Glass corners", "Choose how rounded the glass surfaces are.", "material-rounded_corner"),
+            ("glass_border", "Glass borders", "Choose the border thickness on glass surfaces and controls.", "material-border_style"),
         ):
-            add_preset(key, title, description, GLASS_PRESETS[key])
+            if key in ("glass_opacity", "artwork_blur"):
+                add_slider(key, title, description, icon=icon)
+            else:
+                add_preset(key, title, description, GLASS_PRESETS[key], icon=icon)
 
         _settings_section(content, "Motion and effects")
         add_preset("scroll_distance", "Scroll distance", "Choose how far each mouse-wheel step scrolls.",
-                   tuple(SCROLL_DISTANCE_STEPS))
+                   tuple(SCROLL_DISTANCE_STEPS), icon="material-mouse")
         self._appearance_switches = {}
-        for key, title, description in (
-            ("reduce_motion", "Reduce motion", "Show pages and results without the large reveal animations."),
-            ("live_review_glass", "Live blur on install reviews", "Soften the launcher content behind install review windows."),
+        for key, title, description, icon in (
+            ("reduce_motion", "Reduce motion", "Show pages and results without the large reveal animations.", "material-motion_photos_off"),
+            ("live_review_glass", "Live blur on install reviews", "Soften the launcher content behind install review windows.", "material-blur_on"),
             (
                 "legacy_progress_bar",
                 "Legacy progress bar",
                 "Show the classic bottom progress bar instead of only the titlebar progress viewer.",
+                "material-pageview",
             ),
         ):
             switch = GlassSwitch("", bool(self._settings.get(key, DEFAULT_SETTINGS[key])), self._colors["btn_primary"])
@@ -779,23 +956,8 @@ class OptionsPage(QWidget):
             switch.toggled.connect(lambda value, name=key: self._persist(name, value))
             self._switches.append(switch)
             self._appearance_switches[key] = switch
-            content.addWidget(_setting_row(title, description, control=switch))
+            content.addWidget(_setting_row(title, description, control=switch, icon=icon))
 
-        self._orbs_switch = GlassSwitch(
-            "",
-            bool(self._settings.get("enable_orbs", True)),
-            self._colors["btn_primary"],
-        )
-        self._orbs_switch.setAccessibleName("Background orbs")
-        self._orbs_switch.toggled.connect(lambda v: self._persist("enable_orbs", v))
-        self._switches.append(self._orbs_switch)
-        content.addWidget(
-            _setting_row(
-                "Background orbs",
-                "Display subtle animated gradient orbs in the background of screens.",
-                control=self._orbs_switch,
-            )
-        )
         content.addStretch(1)
 
     def _on_theme_selected(self) -> None:
@@ -807,16 +969,21 @@ class OptionsPage(QWidget):
 
     def _reset_appearance(self) -> None:
         def refresh() -> None:
+            for key, slider in self._appearance_sliders.items():
+                slider.setValue(GLASS_PRESETS[key].index(self._settings[key]))
             for key, combo in self._appearance_combos.items():
                 blocked = combo.blockSignals(True)
                 combo.setCurrentText(str(self._settings[key]))
                 combo.blockSignals(blocked)
-            for key, switch in {"enable_orbs": self._orbs_switch, **self._appearance_switches}.items():
+            for key, switch in self._appearance_switches.items():
                 blocked = switch.blockSignals(True)
                 switch.setChecked(bool(self._settings[key]))
                 switch.blockSignals(blocked)
 
-        self._reset_fields(("enable_orbs", *self._appearance_combos, *self._appearance_switches), refresh)
+        self._reset_fields(
+            (*self._appearance_combos, *self._appearance_sliders, *self._appearance_switches),
+            refresh,
+        )
         save_theme_choice(DEFAULT_THEME)
         idx = self._theme_combo.findData(DEFAULT_THEME)
         if idx >= 0:
@@ -849,7 +1016,8 @@ class OptionsPage(QWidget):
         ram_layout = QHBoxLayout(ram_row)
         ram_layout.setContentsMargins(0, 0, 0, 0)
         ram_layout.setSpacing(12)
-        self._ram_slider = QSlider(Qt.Orientation.Horizontal)
+        self._ram_slider = ModernSlider()
+        self._ram_slider.setAccessibleName("Allocated memory (RAM)")
         self._ram_slider.setMinimum(256)
         self._ram_slider.setMaximum(self._max_ram)
         self._ram_slider.setSingleStep(256)
@@ -858,6 +1026,7 @@ class OptionsPage(QWidget):
         self._ram_input = GlassLineEdit()
         self._ram_input.setFixedWidth(96)
         self._ram_slider.valueChanged.connect(self._on_ram_slider_changed)
+        self._ram_slider.valueCommitted.connect(lambda value: self._persist("ram_mb", value))
         self._ram_input.editingFinished.connect(self._on_ram_input_committed)
         ram_layout.addWidget(self._ram_slider)
         ram_layout.addWidget(self._ram_input)
@@ -867,6 +1036,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Allocated Memory (RAM)",
                 f"Allocate between 256 MB and {self._max_ram:,} MB of detected system memory.",
+                icon="material-memory",
                 control=ram_row,
             )
         )
@@ -882,11 +1052,11 @@ class OptionsPage(QWidget):
         self._java_input.textChanged.connect(lambda text: self._persist("java_path", text.strip()))
         self._detect_java_btn = GlassButton("Auto-Detect")
         self._detect_java_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(self._detect_java_btn, "search", size=theme.ICON_BTN)
+        bind_button_icon(self._detect_java_btn, "material-search", size=theme.ICON_BTN)
         self._detect_java_btn.clicked.connect(self._auto_detect_java)
         browse_btn = GlassButton("Browse")
         browse_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(browse_btn, "folder", size=theme.ICON_BTN)
+        bind_button_icon(browse_btn, "material-folder", size=theme.ICON_BTN)
         browse_btn.clicked.connect(self._browse_java)
         java_layout.addWidget(self._java_input, 1)
         java_layout.addWidget(self._detect_java_btn)
@@ -897,6 +1067,7 @@ class OptionsPage(QWidget):
                 "Java Executable",
                 "Leave empty to use Automatic Java, which installs the runtime each version needs. "
                 "Select or detect an installation only to override it.",
+                icon="material-terminal",
                 control=java_row,
             )
         )
@@ -907,11 +1078,11 @@ class OptionsPage(QWidget):
         runtime_layout.setSpacing(8)
         self._java_runtime_download_btn = GlassButton("Download Java", accented=True)
         self._java_runtime_download_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(self._java_runtime_download_btn, "download", size=theme.ICON_BTN)
+        bind_button_icon(self._java_runtime_download_btn, "material-download", size=theme.ICON_BTN)
         self._java_runtime_download_btn.clicked.connect(self._download_java_runtime)
         self._java_use_auto_btn = GlassButton("Use Automatic")
         self._java_use_auto_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(self._java_use_auto_btn, "sparkles", size=theme.ICON_BTN)
+        bind_button_icon(self._java_use_auto_btn, "material-auto_mode", size=theme.ICON_BTN)
         self._java_use_auto_btn.clicked.connect(lambda: self._java_input.setText(""))
         runtime_layout.addWidget(self._java_runtime_download_btn)
         runtime_layout.addWidget(self._java_use_auto_btn)
@@ -926,6 +1097,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Java Runtime",
                 "Version-matched Java managed by the launcher. It downloads before the first launch that needs it.",
+                icon="material-coffee",
                 control=runtime_controls,
                 extra=self._java_runtime_status,
             )
@@ -946,6 +1118,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Game Optimization Preset",
                 "Auto-probe your Java runtime for Generational ZGC or tuned G1GC for smoother frame times.",
+                icon="material-speed",
                 control=self._jvm_preset_combo,
             )
         )
@@ -968,6 +1141,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Process Priority",
                 "Prioritize Minecraft CPU threads and disable Windows Efficiency Mode throttling.",
+                icon="material-low_priority",
                 control=self._priority_combo,
             )
         )
@@ -983,6 +1157,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Graphics Preference",
                 "Register Java for High-Performance GPU on Windows hybrid-graphics laptops.",
+                icon="material-developer_board",
                 control=self._gpu_switch,
             )
         )
@@ -998,6 +1173,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Java Compatibility Override",
                 "Allow a manually selected newer Java (e.g. Java 21/25 or GraalVM) for older Minecraft versions.",
+                icon="material-rule_settings",
                 control=self._newer_java_switch,
             )
         )
@@ -1010,6 +1186,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Global JVM Arguments",
                 "Extra JVM flags applied to all profiles before per-profile arguments.",
+                icon="material-code",
                 control=self._jvm_args_input,
             )
         )
@@ -1051,8 +1228,7 @@ class OptionsPage(QWidget):
 
         found = detect_java_installations(_minecraft_dir())
         if not found:
-            from PyQt6.QtWidgets import QMessageBox
-            QMessageBox.information(self, "Auto-Detect Java", "No Java installations were found automatically.")
+            MessageDialog.information(self, "Auto-Detect Java", "No Java installations were found automatically.")
             return
         if len(found) == 1:
             self._java_input.setText(found[0])
@@ -1064,9 +1240,7 @@ class OptionsPage(QWidget):
         menu.exec(self._detect_java_btn.mapToGlobal(self._detect_java_btn.rect().bottomLeft()))
 
     def _on_ram_slider_changed(self, value: int) -> None:
-        snapped = max(256, min(self._max_ram, round(value / 128) * 128))
-        self._ram_input.setText(str(snapped))
-        self._persist("ram_mb", snapped)
+        self._ram_input.setText(str(value))
 
     def _on_ram_input_committed(self) -> None:
         try:
@@ -1235,6 +1409,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Default Window Resolution",
                 "The window resolution applied when Minecraft starts up.",
+                icon="material-aspect_ratio",
                 control=res_row,
             )
         )
@@ -1250,6 +1425,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Fullscreen",
                 "Launch Minecraft directly in fullscreen mode.",
+                icon="material-fullscreen",
                 control=self._fullscreen_switch,
             )
         )
@@ -1265,6 +1441,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Custom Skins",
                 "Show Ely.by skins or your offline account's local skin and cape in-game.",
+                icon="material-checkroom",
                 control=self._skins_switch,
             )
         )
@@ -1280,6 +1457,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "3D Skin Idle Animations",
                 "Add breathing, weight shifts, idle glances, and cape movement in the 3D view.",
+                icon="material-animation",
                 control=self._skin_anim_switch,
             )
         )
@@ -1295,6 +1473,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "3D Skin Cursor Tracking",
                 "Gently turn the character’s head toward the pointer in the 3D view.",
+                icon="material-ads_click",
                 control=self._skin_cursor_switch,
             )
         )
@@ -1302,12 +1481,13 @@ class OptionsPage(QWidget):
         self._prune_status = text_label("", theme.FONT_DETAIL, muted=True)
         self._prune_btn = GlassButton("Prune Cache")
         self._prune_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(self._prune_btn, "trash", size=theme.ICON_BTN)
+        bind_button_icon(self._prune_btn, "material-delete", size=theme.ICON_BTN)
         self._prune_btn.clicked.connect(self._prune_skin_cache)
         content.addWidget(
             _setting_row(
                 "Skin Cache",
                 "Remove old or excess cached Ely.by skin textures from disk.",
+                icon="material-cached",
                 control=self._prune_btn,
                 extra=self._prune_status,
             )
@@ -1356,37 +1536,44 @@ class OptionsPage(QWidget):
 
     # ── Accounts ────────────────────────────────────────────────────────────
     def _build_accounts_page(self) -> None:
-        content = self._build_subpage_shell("options_accounts", "Accounts")
-
-        btn_bar = QWidget()
-        btn_row = QHBoxLayout(btn_bar)
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(8)
-        ely_btn = GlassButton("Add Ely.by Account", accented=True)
-        ely_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(ely_btn, "user-plus", size=theme.ICON_BTN)
-        ely_btn.clicked.connect(self._add_ely_account)
-        btn_row.addWidget(ely_btn)
-        add_btn = GlassButton("Add Offline Account")
-        add_btn.setFixedHeight(theme.SEGMENT_HEIGHT)
-        bind_button_icon(add_btn, "user-plus", size=theme.ICON_BTN)
-        add_btn.clicked.connect(self._add_offline_account)
-        btn_row.addWidget(add_btn)
-
-        content.addWidget(
-            _setting_row(
-                "Player Accounts",
-                "Sign in with Ely.by or manage offline accounts.",
-                control=btn_bar,
-            )
-        )
-
-        self._accounts_box = QVBoxLayout()
-        self._accounts_box.setSpacing(10)
-        content.addLayout(self._accounts_box)
+        add_button = GlassButton("Add account", accented=True)
+        add_button.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
+        bind_button_icon(add_button, "material-add", size=theme.ICON_BTN)
+        add_button.clicked.connect(lambda: self.show_subpage("options_add_account"))
+        content = self._build_subpage_shell("options_accounts", "Accounts", action=add_button)
+        self._account_status = text_label("", theme.FONT_DETAIL)
+        self._account_status.setWordWrap(True)
+        self._account_status.hide()
+        content.addWidget(self._account_status)
+        self._accounts_panel = GlassPanel(radius=theme.RADIUS_CARD)
+        self._accounts_box = QVBoxLayout(self._accounts_panel)
+        self._accounts_box.setContentsMargins(0, 0, 0, 0)
+        self._accounts_box.setSpacing(0)
+        content.addWidget(self._accounts_panel)
         content.addStretch(1)
 
+    def _build_add_account_page(self) -> None:
+        content = self._build_subpage_shell("options_add_account", "Add account")
+        welcome = AccountWelcome()
+        for kind, title, subtitle, action, badge in (
+            ("wisc", "Wisc", "Sign in or create an account", lambda: self._open_wisc_login(), "Recommended"),
+            ("ely", "Ely.by", "Sign in with your username or email", self._add_ely_account, None),
+            ("offline", "Play offline", "Choose a local player name", self._add_offline_account, None),
+        ):
+            tile = _AddAccountTile(kind, title, subtitle, self._colors["btn_primary"], badge=badge)
+            tile.clicked.connect(lambda checked=False, run=action: run())
+            self._account_cards.append(tile)
+            welcome.add_provider(tile)
+        content.addWidget(welcome, 1)
+
+    def go_back(self) -> None:
+        """Return from provider selection to the saved accounts, then Settings."""
+        adding = self.stack.currentWidget() is self._subpages.get("options_add_account")
+        self.show_subpage("options_accounts" if adding else "options")
+
     def _refresh_accounts_list(self) -> None:
+        from wisc.ui.window import _account_face_pixmap, _resolve_account_skin_path
+
         while self._accounts_box.count():
             item = self._accounts_box.takeAt(0)
             widget = item.widget()
@@ -1395,55 +1582,114 @@ class OptionsPage(QWidget):
 
         accounts_data = load_accounts()
         accounts = accounts_data.get("accounts", []) if isinstance(accounts_data, dict) else []
-        active = get_active_account()
-        active_id = active.get("id")
+        active_id = get_active_account().get("id")
+        self._accounts_panel.setVisible(bool(accounts))
+        center = Qt.AlignmentFlag.AlignVCenter
         for account in accounts:
             acc_id = str(account.get("id", ""))
             username = str(account.get("username", "Player"))
             is_ely = account.get("type") == "ely"
-            acc_type = "Ely.by" if is_ely else "Offline"
+            is_wisc = account.get("type") == "wisc"
+            acc_type = "Ely.by" if is_ely else ("Wisc" if is_wisc else "Offline")
+            needs_sign_in = (is_wisc or is_ely) and get_account_storage_status(account) in ("missing", "unknown")
             is_active = acc_id == active_id
+            removing = acc_id in self._wisc_signouts
+
+            row = QWidget()
+            outer = QVBoxLayout(row)
+            outer.setContentsMargins(20, 0, 20, 0)
+            outer.setSpacing(0)
+            if self._accounts_box.count():
+                outer.addWidget(HorizontalDivider())
+            layout = QHBoxLayout()
+            layout.setContentsMargins(0, 16, 0, 16)
+            layout.setSpacing(16)
+            outer.addLayout(layout)
+            kind = "ely" if is_ely else ("wisc" if is_wisc else "offline")
+            avatar = QLabel()
+            avatar.setPixmap(_account_face_pixmap(_resolve_account_skin_path(account), 48))
+            layout.addWidget(avatar, 0, center)
+
+            info = QVBoxLayout()
+            info.setSpacing(4)
+            player_name = ElidedLabel(username)
+            player_name.setFont(ui_font(theme.FONT_SUBHEADING, bold=True))
+            info.addWidget(player_name)
+            provider = QHBoxLayout()
+            provider.setSpacing(6)
+            provider.addWidget(ProviderBadge(kind, 16))
+            provider.addWidget(text_label(f"{acc_type} account", theme.FONT_BODY, muted=True))
+            provider.addStretch()
+            info.addLayout(provider)
+            layout.addLayout(info, 1)
+            if needs_sign_in and not removing:
+                provider.insertWidget(2, text_label("\u00b7  Sign-in required", theme.FONT_BODY, muted=True))
+            if removing:
+                layout.addWidget(text_label("Removing…", theme.FONT_BODY, muted=True))
+            elif is_active:
+                layout.addWidget(BadgePill("Active", active=True), 0, center)
 
             actions = QWidget()
-            row = QHBoxLayout(actions)
-            row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(8)
-            if is_active:
-                active_btn = GlassButton("Active", accented=True)
-                active_btn.setEnabled(False)
-                active_btn.setFixedHeight(theme.COMPACT_HEIGHT)
-                row.addWidget(active_btn)
-            else:
-                use_btn = GlassButton("Use")
-                use_btn.setFixedHeight(theme.COMPACT_HEIGHT)
-                use_btn.clicked.connect(lambda checked=False, aid=acc_id: self._select_account(aid))
-                row.addWidget(use_btn)
+            action_row = QHBoxLayout(actions)
+            action_row.setContentsMargins(0, 0, 0, 0)
+            action_row.setSpacing(8)
 
+            def add_action(text: str, handler: Callable[[], None], *,
+                           accented: bool = False) -> None:
+                button = GlassButton(text, accented=accented)
+                button.setFixedHeight(theme.COMPACT_HEIGHT)
+                button.clicked.connect(lambda checked=False: handler())
+                action_row.addWidget(button)
+
+            if not is_active:
+                add_action("Switch", lambda aid=acc_id: self._select_account(aid))
             if is_ely:
-                relogin_btn = GlassButton("Re-login")
-                relogin_btn.setFixedHeight(theme.COMPACT_HEIGHT)
                 hint = str(account.get("email") or username)
-                relogin_btn.clicked.connect(
-                    lambda checked=False, h=hint: self._relogin_ely_account(h)
-                )
-                row.addWidget(relogin_btn)
+                add_action("Sign in" if needs_sign_in else "Sign in again",
+                           lambda h=hint: self._relogin_ely_account(h), accented=needs_sign_in)
+            elif is_wisc:
+                if needs_sign_in:
+                    add_action("Sign in", lambda acc=account: self._open_wisc_login(acc), accented=True)
+                add_action("Manage", lambda acc=account: self._manage_wisc_account(acc))
             else:
-                rename_btn = GlassButton("Rename")
-                rename_btn.setFixedHeight(theme.COMPACT_HEIGHT)
-                rename_btn.clicked.connect(
-                    lambda checked=False, aid=acc_id, cur=username: self._rename_offline(aid, cur)
-                )
-                row.addWidget(rename_btn)
-
+                add_action("Rename", lambda aid=acc_id, cur=username: self._rename_offline(aid, cur))
             if len(accounts) > 1:
-                remove_btn = GlassButton("Remove")
-                remove_btn.setFixedHeight(theme.COMPACT_HEIGHT)
-                remove_btn.clicked.connect(lambda checked=False, aid=acc_id: self._delete_account(aid))
-                row.addWidget(remove_btn)
+                remove = GlassButton("")
+                remove.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
+                remove.setStyleSheet("padding: 0;")
+                bind_button_icon(remove, "material-delete", size=theme.ICON_BTN, role="muted")
+                remove.setAccessibleName("Remove")
+                remove.setToolTip("Remove from this PC")
+                remove.clicked.connect(lambda checked=False, aid=acc_id: self._delete_account(aid))
+                action_row.addWidget(remove)
 
-            self._accounts_box.addWidget(
-                _setting_row(username, f"{acc_type} account", control=actions)
-            )
+            actions.setEnabled(not removing)
+            layout.addWidget(actions, 0, center)
+            self._accounts_box.addWidget(row)
+
+    def _open_wisc_login(self, account: dict | None = None) -> None:
+        from wisc.ui.wisc_account import WiscLoginDialog
+
+        hint = str(account.get("email") or account.get("username") or "") if account else ""
+        user_id = str(account.get("user_id") or account["id"].removeprefix("wisc_")) if account else None
+        dialog = WiscLoginDialog(self.runner, login_hint=hint, expected_user_id=user_id, parent=self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._wisc_accounts_changed()
+            self.show_subpage("options_accounts")
+        dialog.deleteLater()
+
+    def _manage_wisc_account(self, account: dict) -> None:
+        from wisc.ui.wisc_account import WiscAccountManageDialog
+
+        dialog = WiscAccountManageDialog(self.runner, account, parent=self)
+        dialog.account_changed.connect(self._wisc_accounts_changed)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _wisc_accounts_changed(self) -> None:
+        self._account_status.hide()
+        self._refresh_accounts_list()
+        self.accounts_changed.emit()
 
     def _add_ely_account(self) -> None:
         dialog = _ElyLoginDialog(self.runner, parent=self)
@@ -1462,14 +1708,14 @@ class OptionsPage(QWidget):
                 },
                 set_as_active=True,
             )
-            self._refresh_accounts_list()
             self.accounts_changed.emit()
+            self.show_subpage("options_accounts")
 
     def _relogin_ely_account(self, login_hint: str) -> None:
         dialog = _ElyLoginDialog(
             self.runner,
             login_hint=login_hint,
-            title="Re-login with Ely.by",
+            title="Sign in to Ely.by",
             parent=self,
         )
         if dialog.exec() == QDialog.DialogCode.Accepted and dialog.auth_result:
@@ -1491,14 +1737,14 @@ class OptionsPage(QWidget):
             self.accounts_changed.emit()
 
     def _add_offline_account(self) -> None:
-        name, ok = _GlassInputDialog.get_text(self, "Add Offline Account", "Player username:")
+        name, ok = _GlassInputDialog.get_text(self, "Play offline", "Player name")
         if ok and name:
             add_or_update_account(
                 {"id": uuid.uuid4().hex, "type": "offline", "username": name},
                 set_as_active=True,
             )
-            self._refresh_accounts_list()
             self.accounts_changed.emit()
+            self.show_subpage("options_accounts")
 
     def _select_account(self, account_id: str) -> None:
         set_active_account(account_id)
@@ -1506,16 +1752,40 @@ class OptionsPage(QWidget):
         self.accounts_changed.emit()
 
     def _rename_offline(self, account_id: str, current: str) -> None:
-        name, ok = _GlassInputDialog.get_text(self, "Rename Offline Account", "New username:", text=current)
+        name, ok = _GlassInputDialog.get_text(self, "Rename player", "New player name", text=current)
         if ok and name:
             update_offline_username(account_id, name)
             self._refresh_accounts_list()
             self.accounts_changed.emit()
 
     def _delete_account(self, account_id: str) -> None:
-        remove_account(account_id)
+        if account_id in self._wisc_signouts:
+            return
+        if get_wisc_account(account_id) is None:
+            remove_account(account_id)
+            self._refresh_accounts_list()
+            self.accounts_changed.emit()
+            return
+
+        from wisc.services import wisc_auth
+
+        def on_done(removed: bool) -> None:
+            self._wisc_signouts.pop(account_id, None)
+            if removed:
+                self._wisc_accounts_changed()
+            else:
+                self._refresh_accounts_list()
+                self._account_status.setText("Could not remove the Wisc account from this PC.")
+                self._account_status.show()
+
+        self._account_status.hide()
+        self._wisc_signouts[account_id] = self.runner.submit(
+            lambda: wisc_auth.sign_out_wisc_account(account_id),
+            on_done,
+            lambda _error: on_done(False),
+            foreground=True,
+        )
         self._refresh_accounts_list()
-        self.accounts_changed.emit()
 
     # ── Launcher ────────────────────────────────────────────────────────────
     def _build_launcher_page(self) -> None:
@@ -1550,6 +1820,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Action on Launch",
                 "Choose what Wisc does when Minecraft starts.",
+                icon="material-rocket_launch",
                 control=self._launch_combo,
             )
         )
@@ -1565,6 +1836,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Log Capture",
                 "Capture standard output to log files for crash inspection.",
+                icon="material-description",
                 control=self._logs_switch,
             )
         )
@@ -1581,6 +1853,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Discord Presence",
                 "Show your launcher and Minecraft activity in Discord.",
+                icon="material-share",
                 control=self._discord_switch,
             )
         )
@@ -1596,6 +1869,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Discord Skin Portrait",
                 "Display your active player's skin head beside the Wisc icon.",
+                icon="material-account_box",
                 control=self._discord_skin_switch,
             )
         )
@@ -1611,6 +1885,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Discord Game Details",
                 "Include Minecraft version, mod loader, and mod count in Discord.",
+                icon="material-info",
                 control=self._discord_details_switch,
             )
         )
@@ -1626,6 +1901,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Discord Profile Button",
                 "Show a Get Wisc Launcher button on your Discord activity.",
+                icon="material-link",
                 control=self._discord_buttons_switch,
             )
         )
@@ -1706,6 +1982,7 @@ class OptionsPage(QWidget):
         return _setting_row(
             "CurseForge API key",
             "A personal key takes priority over the key included in official builds. Wisc uses the system credential vault when available.",
+            icon="material-key",
             extra=extra,
         )
 
@@ -1770,6 +2047,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 f"Wisc Launcher ({launcher_updates.version_label()})",
                 "A clean, fast Minecraft launcher with themed glass surfaces and mod management.",
+                icon="material-system_update",
                 control=update_btns,
                 extra=self._update_status_label,
             )
@@ -1786,6 +2064,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Automatic Update Checks",
                 "Check for new Wisc releases in the background.",
+                icon="material-update",
                 control=self._auto_check_switch,
             )
         )
@@ -1801,6 +2080,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Automatic Downloads",
                 "Download available updates automatically in the background.",
+                icon="material-download",
                 control=self._auto_dl_switch,
             )
         )
@@ -1823,6 +2103,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Community & Links",
                 "Source code, community support, and project links.",
+                icon="material-groups",
                 control=links_widget,
             )
         )
@@ -1835,6 +2116,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Game Directory",
                 str(mc_dir),
+                icon="material-folder",
                 control=open_mc,
             )
         )
@@ -1846,6 +2128,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Diagnostics",
                 "Copy the launcher version, system, and Java details for a bug report.",
+                icon="material-bug_report",
                 control=self._diagnostics_btn,
             )
         )
@@ -1857,6 +2140,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Launcher Data",
                 str(DATA_DIR),
+                icon="material-storage",
                 control=open_data,
             )
         )
@@ -1868,6 +2152,7 @@ class OptionsPage(QWidget):
             _setting_row(
                 "Reset Settings",
                 "Restore all launcher settings and preferences to their default values.",
+                icon="material-restart_alt",
                 control=reset_all_btn,
             )
         )
@@ -1958,15 +2243,11 @@ class OptionsPage(QWidget):
         self._fallback_updater.show_release_notes()
 
     def _reset_all_settings(self) -> None:
-        from PyQt6.QtWidgets import QMessageBox
-        reply = QMessageBox.question(
-            self,
-            "Reset All Settings",
-            "Restore all launcher settings to their defaults? Accounts and profiles will be kept.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if reply != QMessageBox.StandardButton.Yes:
+        if not MessageDialog.confirm(
+            self, "Reset settings",
+            "Restore all settings to their defaults? Accounts and profiles will be kept.",
+            action="Reset",
+        ):
             return
         self._settings = DEFAULT_SETTINGS.copy()
         save_settings(self._settings)
@@ -2012,11 +2293,18 @@ class OptionsPage(QWidget):
         accent = colors["btn_primary"]
         for card in self._cards:
             card.apply_theme(colors)
+        for tile in self._account_cards:
+            tile.set_accent(accent)
         for switch in self._switches:
             switch.set_accent(accent)
+        if hasattr(self, "_accounts_box"):
+            self._refresh_accounts_list()
         self.update()
 
     def shutdown(self) -> None:
+        for token in self._wisc_signouts.values():
+            self.runner.cancel(token)
+        self._wisc_signouts.clear()
         if self._update_check_token is not None:
             self.runner.cancel(self._update_check_token)
             self._update_check_token = None

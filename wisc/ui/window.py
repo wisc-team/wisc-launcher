@@ -101,6 +101,7 @@ class _NavTabButton(QPushButton):
         super().__init__(parent)
         self._page = page
         self._accent = theme.DEFAULT_ACCENT
+        self._accent_text = theme.SURFACE
         self._hover_progress = 0.0
         self._active_progress = 0.0
         self._badge = False
@@ -132,9 +133,12 @@ class _NavTabButton(QPushButton):
         self._active_progress = float(value)
         self.update()
 
-    def set_accent(self, accent: str) -> None:
-        if self._accent != accent:
+    def set_accent(self, accent: str, accent_text: str | None = None) -> None:
+        changed = self._accent != accent or (accent_text is not None and self._accent_text != accent_text)
+        if changed:
             self._accent = accent
+            if accent_text is not None:
+                self._accent_text = accent_text
             self._pixmaps.clear()
             self.update()
 
@@ -188,16 +192,23 @@ class _NavTabButton(QPushButton):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         focus_active = self.hasFocus() and bool(self.property("keyboardFocus"))
-        if self._hover_progress > 0.005 or focus_active:
+        if (self._hover_progress > 0.005 or focus_active) and self._active_progress < 0.995:
             alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
+            pill_size = 44.0
+            pill_rect = QRectF(
+                (self.width() - pill_size) / 2.0,
+                (self.height() - pill_size) / 2.0,
+                pill_size,
+                pill_size,
+            )
             btn_radius = theme.scaled_radius(theme.RADIUS_BUTTON)
-            painter.drawRoundedRect(QRectF(self.rect()), btn_radius, btn_radius)
+            painter.drawRoundedRect(pill_rect, btn_radius, btn_radius)
 
         dpr = self.devicePixelRatioF()
         muted_px = self._pixmap_for(MUTED, dpr)
-        accent_px = self._pixmap_for(self._accent, dpr)
+        accent_px = self._pixmap_for(self._accent_text, dpr)
         size = self.iconSize()
         target_rect = QRectF(
             (self.width() - size.width()) / 2.0,
@@ -270,8 +281,15 @@ class _SideRailBackButton(QPushButton):
             alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
+            pill_size = 44.0
+            pill_rect = QRectF(
+                (self.width() - pill_size) / 2.0,
+                (self.height() - pill_size) / 2.0,
+                pill_size,
+                pill_size,
+            )
             btn_radius = theme.scaled_radius(theme.RADIUS_BUTTON)
-            painter.drawRoundedRect(QRectF(self.rect()), btn_radius, btn_radius)
+            painter.drawRoundedRect(pill_rect, btn_radius, btn_radius)
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
@@ -292,6 +310,7 @@ class ChromeJoin(QWidget):
 
     def __init__(self, parent: QWidget, appearance: theme.GlassAppearance):
         super().__init__(parent)
+        self.setProperty("chromeSurface", True)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.apply_appearance(appearance)
 
@@ -373,9 +392,11 @@ class SideRail(GlassPanel):
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent, radius=theme.RADIUS_SQUARE, border=False)
+        self.setProperty("chromeSurface", True)
         self.setFixedWidth(SIDE_RAIL_WIDTH)
 
         self._accent = theme.DEFAULT_ACCENT
+        self._accent_text = theme.SURFACE
         self._page = "home"
         self._icon_colors: dict[str, str] = {}
         self._active_button: _NavTabButton | None = None
@@ -474,8 +495,9 @@ class SideRail(GlassPanel):
 
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._accent = colors["btn_primary"]
+        self._accent_text = colors.get("btn_primary_text", theme.SURFACE)
         for btn in self.buttons.values():
-            btn.set_accent(self._accent)
+            btn.set_accent(self._accent, self._accent_text)
         self.set_current_page(self._page, animate=False)
 
     def _request_navigation(self, page: str) -> None:
@@ -488,12 +510,13 @@ class SideRail(GlassPanel):
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
             pill = QColor(self._accent)
-            pill.setAlpha(46)
             painter.setBrush(pill)
-            pill_x = (self.width() - SIDE_RAIL_BTN_W) / 2.0
+            pill_size = 44.0
+            pill_x = (self.width() - pill_size) / 2.0
+            pill_y = self._pill_y + (self._pill_height - pill_size) / 2.0
             pill_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
             painter.drawRoundedRect(
-                QRectF(pill_x, self._pill_y, SIDE_RAIL_BTN_W, self._pill_height),
+                QRectF(pill_x, pill_y, pill_size, pill_size),
                 pill_radius,
                 pill_radius,
             )
@@ -519,6 +542,7 @@ def _resolve_account_skin_path(account: dict) -> Path | None:
         from wisc.services.skins import (
             get_default_skin,
             get_skins_dir,
+            get_wisc_skin_path,
             load_active_skin_choice,
             load_offline_cosmetics,
         )
@@ -531,6 +555,8 @@ def _resolve_account_skin_path(account: dict) -> Path | None:
             ms_cache = get_skins_dir() / f"ms_{username}.png"
             if ms_cache.is_file():
                 return ms_cache
+        elif acc_type == "wisc":
+            return get_wisc_skin_path(account)
         elif acc_type == "offline":
             if account_id:
                 cosmetics = load_offline_cosmetics(account_id)
@@ -576,7 +602,7 @@ def _account_face_pixmap(skin_path: Path | str | None, size: int = 18) -> QPixma
 
 
 def _account_type_label(acc_type: str) -> str:
-    return {"microsoft": "Microsoft", "ely": "Ely.by", "offline": "Offline"}.get(acc_type, "Account")
+    return {"microsoft": "Microsoft", "ely": "Ely.by", "wisc": "Wisc Account", "offline": "Offline"}.get(acc_type, "Account")
 
 
 class _AccountRowButton(QAbstractButton):
@@ -939,6 +965,7 @@ class TitleBar(GlassPanel):
 
     def __init__(self, window: QMainWindow):
         super().__init__(radius=theme.RADIUS_SQUARE, border=False)
+        self.setProperty("chromeSurface", True)
         self._window = window
         self.setFixedHeight(TITLE_BAR_HEIGHT)
         row = QHBoxLayout(self)

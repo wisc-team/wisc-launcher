@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import math
 import random
 
-from wisc.services.skins import SkinPose, rotate_skin_point
+from wisc.services.skins import CAPE_BAND_HEIGHT, CAPE_JOINTS, SkinPose, rotate_skin_point
 
 
 @dataclass
@@ -42,6 +42,7 @@ class SkinAnimator:
         self._arm_swing = _Spring()
         self._cape_swing = _Spring()
         self._cape_lift = _Spring()
+        self._cape_flutter = _Spring()
         self._glance = (0.0, 0.0)
         self._glance_time = 1.8
 
@@ -57,6 +58,21 @@ class SkinAnimator:
                 self._glance_time = self._rng.uniform(0.65, 1.15)
         return self._glance
 
+    def _flex_cape(self, pose: SkinPose, flutter: float) -> None:
+        x, y, z, pitch, yaw, roll = pose["cape"]
+        rotation = (math.radians(pitch), math.radians(yaw), math.radians(roll))
+        phase = self._time * math.tau * 1.55
+        joints = CAPE_JOINTS[1:]
+        # The wave travels downwards and grows toward the loose hem.
+        for band, joint in enumerate(joints):
+            drop = (band + 0.5) / len(joints)
+            bend = math.radians(flutter * drop * math.sin(phase - 5.0 * drop))
+            dx, dy, dz = rotate_skin_point(
+                0.0, -CAPE_BAND_HEIGHT * math.cos(bend), -CAPE_BAND_HEIGHT * math.sin(bend), *rotation,
+            )
+            x, y, z = x + dx, y + dy, z + dz
+            pose[joint] = (x, y, z, pitch, yaw, roll)
+
     def step(
         self,
         dt: float,
@@ -64,10 +80,11 @@ class SkinAnimator:
         *,
         idle: bool = True,
         spin_vel: float = 0.0,
+        tilt_vel: float = 0.0,
         gaze: tuple[float, float] | None = None,
         dragging: bool = False,
     ) -> SkinPose:
-        dt = min(0.05, max(0.0, dt))
+        dt = min(0.1, max(0.0, dt))
         self._time += dt
         idle_weight = self._idle_weight.step(float(idle), dt, 10.0)
         breath = math.sin(self._time * math.tau / 4.5) * idle_weight
@@ -80,10 +97,8 @@ class SkinAnimator:
         head_yaw = self._head_yaw.step(gaze_yaw, dt, 13.0)
         head_pitch = self._head_pitch.step(gaze_pitch, dt, 13.0)
 
-        turn = max(-1.0, min(1.0, spin_vel / 260.0)) if idle else 0.0
-        arm_swing = self._arm_swing.step(turn * 8.0, dt, 11.0)
-        cape_swing = self._cape_swing.step(turn * 12.0, dt, 7.0)
-        cape_lift = self._cape_lift.step(abs(turn) * 14.0, dt, 7.0)
+        turn = max(-1.0, min(1.0, spin_vel / 260.0))
+        arm_swing = self._arm_swing.step(turn * 8.0 if idle else 0.0, dt, 11.0)
         outward = (0.9 + breath * 0.55 + abs(arm_swing) * 0.24) * idle_weight
 
         offsets = {
@@ -91,8 +106,14 @@ class SkinAnimator:
                      -chest[2] * 0.8 - head_yaw * 0.09),
             "right_arm": (breath * 1.35 + arm_swing, 0.0, -outward),
             "left_arm": (breath * 1.15 - arm_swing, 0.0, outward),
-            "cape": (breath * 1.5 + cape_lift, 0.0, cape_swing),
         }
+        flutter = 0.0
+        if "cape" in rest:
+            cape_speed = min(1.0, math.hypot(turn, tilt_vel / 120.0))
+            cape_swing = self._cape_swing.step(turn * 12.0, dt, 9.0)
+            cape_lift = self._cape_lift.step(cape_speed * 21.0, dt, 10.0)
+            flutter = self._cape_flutter.step(cape_speed * 38.0, dt, 9.0)
+            offsets["cape"] = (breath * 1.5 + cape_lift, 0.0, cape_swing)
         hx, hy, hz, rx, ry, rz = rest["torso"]
         torso_angles = (rx + chest[0], ry + chest[1], rz + chest[2])
         chest_rad = tuple(math.radians(angle) for angle in chest)
@@ -104,4 +125,6 @@ class SkinAnimator:
             # The neck, shoulders and cape move with the chest about the hip joint.
             x, y, z = rotate_skin_point(x - hx, y - hy, z - hz, *chest_rad)
             pose[name] = (hx + x, hy + y, hz + z, rx + chest[0] + drx, ry + chest[1] + dry, rz + chest[2] + drz)
+        if flutter >= 0.35:
+            self._flex_cape(pose, flutter)
         return pose
