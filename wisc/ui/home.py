@@ -5,9 +5,9 @@ from math import ceil
 from pathlib import Path
 from typing import Sequence
 
-from PyQt6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient,
+    QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap,
 )
 from PyQt6.QtWidgets import (
     QApplication, QComboBox, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QLineEdit,
@@ -57,6 +57,11 @@ class _ActionPillOverlay(QWidget):
             x = float(button.x())
             if x > 0:
                 painter.drawLine(QPointF(x, inset + 4.0), QPointF(x, float(self.height()) - inset - 4.0))
+        if self._pill._row.count() > 1:
+            second = self._pill._row.itemAt(1).widget()
+            if second is not None:
+                first_x = float(second.x())
+                painter.setClipRect(QRectF(first_x, 0.0, float(self.width()) - first_x, float(self.height())))
         paint_glass_border(painter, QRectF(self.rect()), theme.scaled_radius(10.0))
 
 
@@ -162,7 +167,6 @@ class HomePage(QWidget):
 
         self.details = ElidedLabel()
         self.details.setFont(ui_font(theme.FONT_LABEL))
-        self.details.setProperty("muted", True)
         self._apply_text_glow(self.details, blur=10.0, alpha=110)
         identity.addWidget(self.details)
         bottom_bar.addWidget(self.identity_container, 1, Qt.AlignmentFlag.AlignVCenter)
@@ -170,7 +174,12 @@ class HomePage(QWidget):
         self._action_pill = _ActionPill()
 
         pill_h = theme.PRIMARY_BUTTON_HEIGHT + 6
-        self.play_button = QPushButton()
+        self.play_button = GlassButton(
+            "",
+            radius=(seg_radius, 0.0, 0.0, seg_radius),
+            accented=True,
+            border=True,
+        )
         self.play_button.setObjectName("launch")
         self.play_button.setFont(theme.display_brand_font(15))
         self.play_button.setFixedWidth(theme.LAUNCH_BUTTON_WIDTH + 20)
@@ -206,7 +215,7 @@ class HomePage(QWidget):
         )
         self.logs_button.setFixedSize(pill_h, pill_h)
         self.logs_button.setIconSize(QSize(18, 18))
-        self.logs_button.setToolTip("Logs")
+        self.logs_button.setToolTip("Logs  (Ctrl+L)")
         self.logs_button.setAccessibleName("Logs")
         self.logs_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.logs_button.clicked.connect(self.logs_requested.emit)
@@ -260,7 +269,8 @@ class HomePage(QWidget):
         p = QPainter(rounded)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0.0, 0.0, float(size), float(size)), 12.0, 12.0)
+        radius = theme.scaled_radius(theme.RADIUS_CARD)
+        clip.addRoundedRect(QRectF(0.0, 0.0, float(size), float(size)), radius, radius)
         p.setClipPath(clip)
         p.drawPixmap(0, 0, scaled)
         p.end()
@@ -306,6 +316,8 @@ class HomePage(QWidget):
         self.profile_selected.emit(profile)
 
     def sync_appearance(self) -> None:
+        self._update_profile_icon(self._selected)
+        self._shadow_key = None
         radius = round(float(theme.scaled_radius(10.0)), 2)
         self.play_button.setStyleSheet(
             "border: 0;"
@@ -335,6 +347,8 @@ class HomePage(QWidget):
         """Update launch controls and publish progress to the window's shared host."""
         self._busy = bool(label)
         self._notice.stop()
+        if self._busy and self.switch_profile_button.isEnabled():
+            self.switch_profile_button.hidePopup(animate=False)
         self.switch_profile_button.setEnabled(not self._busy)
         self._refresh_actions()
         self._restore_status()
@@ -361,7 +375,7 @@ class HomePage(QWidget):
         self._refresh_actions()
 
     def _details_text(self, profile: HomeProfile) -> str:
-        text = f"{profile.version}  \u00b7  {profile.loader}"
+        text = f"Minecraft {profile.version}  ·  {profile.loader}"
         played = played_ago(profile.last_played)
         return f"{text}  \u00b7  {played}" if played else text
 
@@ -491,8 +505,9 @@ class HomePage(QWidget):
         self.folder_button.setIcon(self._action_icon("folder", theme.TEXT))
         self.logs_button.setIcon(self._action_icon("logs", theme.TEXT))
         self.switch_profile_button.setIcon(self._action_icon("switch", theme.TEXT))
-        self.edit_button.setEnabled(selected and not self._busy and not self._content_busy)
-        self.folder_button.setEnabled(selected and not self._busy)
+        can_manage = selected and not self._busy and not self._running
+        self.edit_button.setEnabled(can_manage and not self._content_busy)
+        self.folder_button.setEnabled(can_manage)
 
     def _request(self, signal) -> None:
         if self._selected and not self._busy and not self._running:
@@ -509,6 +524,10 @@ class HomePage(QWidget):
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             focused = QApplication.focusWidget()
+            if isinstance(focused, QPushButton) and self.isAncestorOf(focused):
+                focused.click()
+                event.accept()
+                return
             if not isinstance(focused, (QLineEdit, QPlainTextEdit, QComboBox)):
                 self._play()
                 event.accept()
@@ -593,11 +612,14 @@ class HomePage(QWidget):
         p = QPainter(img)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if icon_rect is not None:
-            draw_edge_glow(p, QRectF(icon_rect), radius=12.0, spread=11.0, y_offset=0.0, max_alpha=32)
+            draw_edge_glow(p, QRectF(icon_rect), radius=theme.scaled_radius(theme.RADIUS_CARD),
+                           spread=11.0, y_offset=0.0, max_alpha=32)
         if switch_rect is not None:
-            draw_edge_glow(p, QRectF(switch_rect), radius=10.0, spread=8.0, y_offset=0.0, max_alpha=24)
+            draw_edge_glow(p, QRectF(switch_rect), radius=theme.scaled_radius(theme.RADIUS_BUTTON),
+                           spread=8.0, y_offset=0.0, max_alpha=24)
         if actions_rect is not None:
-            draw_edge_glow(p, QRectF(actions_rect), radius=10.0, spread=11.0, y_offset=0.0, max_alpha=30)
+            draw_edge_glow(p, QRectF(actions_rect), radius=theme.scaled_radius(10.0),
+                           spread=11.0, y_offset=0.0, max_alpha=30)
         p.end()
 
         self._shadow_cache = img

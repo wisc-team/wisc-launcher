@@ -423,6 +423,8 @@ def stylesheet(
         QWidget#tabs {{ background: rgba(255, 255, 255, 4); border-radius: {r_tabs:g}px; }}
         QLabel {{ background: transparent; }}
         QLabel[muted="true"] {{ color: {MUTED}; }}
+        QLabel[friendSelected="true"] {{ color: {colors['btn_primary_text']}; }}
+        QLabel[friendSelected="false"][available="true"] {{ color: {accent}; }}
         QLabel#accountBadge {{
             background: rgba(255, 255, 255, 16);
             border: {border_rule};
@@ -441,31 +443,52 @@ def stylesheet(
         QPushButton:hover, QToolButton:hover {{ background: #161815; }}
         QPushButton:pressed, QToolButton:pressed {{ background: {SURFACE}; }}
         QPushButton[glass="true"], QPushButton[glass="true"]:hover,
-        QPushButton[glass="true"]:pressed, QPushButton[glass="true"]:disabled {{ background: transparent; border: 0; }}
+        QPushButton[glass="true"]:pressed, QPushButton[glass="true"]:disabled,
+        QPushButton[glass="true"][primary="true"], QPushButton[glass="true"][primary="true"]:hover,
+        QPushButton[glass="true"][primary="true"]:pressed, QPushButton[glass="true"][primary="true"]:disabled,
+        QPushButton[glass="true"]:checked, QPushButton[glass="true"]:checked:hover,
+        QPushButton[glass="true"]:checked:pressed, QPushButton[glass="true"]:checked:disabled {{ background: transparent; border: 0; }}
         QPushButton[keyboardFocus="true"]:focus, QToolButton[keyboardFocus="true"]:focus {{
             border: 0;
         }}
         QPushButton:disabled {{ color: {DISABLED_TEXT}; background: {SURFACE}; }}
-        QPushButton[glass="true"]:disabled {{ color: {DISABLED_TEXT}; background: transparent; }}
-        QPushButton#launch, QPushButton[primary="true"], QPushButton[glass="true"]:checked {{
+        QPushButton[glass="true"]:disabled, QPushButton[glass="true"][primary="true"]:disabled,
+        QPushButton[glass="true"]:checked:disabled {{ color: {DISABLED_TEXT}; background: transparent; }}
+        QPushButton#launch, QPushButton[primary="true"] {{
             background: {accent}; color: {colors['btn_primary_text']};
             border: {primary_border_rule};
+            padding: 6px 22px 10px 22px;
+        }}
+        QPushButton[glass="true"][primary="true"], QPushButton[glass="true"]:checked {{
+            background: transparent; border: 0; color: {colors['btn_primary_text']};
+            padding: 6px 14px 10px 14px;
+        }}
+        QPushButton[glass="true"][primary="true"]:pressed, QPushButton[glass="true"]:checked:pressed,
+        QPushButton[glass="true"][primary="true"]:disabled, QPushButton[glass="true"]:checked:disabled {{
+            padding: 8px 14px;
         }}
         QPushButton#launch, QPushButton[primary="true"] {{
-            padding: 8px 22px;
+            padding: 6px 22px 10px 22px;
         }}
-        QPushButton#launch:hover, QPushButton[primary="true"]:hover,
-        QPushButton[glass="true"]:checked:hover {{ background: {colors['btn_primary_hover']}; }}
-        QPushButton#launch:pressed, QPushButton[primary="true"]:pressed,
-        QPushButton[glass="true"]:checked:pressed {{ background: {colors['btn_primary_active']}; }}
-        QPushButton#launch:disabled, QPushButton[primary="true"]:disabled,
-        QPushButton[glass="true"]:checked:disabled {{ background: {SURFACE}; color: {DISABLED_TEXT}; }}
+        QPushButton#launch[keyboardFocus="true"]:focus:!pressed:enabled,
+        QPushButton[primary="true"][keyboardFocus="true"]:focus:!pressed:enabled,
+        QPushButton#launch:hover, QPushButton[primary="true"]:hover {{ background: {colors['btn_primary_hover']}; }}
+        QPushButton#launch:pressed, QPushButton[primary="true"]:pressed {{ background: {colors['btn_primary_active']}; }}
+        QPushButton#launch:disabled, QPushButton[primary="true"]:disabled {{ background: {SURFACE}; color: {DISABLED_TEXT}; }}
+        QPushButton#launch[glass="true"], QPushButton#launch[glass="true"]:hover,
+        QPushButton#launch[glass="true"]:pressed, QPushButton#launch[glass="true"]:disabled {{
+            background: transparent; border: 0;
+        }}
+        QPushButton#launch[glass="true"]:disabled {{ color: {DISABLED_TEXT}; }}
         QPushButton#nav {{ background: transparent; border: 0; color: {MUTED}; padding: 0; }}
         QPushButton#nav:hover {{ background: transparent; color: {TEXT}; }}
         QPushButton#nav:checked {{ background: transparent; color: {accent}; }}
         QPushButton#tab {{ background: transparent; border: 0; color: {MUTED}; padding: 6px 11px; border-radius: {r_button:g}px; }}
         QPushButton#tab[keyboardFocus="true"]:focus {{ background: rgba(255, 255, 255, 18); color: {TEXT}; }}
         QPushButton#tab:checked {{ background: {selection_fill}; color: #FFFFFF; }}
+        QPushButton#tab[sliding="true"] {{
+            padding: 4px 11px 8px 11px;
+        }}
         QPushButton#tab[sliding="true"]:checked {{
             background: transparent; color: {colors['btn_primary_text']};
         }}
@@ -478,6 +501,7 @@ def stylesheet(
         QPushButton#newProfile:hover {{ background: transparent; }}
         QComboBox {{ background: transparent; border: 0; }}
         QLineEdit {{ background: transparent; border: 0; border-radius: {r_field:g}px; padding: 8px 14px; }}
+        QScrollArea#friendsScroll, QWidget#friendsContent, QTextBrowser#friendsHistory,
         QScrollArea#libraryScroll, QWidget#libraryContent,
         QScrollArea#skinsScroll, QWidget#skinsContent,
         QScrollArea#optionsScroll, QWidget#optionsContent,

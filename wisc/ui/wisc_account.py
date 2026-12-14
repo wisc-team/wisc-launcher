@@ -6,10 +6,10 @@ import re
 from threading import Event
 from typing import Any, Callable
 
-from PyQt6.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import (
-    QDialog, QFrame, QHBoxLayout, QLineEdit, QScrollArea, QVBoxLayout, QWidget,
+    QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from wisc.core.credentials import redact_credentials
@@ -19,7 +19,7 @@ from wisc.services import wisc_auth
 from wisc.ui import theme
 from wisc.ui.account_welcome import ProviderBadge, account_field
 from wisc.ui.components import (
-    ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, HorizontalDivider, LauncherComboBox,
+    ElidedLabel, GlassButton, GlassLineEdit, GlassPanel, HorizontalDivider,
     enable_smooth_scroll, text_label,
 )
 from wisc.ui.icons import bind_button_icon
@@ -372,6 +372,7 @@ class WiscAccountManageDialog(_WiscDialog):
 
     def __init__(self, runner: ServiceRunner, account: dict, *, parent: QWidget | None = None):
         super().__init__(runner, "Manage Wisc Account", 500, parent)
+        self.set_title_icon(ProviderBadge("wisc", 36))
         self._account = account
         self._account_id = str(account["id"])
         self._online = False
@@ -381,23 +382,44 @@ class WiscAccountManageDialog(_WiscDialog):
         self._details = QWidget()
         details = QVBoxLayout(self._details)
         details.setContentsMargins(0, 0, 0, 0)
-        details.setSpacing(theme.TOOLBAR_GAP)
-        self._name = text_label("", theme.FONT_ROW_TITLE, bold=True)
+        details.setSpacing(theme.DIALOG_SPACING)
+
+        account_card = GlassPanel(radius=theme.RADIUS_CARD)
+        account_card.setProperty("insetGlassControls", True)
+        card_layout = QVBoxLayout(account_card)
+        card_layout.setContentsMargins(16, 14, 16, 14)
+        card_layout.setSpacing(10)
+
+        identity_row = QHBoxLayout()
+        identity_row.setSpacing(10)
+        identity_text = QVBoxLayout()
+        identity_text.setContentsMargins(0, 0, 0, 0)
+        identity_text.setSpacing(2)
+        self._name = text_label("", theme.FONT_SUBHEADING, bold=True)
         self._email = text_label("", theme.FONT_BODY, muted=True)
         self._email.setWordWrap(True)
-        details.addWidget(self._name)
-        details.addWidget(self._email)
+        identity_text.addWidget(self._name)
+        identity_text.addWidget(self._email)
+        identity_row.addLayout(identity_text, 1)
+
+        self._sync = QLabel("Checking…")
+        self._sync.setObjectName("badgePill")
+        self._sync.setFixedHeight(theme.BADGE_PILL_HEIGHT)
+        self._sync.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        identity_row.addWidget(self._sync, 0, Qt.AlignmentFlag.AlignTop)
+        card_layout.addLayout(identity_row)
+
+        card_layout.addWidget(HorizontalDivider())
+
         self._uuid = text_label("", theme.FONT_DETAIL, muted=True)
         self._uuid.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._add_detail_row(details, "Minecraft UUID", self._uuid)
-        self._sync = text_label("Checking…", theme.FONT_DETAIL, muted=True)
-        self._add_detail_row(details, "Sync status", self._sync)
-        self._skin_model = LauncherComboBox()
-        self._skin_model.setAccessibleName("Skin model")
-        self._skin_model.addItem("Classic", "classic")
-        self._skin_model.addItem("Slim", "slim")
-        self._skin_model.currentIndexChanged.connect(self._change_skin_model)
-        self._add_detail_row(details, "Skin model", self._skin_model)
+        uuid_row = QHBoxLayout()
+        uuid_row.setSpacing(8)
+        uuid_row.addWidget(text_label("Minecraft UUID", theme.FONT_DETAIL, muted=True))
+        uuid_row.addStretch()
+        uuid_row.addWidget(self._uuid)
+        card_layout.addLayout(uuid_row)
+        details.addWidget(account_card)
 
         self._refresh = _button("Refresh", "rotate-ccw", quiet=True)
         self._refresh.clicked.connect(self._load_details)
@@ -411,7 +433,7 @@ class WiscAccountManageDialog(_WiscDialog):
         device_host = QWidget()
         device_host.setObjectName("contentScrollBody")
         self._device_list = QVBoxLayout(device_host)
-        self._device_list.setContentsMargins(0, 0, theme.TOOLBAR_GAP, 0)
+        self._device_list.setContentsMargins(0, 0, 0, 0)
         self._device_list.setSpacing(theme.CONTENT_ROW_GAP)
         self._devices_scroll.setWidget(device_host)
         details.addWidget(self._devices_scroll)
@@ -437,14 +459,19 @@ class WiscAccountManageDialog(_WiscDialog):
         self._body.addWidget(self._status)
 
         self._delete = _button("Delete Account", "trash")
+        self._delete.setFixedHeight(theme.BUTTON_HEIGHT)
         self._delete.clicked.connect(lambda: self._show_confirmation(True))
         self._sign_out = _button("Sign Out", "power")
+        self._sign_out.setFixedHeight(theme.BUTTON_HEIGHT)
         self._sign_out.clicked.connect(self._sign_out_account)
         self._close = _button("Close", "close")
+        self._close.setFixedHeight(theme.BUTTON_HEIGHT)
         self._close.clicked.connect(self.reject)
         self._confirm_delete = _button("Delete Account", "trash", primary=True)
+        self._confirm_delete.setFixedHeight(theme.BUTTON_HEIGHT)
         self._confirm_delete.clicked.connect(self._delete_account)
         actions = QHBoxLayout()
+        actions.setSpacing(theme.TOOLBAR_GAP)
         actions.addWidget(self._delete)
         actions.addStretch()
         actions.addWidget(self._sign_out)
@@ -492,16 +519,17 @@ class WiscAccountManageDialog(_WiscDialog):
         self._name.setText("@" + str(self._account.get("username") or "Player"))
         self._email.setText(str(self._account.get("email") or "Email unavailable"))
         self._uuid.setText(str(self._account.get("mc_uuid") or "Unavailable"))
-        with QSignalBlocker(self._skin_model):
-            self._skin_model.setCurrentIndex(1 if self._account.get("skin_model") == "slim" else 0)
 
     def _render_online_state(self) -> None:
         if self._online:
             self._sync.setText("Online")
         elif get_account_storage_status(self._account) in ("missing", "unknown"):
-            self._sync.setText("Cached offline · Needs sign-in")
+            self._sync.setText("Needs sign-in")
         else:
-            self._sync.setText("Cached offline")
+            self._sync.setText("Offline")
+        self._sync.setProperty("active", self._online)
+        self._sync.style().unpolish(self._sync)
+        self._sync.style().polish(self._sync)
         self._render_devices()
         self._sync_controls()
 
@@ -517,20 +545,26 @@ class WiscAccountManageDialog(_WiscDialog):
             self._device_status.show()
             return
 
-        row_height = theme.SEGMENT_HEIGHT + theme.CONTENT_ROW_GAP
+        row_height = theme.BUTTON_HEIGHT + theme.CONTENT_ROW_GAP
         for device in self._devices:
             card = GlassPanel(radius=theme.RADIUS_CARD)
             card.setFixedHeight(row_height)
             row = QHBoxLayout(card)
-            row.setContentsMargins(12, 4, 8, 4)
+            row.setContentsMargins(14, 6, 10, 6)
+            row.setSpacing(10)
             name = str(device.get("device_name") or "PC")
             label = ElidedLabel(name)
-            label.setFont(theme.ui_font(theme.FONT_BODY))
+            label.setFont(theme.ui_font(theme.FONT_BODY, bold=True))
             row.addWidget(label, 1)
             if device.get("platform"):
                 row.addWidget(text_label(str(device["platform"]).title(), theme.FONT_DETAIL, muted=True))
             if device.get("is_current"):
-                row.addWidget(text_label("This PC", theme.FONT_DETAIL, muted=True))
+                badge = QLabel("This PC")
+                badge.setObjectName("badgePill")
+                badge.setProperty("active", True)
+                badge.setFixedHeight(theme.BADGE_PILL_HEIGHT)
+                badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                row.addWidget(badge)
             else:
                 sign_out_pc = _button("Sign Out PC", "power")
                 sign_out_pc.clicked.connect(lambda _checked=False, target=device["id"]: self._revoke_device(target))
@@ -543,7 +577,6 @@ class WiscAccountManageDialog(_WiscDialog):
 
     def _sync_controls(self) -> None:
         editable = self._online and not self._busy
-        self._skin_model.setEnabled(editable)
         self._delete.setEnabled(editable)
         self._devices_scroll.setEnabled(editable)
         for control in (self._sign_out, self._refresh, self._close, self._delete_text, self._delete_password):
@@ -567,12 +600,6 @@ class WiscAccountManageDialog(_WiscDialog):
             if not isinstance(error, wisc_auth.WiscNetworkError):
                 self.account_changed.emit()
         super()._show_error(error)
-
-    def _change_skin_model(self, _index: int) -> None:
-        account_id, model = self._account_id, self._skin_model.currentData()
-        if not self._online or model == self._account.get("skin_model"):
-            return
-        self._run(lambda: wisc_auth.set_wisc_skin_model(account_id, model), "Saving skin model…", self._update_account)
 
     def _revoke_device(self, device_id: str) -> None:
         account_id = self._account_id

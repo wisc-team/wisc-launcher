@@ -16,9 +16,10 @@ from PyQt6.QtWidgets import (
 
 from wisc.core.paths import ASSETS_DIR
 from wisc.ui import theme as theme
+from wisc.ui.account_widgets import player_head
 from wisc.ui.components import (
-    AnchoredGlassPopup, ElidedLabel, GlassButton, GlassPanel, artwork_image, asset_icon, paint_glass,
-    paint_glass_control, text_label,
+    AnchoredGlassPopup, ElidedLabel, GlassButton, GlassPanel, artwork_image, asset_icon,
+    paint_accent_card, paint_glass, paint_glass_control, reduced_motion, text_label, widget_hover_progress,
 )
 from wisc.ui.geometry import WindowGeometry
 from wisc.ui.icons import ui_pixmap
@@ -39,7 +40,7 @@ SIDE_RAIL_BTN_SPACING = 8
 
 def navigation_icon(page: str, color: str) -> QIcon:
     names = {"home": "home.svg", "installations": "library.svg", "mods": "mods.svg",
-             "skins": "skins.svg", "options": "settings.svg"}
+             "skins": "skins.svg", "friends": "friends.svg", "options": "settings.svg"}
     return asset_icon(ASSETS_DIR / "tab-icons" / names.get(page, "settings.svg"), color)
 
 
@@ -67,9 +68,11 @@ class WindowButton(QAbstractButton):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.native_hover or self.underMouse() or self.isDown():
+        hp = 1.0 if (self.native_hover or self.isDown()) else widget_hover_progress(self)
+        if hp > 0.005:
             tint = QColor(self._accent) if self.action == "close" else QColor(TEXT)
-            tint.setAlpha(theme.WINDOW_PRESSED_ALPHA if self.isDown() else theme.WINDOW_HOVER_ALPHA)
+            alpha = theme.WINDOW_PRESSED_ALPHA if self.isDown() else round(theme.WINDOW_HOVER_ALPHA * hp)
+            tint.setAlpha(alpha)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(tint)
             btn_radius = theme.scaled_radius(theme.RADIUS_BUTTON)
@@ -172,19 +175,25 @@ class _NavTabButton(QPushButton):
         self._pixmaps[key] = pixmap
         return pixmap
 
+    def _animate_hover(self, target: float, duration_ms: int) -> None:
+        if reduced_motion(self):
+            self._hover_anim.stop()
+            self._hover_progress = target
+            self.update()
+            return
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(duration_ms)
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_progress)
-        self._hover_anim.setEndValue(1.0)
-        self._hover_anim.start()
+        self._animate_hover(1.0, 120)
 
     def leaveEvent(self, event) -> None:
         super().leaveEvent(event)
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_progress)
-        self._hover_anim.setEndValue(0.0)
-        self._hover_anim.start()
+        self._animate_hover(0.0, 170)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -192,8 +201,9 @@ class _NavTabButton(QPushButton):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
         focus_active = self.hasFocus() and bool(self.property("keyboardFocus"))
-        if (self._hover_progress > 0.005 or focus_active) and self._active_progress < 0.995:
-            alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
+        if self._hover_progress > 0.005 or focus_active or self.isDown():
+            alpha = (theme.WINDOW_PRESSED_ALPHA if self.isDown() else
+                     round(36 * (1.0 if focus_active else self._hover_progress)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
             pill_size = 44.0
@@ -208,18 +218,25 @@ class _NavTabButton(QPushButton):
 
         dpr = self.devicePixelRatioF()
         muted_px = self._pixmap_for(MUTED, dpr)
+        hover_px = self._pixmap_for(TEXT, dpr)
         accent_px = self._pixmap_for(self._accent_text, dpr)
         size = self.iconSize()
         target_rect = QRectF(
             (self.width() - size.width()) / 2.0,
-            (self.height() - size.height()) / 2.0,
+            (self.height() - size.height()) / 2.0 - 1.75 * self._active_progress,
             size.width(),
             size.height(),
         )
 
         if self._active_progress < 0.995:
-            painter.setOpacity(1.0 - self._active_progress)
-            painter.drawPixmap(target_rect, muted_px, QRectF(muted_px.rect()))
+            hp = 1.0 if focus_active else self._hover_progress
+            base_op = 1.0 - self._active_progress
+            if hp < 0.995:
+                painter.setOpacity(base_op * (1.0 - hp))
+                painter.drawPixmap(target_rect, muted_px, QRectF(muted_px.rect()))
+            if hp > 0.005:
+                painter.setOpacity(base_op * hp)
+                painter.drawPixmap(target_rect, hover_px, QRectF(hover_px.rect()))
         if self._active_progress > 0.005:
             painter.setOpacity(self._active_progress)
             painter.drawPixmap(target_rect, accent_px, QRectF(accent_px.rect()))
@@ -258,27 +275,34 @@ class _SideRailBackButton(QPushButton):
         self._hover_progress = float(value)
         self.update()
 
+    def _animate_hover(self, target: float, duration_ms: int) -> None:
+        if reduced_motion(self):
+            self._hover_anim.stop()
+            self._hover_progress = target
+            self.update()
+            return
+        self._hover_anim.stop()
+        self._hover_anim.setDuration(duration_ms)
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_progress)
-        self._hover_anim.setEndValue(1.0)
-        self._hover_anim.start()
+        self._animate_hover(1.0, 120)
 
     def leaveEvent(self, event) -> None:
         super().leaveEvent(event)
-        self._hover_anim.stop()
-        self._hover_anim.setStartValue(self._hover_progress)
-        self._hover_anim.setEndValue(0.0)
-        self._hover_anim.start()
+        self._animate_hover(0.0, 170)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         focus_active = self.hasFocus() and bool(self.property("keyboardFocus"))
-        if self._hover_progress > 0.005 or focus_active:
-            alpha = max(round(14 * self._hover_progress), 14 if focus_active else 0)
+        if self._hover_progress > 0.005 or focus_active or self.isDown():
+            alpha = (theme.WINDOW_PRESSED_ALPHA if self.isDown() else
+                     round(36 * (1.0 if focus_active else self._hover_progress)))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(255, 255, 255, alpha))
             pill_size = 44.0
@@ -293,7 +317,14 @@ class _SideRailBackButton(QPushButton):
 
         cx = self.width() / 2.0
         cy = self.height() / 2.0
-        pen = QPen(QColor(MUTED), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        hp = 1.0 if focus_active else self._hover_progress
+        m_col, t_col = QColor(MUTED), QColor(TEXT)
+        arrow_col = QColor(
+            round(m_col.red() + (t_col.red() - m_col.red()) * hp),
+            round(m_col.green() + (t_col.green() - m_col.green()) * hp),
+            round(m_col.blue() + (t_col.blue() - m_col.blue()) * hp),
+        )
+        pen = QPen(arrow_col, 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         path = QPainterPath()
@@ -385,6 +416,7 @@ class SideRail(GlassPanel):
         ("installations", "Library"),
         ("mods", "Mods & Modpacks"),
         ("skins", "Skins"),
+        ("friends", "Friends"),
     ]
     BOTTOM_PAGES = [
         ("options", "Options"),
@@ -485,7 +517,7 @@ class SideRail(GlassPanel):
         self._page = page
         for key, btn in self.buttons.items():
             is_active = key == page
-            btn.set_active(is_active, animate=changed)
+            btn.set_active(is_active, animate=animate and changed)
             color = self._accent if is_active else MUTED
             if self._icon_colors.get(key) != color:
                 btn.setIcon(navigation_icon(key, color))
@@ -507,18 +539,16 @@ class SideRail(GlassPanel):
         super().paintEvent(event)  # glass backdrop
         if self._active_button is not None:
             painter = QPainter(self)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            pill = QColor(self._accent)
-            painter.setBrush(pill)
             pill_size = 44.0
             pill_x = (self.width() - pill_size) / 2.0
             pill_y = self._pill_y + (self._pill_height - pill_size) / 2.0
-            pill_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
-            painter.drawRoundedRect(
+            paint_accent_card(
+                self,
+                painter,
                 QRectF(pill_x, pill_y, pill_size, pill_size),
-                pill_radius,
-                pill_radius,
+                radius=theme.RADIUS_BUTTON,
+                accent=QColor(self._accent),
+                border=True,
             )
 
     def showEvent(self, event) -> None:
@@ -577,28 +607,7 @@ def _resolve_account_skin_path(account: dict) -> Path | None:
 
 def _account_face_pixmap(skin_path: Path | str | None, size: int = 18) -> QPixmap:
     skin = artwork_image(str(skin_path)) if skin_path else QPixmap()
-    if skin.isNull():
-        skin = artwork_image(str(ASSETS_DIR / "skins" / "default_steve.png"))
-    face = skin.copy(8, 8, 8, 8).scaled(
-        size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation,
-    )
-    if skin.width() >= 64 and skin.height() >= 32:
-        hat = skin.copy(40, 8, 8, 8).scaled(
-            size, size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation,
-        )
-        hat_painter = QPainter(face)
-        hat_painter.drawPixmap(0, 0, hat)
-        hat_painter.end()
-    rounded = QPixmap(size, size)
-    rounded.fill(Qt.GlobalColor.transparent)
-    p = QPainter(rounded)
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    clip = QPainterPath()
-    clip.addRoundedRect(QRectF(0.0, 0.0, float(size), float(size)), 4.0, 4.0)
-    p.setClipPath(clip)
-    p.drawPixmap(0, 0, face)
-    p.end()
-    return rounded
+    return player_head(skin, size)
 
 
 def _account_type_label(acc_type: str) -> str:

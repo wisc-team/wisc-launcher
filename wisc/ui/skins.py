@@ -5,8 +5,8 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
-from PyQt6.QtCore import QRectF, Qt, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtCore import Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QBoxLayout, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout,
     QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
@@ -16,6 +16,7 @@ from wisc.core.storage import load_settings
 from wisc.services.skins import SkinRenderer
 from wisc.ui import performance
 from wisc.ui import theme as theme
+from wisc.ui.account_widgets import AccountAccessView
 from wisc.ui.components import (
     ElidedLabel, GlassButton, GlassPanel, PageHeader, enable_smooth_scroll, text_label,
 )
@@ -164,42 +165,6 @@ def _glass_divider() -> QFrame:
     line.setFixedHeight(1)
     line.setStyleSheet(theme.DIVIDER_STYLESHEET)
     return line
-
-
-class _LockedBadgeIcon(QWidget):
-    """Large centered lock icon matching the update-prompt card style."""
-
-    def __init__(self, accent: str, parent: QWidget | None = None):
-        super().__init__(parent)
-        self._accent = QColor(accent)
-        self.setFixedSize(96, 96)
-
-    def set_accent(self, accent: str) -> None:
-        self._accent = QColor(accent)
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        cx, cy = self.width() / 2.0, self.height() / 2.0
-        pen = QPen(QColor(theme.TEXT), 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-
-        shackle = QPainterPath()
-        shackle.moveTo(cx - 12, cy - 4)
-        shackle.lineTo(cx - 12, cy - 12)
-        shackle.arcTo(QRectF(cx - 12, cy - 24, 24, 24), 180, -180)
-        shackle.lineTo(cx + 12, cy - 4)
-        painter.drawPath(shackle)
-
-        body = QRectF(cx - 18, cy - 4, 36, 26)
-        painter.drawRoundedRect(body, 6, 6)
-
-        painter.setBrush(QColor(theme.TEXT))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(QRectF(cx - 3.2, cy + 5.5, 6.4, 6.4))
 
 
 class SkinsPage(QWidget):
@@ -412,59 +377,13 @@ class SkinsPage(QWidget):
     def _ensure_locked_view(self) -> QWidget:
         if self._locked_view is not None:
             return self._locked_view
-        locked_view = QWidget()
-        locked_root = QVBoxLayout(locked_view)
-        locked_root.setContentsMargins(0, 0, 0, 0)
-        locked_root.setSpacing(0)
-        locked_root.addStretch(1)
-
-        locked_row = QHBoxLayout()
-        locked_row.addStretch(1)
-
-        locked_card = GlassPanel(radius=theme.RADIUS_PANEL)
-        locked_card.setMaximumWidth(560)
-        locked_card.setMinimumWidth(460)
-        locked_layout = QVBoxLayout(locked_card)
-        locked_layout.setContentsMargins(36, 36, 36, 34)
-        locked_layout.setSpacing(14)
-
-        self._locked_badge = _LockedBadgeIcon(self._colors["btn_primary"], locked_card)
-        locked_layout.addWidget(self._locked_badge, 0, Qt.AlignmentFlag.AlignHCenter)
-        locked_layout.addSpacing(4)
-
-        heading = text_label("Skins are locked", theme.FONT_DIALOG_TITLE, bold=True)
-        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        locked_layout.addWidget(heading)
-
-        description = text_label(
+        locked_view = AccountAccessView(
+            "Skins are locked",
             "Character customization is unavailable for offline accounts. "
             "Sign in with a Wisc or Ely.by account to manage your skin.",
-            theme.FONT_BODY,
-            muted=True,
         )
-        description.setWordWrap(True)
-        description.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        locked_layout.addWidget(description)
-
-        locked_layout.addSpacing(10)
-
-        locked_buttons = QHBoxLayout()
-        locked_buttons.addStretch(1)
-        self._accounts_btn = GlassButton("Go to Accounts", accented=True)
-        self._accounts_btn.setFixedHeight(theme.BUTTON_HEIGHT)
-        self._accounts_btn.setMinimumWidth(180)
-        self._accounts_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        bind_button_icon(self._accounts_btn, "user-plus", size=theme.ICON_BTN)
+        self._accounts_btn = locked_view.action
         self._accounts_btn.clicked.connect(self.accounts_requested.emit)
-        locked_buttons.addWidget(self._accounts_btn)
-        locked_buttons.addStretch(1)
-        locked_layout.addLayout(locked_buttons)
-
-        locked_row.addWidget(locked_card)
-        locked_row.addStretch(1)
-        locked_root.addLayout(locked_row)
-        locked_root.addStretch(1)
-
         self._locked_view = locked_view
         self._body_stack.addWidget(locked_view)
         return locked_view
@@ -472,7 +391,6 @@ class SkinsPage(QWidget):
     def apply_theme(self, colors: dict[str, str]) -> None:
         self._colors = colors
         if self._locked_view is not None:
-            self._locked_badge.set_accent(colors["btn_primary"])
             self._accounts_btn.update()
         for button in (self.manage, self.refresh):
             button.update()

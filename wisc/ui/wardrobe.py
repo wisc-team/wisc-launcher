@@ -10,7 +10,10 @@ from PyQt6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QLayout, QVBoxLayo
 from wisc.core.storage import get_active_account
 from wisc.services import wardrobe
 from wisc.ui import theme
-from wisc.ui.components import ElidedLabel, GlassButton, GlassMenu, GlassPanel, HorizontalDivider, LauncherComboBox, paint_inset_glass, text_label
+from wisc.ui.components import (
+    ElidedLabel, GlassButton, GlassMenu, GlassPanel, HorizontalDivider, LauncherComboBox,
+    paint_accent_card, paint_inset_glass, text_label,
+)
 from wisc.ui.icons import bind_button_icon
 from wisc.ui.wisc_account import _WiscDialog, _button, _field
 
@@ -136,14 +139,18 @@ class _ModelButton(GlassButton):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         if self.property("equipped"):
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(self.property("accent")))
-            radius = theme.scaled_radius(theme.RADIUS_BUTTON)
-            painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
-        if self.underMouse() or self.hasFocus() or self.isDown():
+            paint_accent_card(
+                self,
+                painter,
+                QRectF(self.rect()),
+                radius=theme.RADIUS_BUTTON,
+                accent=QColor(self.property("accent")),
+                border=True,
+            )
+        hp = 1.0 if (self.hasFocus() or self.isDown()) else self._hover_progress
+        if hp > 0.005:
             paint_inset_glass(self, painter, radius=theme.RADIUS_BUTTON,
-                             opacity=theme.GLASS_HOVER_OPACITY, border=False)
+                             opacity=theme.GLASS_HOVER_OPACITY * hp, border=False)
         mode = QIcon.Mode.Normal if self.isEnabled() else QIcon.Mode.Disabled
         pixmap = self.icon().pixmap(self.iconSize(), mode)
         size = pixmap.deviceIndependentSize()

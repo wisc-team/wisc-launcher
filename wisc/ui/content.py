@@ -27,9 +27,9 @@ from wisc.mods.markdown import normalize_mod_markdown
 from wisc.ui import performance, theme
 from wisc.ui.icons import ui_icon
 from wisc.ui.components import (
-    REVEAL_TOTAL_MS, GlassButton, GlassMenu, attach_bottom_fade, attach_top_fade,
+    REVEAL_TOTAL_MS, GlassButton, GlassMenu, HoverFadeTracker, attach_bottom_fade, attach_top_fade,
     build_profile_actions_menu, compose_profile_surface, content_tile_icon_rect, draw_cover,
-    enable_smooth_scroll, paint_glass, paint_glass_border, paint_inset_glass, paint_profile_actions,
+    enable_smooth_scroll, paint_accent_surface, paint_glass, paint_glass_border, paint_inset_glass, paint_profile_actions,
     paint_profile_caption, paint_switch,
     profile_surface_image_keys,
     reduced_motion, reveal_wave_sample, reveal_wave_window, text_label,
@@ -274,14 +274,15 @@ class ContentItemDelegate(QStyledItemDelegate):
                 continue
             painter.setPen(Qt.PenStyle.NoPen)
             if action.primary and enabled:
-                btn_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
-                painter.setBrush(accent)
-                painter.drawRoundedRect(QRectF(rect), btn_radius, btn_radius)
-                paint_glass_border(
+                paint_accent_surface(
+                    self.view.viewport(),
                     painter,
                     QRectF(rect),
-                    btn_radius,
-                    color=theme.glass_border_color(theme.GLASS_PRIMARY_BORDER_ALPHA),
+                    radius=theme.RADIUS_BUTTON,
+                    accent=accent,
+                    pressed=(self.view._pressed == (item.key, action.key)),
+                    enabled=True,
+                    border=True,
                 )
             else:
                 paint_inset_glass(self.view.viewport(), painter, radius=theme.RADIUS_BUTTON, bounds=QRectF(rect))
@@ -289,7 +290,9 @@ class ContentItemDelegate(QStyledItemDelegate):
                 ink = self.view.on_accent if action.primary and enabled else QColor(TEXT if enabled else MUTED)
                 painter.setPen(QPen(ink, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                cx, cy = rect.center().x(), rect.center().y()
+                pressed = self.view._pressed == (item.key, action.key)
+                y_shift = -2 if (action.primary and enabled and not pressed) else 0
+                cx, cy = rect.center().x(), rect.center().y() + y_shift
                 arrow = QPainterPath()
                 arrow.moveTo(cx, cy - 6)
                 arrow.lineTo(cx, cy + 2)
@@ -316,7 +319,8 @@ class ContentItemDelegate(QStyledItemDelegate):
                                                 check, painter, self.view)
                 text_rect = rect.adjusted(30, 0, -6, 0)
             else:
-                text_rect = rect
+                pressed = self.view._pressed == (item.key, action.key)
+                text_rect = rect.adjusted(0, 0, 0, -3) if (action.primary and enabled and not pressed) else rect
             painter.setPen(self.view.on_accent if action.primary and enabled
                            else QColor(TEXT if enabled else MUTED))
             painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, action.label)
@@ -326,7 +330,7 @@ class ContentItemDelegate(QStyledItemDelegate):
         if item is None:
             return
         bounds = self.surface_rect(option.rect)
-        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        hover_alpha = self.view.hover_alpha(item.key)
         painter.save()
         opacity, dy = self.view.item_reveal_transform(option.rect)
         if opacity < 1.0:
@@ -335,7 +339,7 @@ class ContentItemDelegate(QStyledItemDelegate):
             painter.translate(0, dy)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         paint_glass(self.view.viewport(), painter, radius=theme.CONTENT_SURFACE_RADIUS,
-                    opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=bounds)
+                    opacity=GLASS_OPACITY + theme.ROW_HOVER_OPACITY * hover_alpha, bounds=bounds)
         image, icon_fade = self._resolve_icon(item.icon, self.ICON_SIZE, painter, index)
         icon_rect = self.icon_rect(option.rect)
         self._paint_icon(painter, icon_rect, image, icon_fade)
@@ -473,7 +477,7 @@ class ContentCardDelegate(ContentItemDelegate):
             return
         card_rect = QRectF(option.rect.x(), option.rect.y(),
                            float(option.rect.width()), float(self.CARD_HEIGHT)).adjusted(0, 0, -1, -1)
-        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        hover_alpha = self.view.hover_alpha(item.key)
         painter.save()
         opacity, dy = self.view.item_reveal_transform(option.rect)
         if opacity < 1.0:
@@ -482,7 +486,7 @@ class ContentCardDelegate(ContentItemDelegate):
             painter.translate(0, dy)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         paint_glass(self.view.viewport(), painter, radius=theme.RADIUS_CARD,
-                    opacity=GLASS_OPACITY + (theme.ROW_HOVER_OPACITY if hovered else 0), bounds=card_rect)
+                    opacity=GLASS_OPACITY + theme.ROW_HOVER_OPACITY * hover_alpha, bounds=card_rect)
         icon_size = 38
         image, icon_fade = self._resolve_icon(item.icon, icon_size, painter, index)
         self._paint_banner(painter, card_rect, item, index, image, icon_fade)
@@ -545,6 +549,7 @@ class ContentList(QListView):
         self.on_accent = self.window().palette().highlightedText().color()
         self.actions_enabled = True
         self._pressed: tuple[str, str] | None = None
+        self._hover_fade = HoverFadeTracker(self.viewport())
         self._wave_progress = 1.0
         self._wave_origin = QPoint(0, 0)
         self._wave_anim = QVariantAnimation(self)
@@ -560,6 +565,9 @@ class ContentList(QListView):
             self._image_prune_timer.setSingleShot(True)
             self._image_prune_timer.timeout.connect(self._prune_offscreen_images)
             self.verticalScrollBar().valueChanged.connect(self._queue_image_prune)
+
+    def hover_alpha(self, key: str) -> float:
+        return self._hover_fade.alpha(key)
 
     def set_layout_mode(self, mode: str) -> None:
         mode = "cards" if mode == "cards" else "tiles"
@@ -786,9 +794,14 @@ class ContentList(QListView):
 
     def mouseMoveEvent(self, event) -> None:
         item, action = self._action_at(event.position().toPoint())
+        self._hover_fade.set_hovered(item.key if item is not None else None)
         self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if item and action != "blocked"
                                   else Qt.CursorShape.ArrowCursor)
         super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover_fade.set_hovered(None)
+        super().leaveEvent(event)
 
     def keyPressEvent(self, event) -> None:
         item = self.currentIndex().data(ITEM_ROLE)
@@ -882,10 +895,10 @@ class ProfileCardDelegate(ContentItemDelegate):
         painter.translate(option.rect.topLeft())
         painter.drawPixmap(0, 0, surface)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        hp = max(self.view.hover_alpha(item.key), 1.0 if (option.state & QStyle.StateFlag.State_HasFocus) else 0.0)
         paint_profile_caption(painter, item.title, item.details, w, h, self.view.accent.name(),
-                              selected=item.key == self.view.selected_id, has_actions=True,
-                              highlighted=bool(option.state & (QStyle.StateFlag.State_MouseOver | QStyle.StateFlag.State_HasFocus)))
-        painter.setPen(QColor(theme.TEXT))
+                              selected=item.key == self.view.selected_id, on_accent=self.view.on_accent.name(),
+                              highlight_progress=hp)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(theme.with_alpha(theme.SURFACE, 170))
         action_rect = QRectF(w - 42, 10, 30, 30)

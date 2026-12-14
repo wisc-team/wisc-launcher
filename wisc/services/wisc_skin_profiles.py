@@ -1,35 +1,89 @@
-"""Read-only Wisc profile lookups for the Minecraft texture bridge."""
+"""Read-only Wisc profile lookups for the Minecraft texture bridge and Friends."""
 
 import base64
 import hashlib
 import json
 import re
+import threading
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from wisc.services.wisc_auth import WiscAuthError, get_wisc_web_url
 
 
 _PROFILE_PATH = "/sessionserver/session/minecraft/profile/"
 _MAX_JSON_BYTES = 32 * 1024
+_THREAD_HTTP = threading.local()
 
 
-def _public_json(url: str) -> dict | None:
+def _http_session() -> requests.Session:
+    """Return a thread-local Session with keep-alive connection pooling."""
+    session = getattr(_THREAD_HTTP, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _THREAD_HTTP.session = session
+    return session
+
+
+def _public_bytes(url: str, limit: int) -> bytes | None:
     try:
-        with requests.get(url, timeout=(0.7, 1.2), stream=True, allow_redirects=False) as response:
+        with _http_session().get(url, timeout=(3.0, 5.0), stream=True, allow_redirects=False) as response:
             if response.status_code != 200:
                 return None
             data = bytearray()
             for chunk in response.iter_content(4096):
                 data.extend(chunk)
-                if len(data) > _MAX_JSON_BYTES:
+                if len(data) > limit:
                     return None
-        payload = json.loads(data)
-        return payload if isinstance(payload, dict) else None
+        return bytes(data)
     except (requests.RequestException, OSError, ValueError):
         return None
+
+
+def _public_json(url: str) -> dict | None:
+    data = _public_bytes(url, _MAX_JSON_BYTES)
+    if not data:
+        return None
+    try:
+        payload = json.loads(data)
+        return payload if isinstance(payload, dict) else None
+    except ValueError:
+        return None
+
+
+def public_player_skin(user_id: str, username: str) -> bytes | None:
+    """Resolve only this roster account's public skin, without sending a session."""
+    from wisc.services.skins import MAX_WISC_TEXTURE_BYTES, decode_wisc_texture
+
+    if not re.fullmatch(r"[A-Za-z0-9_]{3,16}", username) or not re.fullmatch(r"[a-f0-9-]{36}", user_id):
+        return None
+    root = get_wisc_web_url() + "/api/yggdrasil"
+    profile = _public_json(f"{root}/user/profile/name/{username}?unsigned=false")
+    if not profile or profile.get("name") != username:
+        raise ValueError("Player profile unavailable")
+    for prop in profile.get("properties") or []:
+        if not isinstance(prop, dict) or prop.get("name") != "textures":
+            continue
+        payload = json.loads(base64.b64decode(prop["value"], validate=True))
+        skin = payload["textures"].get("SKIN")
+        if not skin:
+            return None
+        # A renamed player can leave a cached name lookup pointing at a different account.
+        prefix = f"{root}/textures/skins/{user_id}/skin-"
+        if not re.fullmatch(re.escape(prefix) + r"(?:[0-9a-f]{24}|[0-9a-f]{32})\.png", skin["url"]):
+            return None
+        data = _public_bytes(skin["url"], MAX_WISC_TEXTURE_BYTES)
+        if not data:
+            raise ValueError("Player skin unavailable")
+        decode_wisc_texture("skin", data)
+        return data
+    return None
 
 
 @dataclass(frozen=True)

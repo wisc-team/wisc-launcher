@@ -4,7 +4,7 @@ import time
 from functools import lru_cache
 from math import ceil, exp, hypot
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from PyQt6.QtCore import (
     QAbstractAnimation, QEasingCurve, QElapsedTimer, QEvent, QObject, QParallelAnimationGroup,
@@ -421,8 +421,13 @@ class ArtworkBackground(QWidget):
             painter.fillRect(bounds, theme.with_alpha(QColor(theme.ACTIVE_BG), theme.HOME_CHROME_TINT_ALPHA))
         elif frosted == "page":
             # Secondary pages: show blurred artwork at the top, fading smoothly into
-            # the 100% opaque active theme background so cards sit on a solid dark base.
-            bg = QColor(theme.ACTIVE_BG)
+            # a near-black opaque base with a subtle theme undertone.
+            raw_bg = QColor(theme.ACTIVE_BG)
+            bg = QColor(
+                round(4 + (raw_bg.red() - 4) * 0.35),
+                round(4 + (raw_bg.green() - 4) * 0.35),
+                round(5 + (raw_bg.blue() - 5) * 0.35),
+            )
             fade = QLinearGradient(bounds.topLeft(), bounds.bottomLeft())
             fade.setColorAt(0.0, theme.with_alpha(bg, 90))
             fade.setColorAt(0.22, theme.with_alpha(bg, 198))
@@ -731,15 +736,65 @@ class IconTile(QWidget):
         )
 
 
+class _WidgetHoverFade(QObject):
+    """Default 120ms/170ms fade-in/fade-out hover tracker attached lazily to painted widgets."""
+
+    def __init__(self, widget: QWidget):
+        super().__init__(widget)
+        self._widget = widget
+        self.progress = 1.0 if widget.underMouse() and widget.isEnabled() else 0.0
+        self._anim = QVariantAnimation(self)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_step)
+        widget.installEventFilter(self)
+
+    def _on_step(self, value: object) -> None:
+        self.progress = float(value)
+        self._widget.update()
+
+    def _animate(self, target: float, duration_ms: int) -> None:
+        if reduced_motion(self._widget) or not self._widget.isVisible():
+            self._anim.stop()
+            self.progress = target
+            self._widget.update()
+            return
+        self._anim.stop()
+        self._anim.setDuration(duration_ms)
+        self._anim.setStartValue(self.progress)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._widget:
+            etype = event.type()
+            if etype == QEvent.Type.Enter and self._widget.isEnabled():
+                self._animate(1.0, 120)
+            elif etype in (QEvent.Type.Leave, QEvent.Type.Hide):
+                self._animate(0.0, 170)
+            elif etype == QEvent.Type.EnabledChange and not self._widget.isEnabled():
+                self._animate(0.0, 120)
+        return False
+
+
+def widget_hover_progress(widget: QWidget) -> float:
+    """Return a smoothly animated 0.0..1.0 hover progress for any QWidget."""
+    tracker = getattr(widget, "_wisc_hover_fade", None)
+    if tracker is None:
+        tracker = _WidgetHoverFade(widget)
+        setattr(widget, "_wisc_hover_fade", tracker)
+    return tracker.progress
+
+
 def paint_glass_control(widget: QWidget, painter: QPainter,
                         radius: float | tuple[float, float, float, float],
                         opacity: float = GLASS_OPACITY, *, pressed: bool = False,
-                        border: bool = True) -> None:
+                        border: bool = True, hover_progress: float | None = None) -> None:
     enabled = widget.isEnabled()
     focused = enabled and widget.hasFocus() and bool(widget.property("keyboardFocus"))
+    hover = widget_hover_progress(widget) if hover_progress is None else hover_progress
     interaction = (
         theme.GLASS_PRESSED_OPACITY if pressed and enabled
-        else theme.GLASS_HOVER_OPACITY if widget.underMouse() and enabled
+        else theme.GLASS_HOVER_OPACITY * hover if hover > 0.005 and enabled
         else theme.GLASS_FOCUS_OPACITY if focused else 0.0
     )
     parent = widget.parentWidget()
@@ -750,9 +805,175 @@ def paint_glass_control(widget: QWidget, painter: QPainter,
             break
         parent = parent.parentWidget()
     else:
-        paint_glass(widget, painter, radius=radius, opacity=opacity + interaction, border=border)
+        paint_glass(widget, painter, radius=radius, opacity=opacity, border=border)
+        if interaction:
+            paint_inset_glass(widget, painter, radius=radius, opacity=interaction, border=False)
     if focused:
         paint_inset_glass(widget, painter, radius=radius, opacity=theme.GLASS_FOCUS_HIGHLIGHT_OPACITY, border=False)
+
+
+def _inset_radius(radius: float | tuple[float, float, float, float], inset: float) -> float | tuple[float, float, float, float]:
+    if isinstance(radius, tuple):
+        return tuple(max(0.0, float(r) - inset) for r in radius)
+    return max(0.0, float(radius) - inset)
+
+
+def paint_accent_surface(widget: QWidget, painter: QPainter, bounds: QRectF, *,
+                         radius: float | tuple[float, float, float, float] = theme.RADIUS_BUTTON,
+                         accent: QColor | None = None, hovered: bool = False,
+                         hover_progress: float | None = None,
+                         pressed: bool = False, enabled: bool = True,
+                         border: bool = True) -> None:
+    """Paint a tactile 3D pop-up accent button (black rim, 3px top highlight, 3.5px bottom bevel)."""
+    source = find_artwork_background(widget)
+    appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
+    scaled_radius = appearance.radius(radius) if source is not None else theme.scaled_radius(radius)
+    outer_clip = _rounded_rect_path(bounds, scaled_radius)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    if border:
+        painter.fillPath(outer_clip, QColor(0, 0, 0))
+        inner_bounds = bounds.adjusted(1.0, 1.0, -1.0, -1.0)
+        inner_radius = _inset_radius(scaled_radius, 1.0)
+        inner_clip = _rounded_rect_path(inner_bounds, inner_radius)
+    else:
+        inner_bounds = bounds
+        inner_radius = scaled_radius
+        inner_clip = outer_clip
+
+    if not enabled:
+        painter.fillPath(inner_clip, QColor(theme.SURFACE))
+        painter.restore()
+        return
+
+    base = QColor(accent) if accent is not None else widget.window().palette().color(QPalette.ColorRole.Highlight)
+    hp = (1.0 if hovered else 0.0) if hover_progress is None else max(0.0, min(1.0, hover_progress))
+    if pressed:
+        fill = base.darker(114)
+    elif hp > 0.005:
+        bright = base.lighter(112)
+        fill = QColor(
+            round(base.red() + (bright.red() - base.red()) * hp),
+            round(base.green() + (bright.green() - base.green()) * hp),
+            round(base.blue() + (bright.blue() - base.blue()) * hp),
+        )
+    else:
+        fill = base
+
+    painter.fillPath(inner_clip, fill.darker(106) if pressed else fill)
+
+    if not pressed:
+        bottom_band = inner_clip.subtracted(_rounded_rect_path(inner_bounds.adjusted(0.0, -3.5, 0.0, -3.5), inner_radius))
+        painter.fillPath(bottom_band, QColor(0, 0, 0, 110))
+
+    painter.restore()
+
+
+def paint_accent_card(widget: QWidget, painter: QPainter, bounds: QRectF, *,
+                      radius: float | tuple[float, float, float, float] = theme.RADIUS_BUTTON,
+                      accent: QColor | None = None, border: bool = True,
+                      depth: bool = True) -> None:
+    """Paint a non-button accented surface with a diagonal two-tone sheen, below depth, and black rim."""
+    source = find_artwork_background(widget)
+    appearance = source.appearance if source is not None else theme.DEFAULT_APPEARANCE
+    scaled_radius = appearance.radius(radius) if source is not None else theme.scaled_radius(radius)
+    outer_clip = _rounded_rect_path(bounds, scaled_radius)
+
+    painter.save()
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+
+    if border:
+        painter.fillPath(outer_clip, QColor(0, 0, 0))
+        inner_bounds = bounds.adjusted(1.0, 1.0, -1.0, -1.0)
+        inner_radius = _inset_radius(scaled_radius, 1.0)
+        inner_clip = _rounded_rect_path(inner_bounds, inner_radius)
+    else:
+        inner_bounds = bounds
+        inner_radius = scaled_radius
+        inner_clip = outer_clip
+
+    base = QColor(accent) if accent is not None else widget.window().palette().color(QPalette.ColorRole.Highlight)
+    painter.fillPath(inner_clip, base)
+
+    painter.save()
+    painter.setClipPath(inner_clip, Qt.ClipOperation.IntersectClip)
+    sheen = QPainterPath()
+    sheen.moveTo(inner_bounds.left(), inner_bounds.top())
+    sheen.lineTo(inner_bounds.left() + inner_bounds.width() * 0.56, inner_bounds.top())
+    sheen.lineTo(inner_bounds.left() + inner_bounds.width() * 0.34, inner_bounds.bottom())
+    sheen.lineTo(inner_bounds.left(), inner_bounds.bottom())
+    sheen.closeSubpath()
+    painter.fillPath(sheen, QColor(255, 255, 255, 26))
+    painter.restore()
+    if depth:
+        bottom_band = inner_clip.subtracted(_rounded_rect_path(inner_bounds.adjusted(0.0, -3.5, 0.0, -3.5), inner_radius))
+        painter.fillPath(bottom_band, QColor(0, 0, 0, 110))
+    painter.restore()
+
+
+class HoverFadeTracker(QObject):
+    """Per-item smooth fade-in / fade-out hover opacity tracker."""
+
+    def __init__(self, target: QWidget, *, fade_in_ms: int = 120, fade_out_ms: int = 170):
+        super().__init__(target)
+        self._target = target
+        self._fade_in_ms = max(1, fade_in_ms)
+        self._fade_out_ms = max(1, fade_out_ms)
+        self._active_key: Any = None
+        self._alphas: dict[Any, float] = {}
+        self._last_tick = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._step)
+
+    def set_hovered(self, key: Any) -> None:
+        if key == self._active_key:
+            return
+        self._active_key = key
+        if reduced_motion(self._target):
+            self._timer.stop()
+            self._alphas = {key: 1.0} if key is not None else {}
+            self._target.update()
+            return
+        if key is not None and key not in self._alphas:
+            self._alphas[key] = 0.0
+        if not self._timer.isActive():
+            self._last_tick = time.monotonic()
+            self._timer.start()
+
+    def alpha(self, key: Any) -> float:
+        return self._alphas.get(key, 0.0)
+
+    def _step(self) -> None:
+        now = time.monotonic()
+        dt = max(1.0, (now - self._last_tick) * 1000.0)
+        self._last_tick = now
+        done = []
+        still_running = False
+        keys = set(self._alphas) | ({self._active_key} if self._active_key is not None else set())
+        for key in keys:
+            cur = self._alphas.get(key, 0.0)
+            if key == self._active_key:
+                nxt = min(1.0, cur + dt / self._fade_in_ms)
+                if nxt < 1.0:
+                    still_running = True
+                self._alphas[key] = nxt
+            else:
+                nxt = max(0.0, cur - dt / self._fade_out_ms)
+                if nxt <= 0.0:
+                    done.append(key)
+                else:
+                    still_running = True
+                    self._alphas[key] = nxt
+        for key in done:
+            self._alphas.pop(key, None)
+        if not still_running:
+            self._timer.stop()
+        self._target.update()
 
 
 class GlassButton(QPushButton):
@@ -764,15 +985,57 @@ class GlassButton(QPushButton):
                  border: bool = True):
         super().__init__(text, parent)
         self._radius, self._opacity, self._accented, self._border = radius, opacity, accented, border
+        self._hover_progress = 0.0
+        self._hover_anim = QVariantAnimation(self)
+        self._hover_anim.setDuration(130)
+        self._hover_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._hover_anim.valueChanged.connect(self._on_hover_step)
         self.setProperty("glass", True)
         self.setProperty("primary", accented)
 
-    def paintEvent(self, event) -> None:
-        if self._accented or self.isChecked():
-            super().paintEvent(event)
+    def _on_hover_step(self, value: object) -> None:
+        self._hover_progress = float(value)
+        self.update()
+
+    def _animate_hover(self, target: float) -> None:
+        if reduced_motion(self):
+            self._hover_anim.stop()
+            self._hover_progress = target
+            self.update()
             return
+        self._hover_anim.stop()
+        self._hover_anim.setStartValue(self._hover_progress)
+        self._hover_anim.setEndValue(target)
+        self._hover_anim.start()
+
+    def enterEvent(self, event) -> None:
+        super().enterEvent(event)
+        self._animate_hover(1.0)
+
+    def leaveEvent(self, event) -> None:
+        super().leaveEvent(event)
+        self._animate_hover(0.0)
+
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        paint_glass_control(self, painter, self._radius, self._opacity, pressed=self.isDown(), border=self._border)
+        focused = self.isEnabled() and self.hasFocus() and bool(self.property("keyboardFocus"))
+        hp = 1.0 if focused else self._hover_progress
+        if self._accented or self.isChecked():
+            paint_accent_surface(
+                self,
+                painter,
+                QRectF(self.rect()),
+                radius=self._radius,
+                hover_progress=hp,
+                pressed=self.isDown(),
+                enabled=self.isEnabled(),
+                border=self._border,
+            )
+        else:
+            paint_glass_control(
+                self, painter, self._radius, self._opacity,
+                pressed=self.isDown(), border=self._border, hover_progress=hp,
+            )
         painter.end()
         super().paintEvent(event)
 
@@ -1115,28 +1378,41 @@ class _DropdownItemDelegate(QStyledItemDelegate):
             painter.setOpacity(eased_t)
             painter.translate(0.0, (1.0 - eased_t) * (-8.0 if popup._open_below else 8.0))
         bounds = QRectF(option.rect).adjusted(0, 1, 0, -1)
-        accent = self.selector.window().palette().color(QPalette.ColorRole.Highlight)
+        palette = self.selector.window().palette()
+        accent = palette.color(QPalette.ColorRole.Highlight)
+        on_accent = palette.color(QPalette.ColorRole.HighlightedText)
         selected = index.row() == self.selector.currentIndex()
+        view = self.parent()
+        hover_alpha = view._hover_fade.alpha(index.row()) if isinstance(view, _DropdownListView) else 0.0
+        highlighted = bool(option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver))
         enabled = bool(index.flags() & Qt.ItemFlag.ItemIsEnabled)
-        if option.state & (QStyle.StateFlag.State_Selected | QStyle.StateFlag.State_MouseOver):
-            tint = QColor(accent)
-            tint.setAlpha(theme.DROPDOWN_HOVER_ALPHA if enabled else 0)
+        if enabled and selected:
+            paint_accent_card(
+                self.selector,
+                painter,
+                bounds,
+                radius=theme.RADIUS_FIELD,
+                accent=accent.lighter(108) if (hover_alpha > 0.5 or highlighted) else accent,
+                border=False,
+                depth=False,
+            )
+        elif enabled and hover_alpha > 0.005:
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(tint)
+            painter.setBrush(QColor(255, 255, 255, round(24 * hover_alpha)))
             painter.drawRoundedRect(
                 bounds,
                 theme.scaled_radius(theme.RADIUS_FIELD),
                 theme.scaled_radius(theme.RADIUS_FIELD),
             )
         painter.setFont(self.selector.font())
-        painter.setPen(QColor(TEXT if enabled else MUTED))
+        painter.setPen(on_accent if (selected and enabled) else QColor(TEXT if enabled else MUTED))
         text_bounds = option.rect.adjusted(10, 0, -30, 0)
         text_bounds = self.selector._paint_item_icon(painter, index.row(), text_bounds)
         label = painter.fontMetrics().elidedText(str(index.data() or ""),
                                                 Qt.TextElideMode.ElideRight, max(0, text_bounds.width()))
         painter.drawText(text_bounds, Qt.AlignmentFlag.AlignVCenter, label)
         if selected:
-            painter.setPen(QPen(accent, theme.STROKE_ICON, Qt.PenStyle.SolidLine,
+            painter.setPen(QPen(on_accent if enabled else QColor(MUTED), theme.STROKE_ICON, Qt.PenStyle.SolidLine,
                                 Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
             x, y = bounds.right() - 16, bounds.center().y()
             check = QPainterPath()
@@ -1166,6 +1442,23 @@ class _DropdownListView(QListView):
         enable_smooth_scroll(self)
         self.clicked.connect(selector._choose_index)
         self.activated.connect(selector._choose_index)
+        self._hover_fade = HoverFadeTracker(self.viewport())
+
+    def mouseMoveEvent(self, event) -> None:
+        idx = self.indexAt(event.position().toPoint())
+        row = idx.row() if (idx.isValid() and (idx.flags() & Qt.ItemFlag.ItemIsEnabled)) else None
+        self._hover_fade.set_hovered(row)
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hover_fade.set_hovered(None)
+        super().leaveEvent(event)
+
+    def currentChanged(self, current, previous) -> None:
+        super().currentChanged(current, previous)
+        if current.isValid() and not self.underMouse():
+            row = current.row() if (current.flags() & Qt.ItemFlag.ItemIsEnabled) else None
+            self._hover_fade.set_hovered(row)
 
     def keyPressEvent(self, event) -> None:
         if event.key() in (Qt.Key.Key_Escape, Qt.Key.Key_F4):
@@ -1271,6 +1564,10 @@ class _DropdownPopup(QWidget):
         popup_h = card_h + _DROPDOWN_SHADOW_PAD_TOP + _DROPDOWN_SHADOW_PAD_BOTTOM
         self.resize(popup_w, popup_h)
         self.move(self._target_pos)
+        if reduced_motion(self.selector):
+            self._on_anim_finished()
+            self.show()
+            return
         self.setWindowOpacity(0.0)
         self._apply_unfold_mask(0.0)
         self.show()
@@ -1446,6 +1743,7 @@ class LauncherComboBox(QComboBox):
         self.update()
 
     def hidePopup(self, *, animate: bool = True) -> None:
+        animate = animate and not reduced_motion(self)
         if self._popup is not None:
             self._popup.close_animated(animate=animate)
         if not animate:
@@ -1613,9 +1911,9 @@ def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, s
     p.fillRect(bounds, shade)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
     if icon is not None:
-        icon_size = 44
-        icon_x = 16.0
-        icon_y = max(10.0, (h - 60 - icon_size) / 2.0)
+        icon_size = 36
+        icon_x = 14.0
+        icon_y = h - 30 - icon_size / 2
         icon_rect = QRectF(icon_x, icon_y, icon_size, icon_size)
         shadow_center = QPointF(icon_rect.center().x(), icon_rect.center().y() + 2.0)
         shadow_radius = icon_size * 0.85
@@ -1638,36 +1936,49 @@ def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, s
 
 
 def paint_profile_caption(painter: QPainter, title: str, details: str, w: int, h: int,
-                          accent: str, *, selected: bool = False, has_actions: bool = False,
-                          highlighted: bool = False) -> None:
+                          accent: str, *, selected: bool = False,
+                          highlighted: bool = False, highlight_progress: float | None = None,
+                          on_accent: str = SURFACE) -> None:
     """Keep artwork cards identical in native widgets and model/view rendering."""
     bounds = QRectF(0, 0, w, h).adjusted(1, 1, -1, -1)
     painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+    card_radius = theme.scaled_radius(theme.RADIUS_CARD)
+    hp = (1.0 if highlighted else 0.0) if highlight_progress is None else max(0.0, min(1.0, highlight_progress))
+    if hp > 0.005:
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.with_alpha(TEXT, round(theme.WINDOW_HOVER_ALPHA * hp)))
+        painter.drawRoundedRect(bounds, card_radius, card_radius)
+    left = 62
+    text_width = max(0, w - left - 14 - (30 if selected else 0))
     painter.setPen(QColor(TEXT))
-    painter.setFont(ui_font(theme.FONT_ROW_TITLE, bold=True))
-    title = painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, w - 28)
-    painter.drawText(14, h - 32, title)
+    painter.setFont(ui_font(theme.FONT_SUBHEADING, bold=True))
+    title = painter.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, text_width)
+    painter.drawText(left, h - 33, title)
     painter.setPen(QColor(MUTED))
-    painter.setFont(ui_font(theme.FONT_SMALL))
-    details = painter.fontMetrics().elidedText(details, Qt.TextElideMode.ElideRight, w - 28)
-    painter.drawText(14, h - 14, details)
+    painter.setFont(ui_font(theme.FONT_DETAIL))
+    details = painter.fontMetrics().elidedText(details, Qt.TextElideMode.ElideRight, text_width)
+    painter.drawText(left, h - 14, details)
     if selected:
-        marker = w - (66 if has_actions else 31)
+        painter.save()
+        painter.translate(w - 24, h - 30)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(accent))
-        painter.drawEllipse(QRectF(marker, 13, 18, 18))
-        painter.setPen(QPen(QColor(SURFACE), theme.STROKE_SELECTION, Qt.PenStyle.SolidLine,
+        painter.drawEllipse(QRectF(-10, -10, 20, 20))
+        painter.setPen(QPen(QColor(on_accent), theme.STROKE_SELECTION, Qt.PenStyle.SolidLine,
                             Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         check = QPainterPath()
-        check.moveTo(marker + 5, 22)
-        check.lineTo(marker + 8, 25)
-        check.lineTo(marker + 13, 19)
+        check.moveTo(-4, 0)
+        check.lineTo(-1, 3)
+        check.lineTo(4, -3)
         painter.drawPath(check)
-    card_radius = theme.scaled_radius(theme.RADIUS_CARD)
-    if selected or highlighted:
+        painter.restore()
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(QColor(accent), theme.STROKE_SELECTION))
         painter.drawRoundedRect(bounds, card_radius, card_radius)
+    elif hp > 0.005:
+        paint_glass_border(painter, bounds, card_radius)
+        paint_glass_border(painter, bounds, card_radius, color=theme.with_alpha(TEXT, round(105 * hp)),
+                           width=theme.STROKE_FOCUS)
     else:
         paint_glass_border(painter, bounds, card_radius)
 
@@ -1930,9 +2241,10 @@ class ProfileCard(QAbstractButton):
             self._surface = self._compose_surface(bounds)
             self._surface_size = key
         painter.drawPixmap(0, 0, self._surface)
+        hp = max(widget_hover_progress(self), 1.0 if (self.hasFocus() and self.property("keyboardFocus")) else 0.0)
         paint_profile_caption(painter, self.title, self.details, self.width(), self.height(), self._accent,
-                              selected=self.isChecked(), has_actions=self._actions_button is not None,
-                              highlighted=self.underMouse() or bool(self.hasFocus() and self.property("keyboardFocus")))
+                              selected=self.isChecked(), on_accent=self.palette().highlightedText().color().name(),
+                              highlight_progress=hp)
 
 
 REVEAL_TOTAL_MS = 500
@@ -2861,17 +3173,18 @@ class _ViewportFadeOverlay(QWidget):
 
     _edge = "bottom"
 
-    def __init__(self, area: QAbstractScrollArea):
+    def __init__(self, area: QAbstractScrollArea, *, hide_at_end: bool = False):
         super().__init__(area)
         self._area = area
         self._viewport = area.viewport()
+        self._hide_at_end = hide_at_end
         self._inset_source: ArtworkBackground | None = None
         self._strip_key: tuple | None = None
         self._strip_pixmap: QPixmap | None = None
-        self._opacity = 0.0 if self._edge == "top" else 1.0
+        self._opacity = 0.0 if (self._edge == "top" or self._hide_at_end) else 1.0
         self._target_visible = False
         self._fade_anim: QVariantAnimation | None = None
-        if self._edge == "top":
+        if self._edge == "top" or self._hide_at_end:
             self._fade_anim = QVariantAnimation(self)
             self._fade_anim.setDuration(160)
             self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -2883,7 +3196,7 @@ class _ViewportFadeOverlay(QWidget):
         self._viewport.installEventFilter(self)
         bar = area.verticalScrollBar()
         bar.rangeChanged.connect(self._sync_geometry)
-        if self._edge == "top":
+        if self._edge == "top" or self._hide_at_end:
             bar.valueChanged.connect(self._sync_geometry)
         self._sync_geometry()
 
@@ -2936,6 +3249,9 @@ class _ViewportFadeOverlay(QWidget):
         if source is not None:
             source.bottom_inset_changed.connect(self._sync_geometry)
 
+    def sync(self) -> None:
+        self._sync_geometry()
+
     def _sync_geometry(self, *_args) -> None:
         try:
             vp = self._area.viewport()
@@ -2945,6 +3261,8 @@ class _ViewportFadeOverlay(QWidget):
             has_scroll = vp.isVisible() and bar.maximum() > bar.minimum()
             if self._edge == "top":
                 has_scroll = has_scroll and bar.value() > bar.minimum()
+            elif self._hide_at_end:
+                has_scroll = has_scroll and bar.value() < bar.maximum()
             if not has_scroll:
                 self._set_inset_source(None)
                 self._set_target_visible(False)
@@ -3035,16 +3353,17 @@ class _ViewportFadeOverlay(QWidget):
                 strip.setDevicePixelRatio(dpr)
             strip.fill(Qt.GlobalColor.transparent)
             p = QPainter(strip)
+            if source is not None:
+                p.save()
+                p.translate(-origin.x(), -origin.y())
+                source.paint_current_artwork(p)
+                p.restore()
             if panel is not None:
                 p.save()
                 p.translate(-panel_origin.x(), -panel_origin.y())
                 panel.paint_surface(p)
                 p.restore()
-            elif source is not None:
-                p.translate(-origin.x(), -origin.y())
-                source.paint_current_artwork(p)
-                p.translate(origin.x(), origin.y())
-            else:
+            elif source is None:
                 p.fillRect(QRectF(self.rect()), QColor(theme.ACTIVE_BG))
             mask = QLinearGradient(0, 0, 0, self.height())
             if self._edge == "top":
@@ -3078,12 +3397,12 @@ class TopFadeOverlay(_ViewportFadeOverlay):
     _edge = "top"
 
 
-def attach_bottom_fade(area: QAbstractScrollArea) -> BottomFadeOverlay:
-    """Attach a bottom-edge fade overlay to a QListView or QScrollArea."""
+def attach_bottom_fade(area: QAbstractScrollArea, *, hide_at_end: bool = False) -> BottomFadeOverlay:
+    """Attach a bottom-edge fade overlay to a QListView, QTextBrowser, or QScrollArea."""
     existing = getattr(area, "_bottom_fade_overlay", None)
     if isinstance(existing, BottomFadeOverlay):
         return existing
-    overlay = BottomFadeOverlay(area)
+    overlay = BottomFadeOverlay(area, hide_at_end=hide_at_end)
     area._bottom_fade_overlay = overlay
     return overlay
 
@@ -3157,14 +3476,14 @@ class SlidingTabBar(QWidget):
             self.update()
             return
         tx, tw = float(button.x()), float(button.width())
-        if not animate or not self.isVisible() or not self._pill_initialized or tw <= 0:
+        if not animate or reduced_motion(self) or not self.isVisible() or not self._pill_initialized or tw <= 0:
             self._anim.stop()
             self._pill_x = self._target_x = tx
             self._pill_w = self._target_w = tw
             self._pill_initialized = tw > 0
             self.update()
             return
-        if abs(tx - self._pill_x) < 0.5 and abs(tw - self._pill_w) < 0.5:
+        if abs(tx - self._target_x) < 0.5 and abs(tw - self._target_w) < 0.5:
             return
         self._anim.stop()
         self._start_x, self._start_w = self._pill_x, self._pill_w
@@ -3192,13 +3511,11 @@ class SlidingTabBar(QWidget):
         paint_glass(self, painter, radius=theme.RADIUS_BUTTON)
         if self._active_button is None or not self._pill_initialized or self._pill_w <= 0:
             return
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        tint = QColor(self._accent)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(tint)
-        pill_radius = float(theme.scaled_radius(theme.RADIUS_BUTTON))
-        painter.drawRoundedRect(
+        paint_accent_card(
+            self,
+            painter,
             QRectF(self._pill_x, 0.0, self._pill_w, float(self.height())),
-            pill_radius,
-            pill_radius,
+            radius=theme.RADIUS_BUTTON,
+            accent=QColor(self._accent),
+            border=True,
         )

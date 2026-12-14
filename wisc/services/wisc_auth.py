@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from wisc.core import storage
 
@@ -28,6 +29,19 @@ LAUNCH_TEXTURE_TIMEOUT = (0.7, 1.2)
 USERNAME_PATTERN = re.compile(r"[A-Za-z0-9_]{3,16}")
 # Startup, launch, and Settings share one session. A refresh can rotate both tokens.
 _SESSION_LOCK = threading.RLock()
+_THREAD_HTTP = threading.local()
+
+
+def _http_session() -> requests.Session:
+    """Return a thread-local Session with keep-alive connection pooling."""
+    session = getattr(_THREAD_HTTP, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _THREAD_HTTP.session = session
+    return session
 
 
 class WiscAuthError(Exception):
@@ -129,7 +143,7 @@ def _request_json(
     if json_body is not None:
         headers["Content-Type"] = "application/json"
 
-    client = session or requests
+    client = session or _http_session()
     try:
         response = client.request(
             method,
@@ -711,6 +725,48 @@ def _require_wisc_access(account: dict) -> str:
     if account.get("access_token") or account.get("refresh_token"):
         raise WiscNetworkError("Could not connect to Wisc. Try again when you’re online.")
     raise WiscSessionExpiredError("Sign in again from Settings → Accounts.", code="UNAUTHORIZED")
+
+
+def _friends_session(token: str, user: str) -> tuple[str, str, str] | None:
+    # Only connect to the hosted project that issued this account's existing session.
+    try:
+        _, encoded, _ = token.split('.')
+        claims = json.loads(base64.urlsafe_b64decode(encoded + '=' * (-len(encoded) % 4)))
+        issuer = re.fullmatch(r'https://([a-z0-9]{20}\.supabase\.co)/auth/v1', str(claims.get('iss')))
+        if issuer and user and claims.get('sub') == user:
+            return issuer[1], user, token
+    except (ValueError, UnicodeError, AttributeError):
+        pass
+    return None
+
+
+def friends_request(account_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Use the saved session directly for heartbeats. Refresh only on expiry."""
+    account = _saved_wisc_account(account_id)
+    if account.get("wisc_session_issue"):
+        raise WiscSessionExpiredError("Sign in again to use Friends.")
+
+    def post(token: str) -> dict[str, Any]:
+        result = _request_json("POST", "/friends", access_token=token, json_body=payload, timeout=(3, 7))
+        if payload["action"] == "typing" and result.get("ok"):
+            return {}
+        compact = payload.get("compact") and result.get("people") is None
+        if (not result.get("ok") or not (compact or isinstance(result.get("people"), list))
+                or not isinstance(result.get("messages"), list)
+                or result.get("status") not in ("online", "away", "invisible")):
+            raise WiscNetworkError("Friends is unavailable.")
+        result.pop("_session", None)
+        if session := _friends_session(token, account.get("user_id", "")):
+            result["_session"] = session
+        return result
+
+    if token := account.get("access_token"):
+        try:
+            return post(token)
+        except WiscSessionExpiredError:
+            pass
+    synced = ensure_wisc_session_for_launch(account)
+    return post(_require_wisc_access(synced))
 
 
 def _requires_deletion_password(account: dict) -> bool:

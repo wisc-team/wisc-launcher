@@ -53,6 +53,7 @@ _TAB_PAGES = {
     "installations": ("library", "Library"),
     "skins": ("skins", "Skins"),
     "mods": ("mods", "Mods & Modpacks"),
+    "friends": ("friends", "Friends"),
     "options": ("options", "Settings"),
 }
 
@@ -343,6 +344,7 @@ class QtLauncherWindow(FramelessWindow):
         self._startup_profiles = profiles if defer_startup else None
         self._startup_token: int | None = None
         self._account_refresh_generation = 0
+        self._friends = None
         self._intro_played = not play_intro
         self._intro: StartupIntroOverlay | None = None
         self.presence: DiscordPresence | None = None
@@ -529,6 +531,9 @@ class QtLauncherWindow(FramelessWindow):
         self.home.action_requested.connect(self._library_action)
         self.home.account_requested.connect(self._open_accounts)
         self.home.logs_requested.connect(self._show_logs)
+        from wisc.ui.friend_sync import FriendSync
+        self.friend_sync = FriendSync(self.services, self)
+        self.friend_sync.badge.connect(self.side_rail.buttons["friends"].set_badge)
         self._install_shortcuts()
         self._refresh_home_account()
         self.apply_theme(data.theme_name)
@@ -576,6 +581,15 @@ class QtLauncherWindow(FramelessWindow):
             self._skins.accounts_requested.connect(self._open_accounts)
             self.pages.addWidget(self._skins)
         return self._skins
+
+    @property
+    def friends(self):
+        if self._friends is None:
+            from wisc.ui.friends import FriendsPage
+            self._friends = FriendsPage(self.friend_sync, self._colors)
+            self._friends.accounts_requested.connect(self._open_accounts)
+            self.pages.addWidget(self._friends)
+        return self._friends
 
     def _curseforge_client(self) -> CurseForgeClient:
         if self._curseforge is None:
@@ -753,7 +767,7 @@ class QtLauncherWindow(FramelessWindow):
             account_id, profile_changed, issue = result
             if self._options is not None and hasattr(self._options, "_accounts_box"):
                 self._options._refresh_accounts_list()
-            if profile_changed and get_active_account().get("id") == account_id:
+            if (profile_changed or issue) and get_active_account().get("id") == account_id:
                 self._refresh_home_account()
             if issue not in ("DEVICE_REVOKED", "ACCOUNT_BANNED"):
                 return
@@ -835,6 +849,8 @@ class QtLauncherWindow(FramelessWindow):
             self._mods.shutdown()
         if self._skins is not None:
             self._skins.shutdown()
+        if hasattr(self, "friend_sync"):
+            self.friend_sync.stop()
         if self._options is not None:
             self._options.shutdown()
         if self.updater is not None and not self.updater.applying:
@@ -909,13 +925,22 @@ class QtLauncherWindow(FramelessWindow):
 
     def _install_shortcuts(self) -> None:
         """Bind the launcher's global keyboard shortcuts once Home exists."""
-        for index, page in enumerate(("home", "installations", "skins", "mods", "options"), start=1):
-            shortcut = QShortcut(QKeySequence(f"Ctrl+{index}"), self)
+        for index, page in enumerate(("home", "installations", "skins", "mods", "options", "friends"), start=1):
+            sequence = QKeySequence(f"Ctrl+{index}")
+            shortcut = QShortcut(sequence, self)
+            button = self.side_rail.buttons[page]
+            button.setToolTip(f"{button.accessibleName()}  ({sequence.toString(QKeySequence.SequenceFormat.NativeText)})")
             shortcut.activated.connect(lambda target=page: self.navigate(target))
         QShortcut(QKeySequence("Ctrl+F"), self).activated.connect(self._focus_search)
         QShortcut(QKeySequence("Ctrl+L"), self).activated.connect(self._show_logs)
 
     def _focus_search(self) -> None:
+        if self._current_page == "friends":
+            if self._friends is None:
+                self._focus_search_page = "friends"
+            else:
+                self._friends.focus_search()
+            return
         target = "mods" if self._current_page == "mods" else "installations"
         widget = self._mods if target == "mods" else self._library
         if widget is not None and self.pages.currentWidget() is widget:
@@ -1145,6 +1170,8 @@ class QtLauncherWindow(FramelessWindow):
 
         account = get_active_account()
         self._account_refresh_generation += 1
+        if not self._explicit_preview:
+            self.friend_sync.account_changed(account)
         if self._skins is not None:
             self._skins.account_changed(account)
         generation = self._account_refresh_generation
@@ -1824,7 +1851,7 @@ class QtLauncherWindow(FramelessWindow):
         self.background.invalidate_frames()
         self.home.apply_theme(colors)
         self.progress_host.apply_theme(colors)
-        for secondary in (self._library, self._skins, self._mods, self._options, self._profile_editor, self._update_ready_page):
+        for secondary in (self._library, self._skins, self._mods, self._friends, self._options, self._profile_editor, self._update_ready_page):
             if secondary is not None:
                 secondary.apply_theme(colors)
         self.title_bar.apply_theme(colors)

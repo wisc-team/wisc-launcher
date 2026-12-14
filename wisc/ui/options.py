@@ -74,9 +74,11 @@ from wisc.ui.components import (
     LauncherComboBox,
     PageHeader,
     StaggeredReveal,
+    paint_accent_surface,
     paint_glass_control,
     paint_switch,
     text_label,
+    widget_hover_progress,
 )
 from wisc.ui.tasks import ServiceRunner
 
@@ -482,10 +484,13 @@ class _AddAccountTile(QAbstractButton):
     """One accessible button for the entire provider row."""
 
     def __init__(self, kind: str, title: str, subtitle: str, accent: str,
-                 badge: str | None = None, parent: QWidget | None = None):
+                 badge: str | None = None, parent: QWidget | None = None, *,
+                 accented: bool = False, accent_text: str = theme.TEXT):
         super().__init__(parent)
         self.kind = kind
+        self._accented = accented
         self._accent = QColor(accent)
+        self._accent_text = QColor(accent_text)
 
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
@@ -504,34 +509,54 @@ class _AddAccountTile(QAbstractButton):
         title_row = QHBoxLayout()
         title_row.setContentsMargins(0, 0, 0, 0)
         title_row.setSpacing(8)
-        title_row.addWidget(text_label(title, theme.FONT_SUBHEADING, bold=True))
-        if badge:
-            title_row.addWidget(BadgePill(badge, active=True), 0, Qt.AlignmentFlag.AlignVCenter)
+        self._title_label = text_label(title, theme.FONT_SUBHEADING, bold=True)
+        title_row.addWidget(self._title_label)
+        self._badge = BadgePill(badge, active=True) if badge else None
+        if self._badge is not None:
+            title_row.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
         labels.addLayout(title_row)
-        labels.addWidget(text_label(subtitle, theme.FONT_LABEL, muted=True))
+        self._subtitle_label = text_label(subtitle, theme.FONT_LABEL, muted=not accented)
+        labels.addWidget(self._subtitle_label)
         layout.addLayout(labels, 1)
         layout.setAlignment(labels, Qt.AlignmentFlag.AlignVCenter)
         self._arrow = QLabel()
         self._arrow.setFixedWidth(theme.ICON_BTN + 4)
         self._arrow.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self._arrow)
-        self.set_accent(accent)
+        self.set_accent(accent, accent_text)
 
     def _refresh_arrow(self) -> None:
         highlighted = self.isEnabled() and (
             self.underMouse() or (self.hasFocus() and bool(self.property("keyboardFocus")))
         )
-        color = self._accent.name() if highlighted else theme.MUTED
+        if self._accented:
+            color = self._accent_text.name()
+        else:
+            color = self._accent.name() if highlighted else theme.MUTED
         self._arrow.setPixmap(ui_pixmap("material-arrow_forward", color, theme.ICON_BTN))
         self._arrow.setAlignment(
             (Qt.AlignmentFlag.AlignRight if highlighted else Qt.AlignmentFlag.AlignLeft)
             | Qt.AlignmentFlag.AlignVCenter
         )
 
-    def set_accent(self, accent: str) -> None:
+    def set_accent(self, accent: str, accent_text: str | None = None) -> None:
         self._accent = QColor(accent)
+        if accent_text is not None:
+            self._accent_text = QColor(accent_text)
+        if self._accented:
+            ink = self._accent_text.name()
+            sub = theme.with_alpha(self._accent_text, 200).name(QColor.NameFormat.HexArgb)
+            self._title_label.setStyleSheet(f"color: {ink};")
+            self._subtitle_label.setStyleSheet(f"color: {sub};")
+            if self._badge is not None:
+                pill_bg = "rgba(0, 0, 0, 32)" if self._accent_text.lightness() < 128 else "rgba(0, 0, 0, 72)"
+                pill_border = "rgba(0, 0, 0, 48)" if self._accent_text.lightness() < 128 else "rgba(255, 255, 255, 56)"
+                self._badge.setStyleSheet(
+                    f"background: {pill_bg}; border: 1px solid {pill_border}; color: {ink};"
+                )
         self._refresh_arrow()
+        self.update()
 
     def enterEvent(self, event) -> None:
         super().enterEvent(event)
@@ -552,7 +577,22 @@ class _AddAccountTile(QAbstractButton):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        paint_glass_control(self, painter, theme.RADIUS_BUTTON, pressed=self.isDown())
+        if self._accented:
+            focused = self.isEnabled() and self.hasFocus() and bool(self.property("keyboardFocus"))
+            hp = 1.0 if focused else widget_hover_progress(self)
+            paint_accent_surface(
+                self,
+                painter,
+                QRectF(self.rect()),
+                radius=theme.RADIUS_BUTTON,
+                accent=self._accent,
+                hover_progress=hp,
+                pressed=self.isDown(),
+                enabled=self.isEnabled(),
+                border=True,
+            )
+        else:
+            paint_glass_control(self, painter, theme.RADIUS_BUTTON, pressed=self.isDown())
 
 
 class _SettingRow(GlassPanel):
@@ -1594,7 +1634,11 @@ class OptionsPage(QWidget):
             ("ely", "Ely.by", "Sign in with your username or email", self._add_ely_account, None),
             ("offline", "Play offline", "Choose a local player name", self._add_offline_account, None),
         ):
-            tile = _AddAccountTile(kind, title, subtitle, self._colors["btn_primary"], badge=badge)
+            tile = _AddAccountTile(
+                kind, title, subtitle, self._colors["btn_primary"], badge=badge,
+                accented=(kind == "wisc"),
+                accent_text=self._colors.get("btn_primary_text", theme.TEXT),
+            )
             tile.clicked.connect(lambda checked=False, run=action: run())
             self._account_cards.append(tile)
             welcome.add_provider(tile)
@@ -2328,7 +2372,7 @@ class OptionsPage(QWidget):
         for card in self._cards:
             card.apply_theme(colors)
         for tile in self._account_cards:
-            tile.set_accent(accent)
+            tile.set_accent(accent, colors.get("btn_primary_text", theme.TEXT))
         for switch in self._switches:
             switch.set_accent(accent)
         if hasattr(self, "_accounts_box"):

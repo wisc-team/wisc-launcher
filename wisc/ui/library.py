@@ -32,8 +32,8 @@ class LibraryPage(QWidget):
         layout.setContentsMargins(*theme.PAGE_MARGINS)
         layout.setSpacing(theme.PAGE_SPACING)
         heading = PageHeader("Library")
-        self.count = text_label("", theme.FONT_DETAIL, muted=True)
-        self.count.setFixedHeight(theme.RESULT_STATUS_HEIGHT)
+        self.count = text_label("", theme.FONT_BODY, muted=True)
+        heading.add_action(self.count)
         create = GlassButton("New profile", accented=True)
         create.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
         bind_button_icon(create, "plus", size=theme.ICON_BTN, colors=colors)
@@ -45,7 +45,8 @@ class LibraryPage(QWidget):
         filters = QHBoxLayout()
         filters.setSpacing(theme.TOOLBAR_GAP)
         self.search = GlassLineEdit(search_icon=True)
-        self.search.setPlaceholderText("Search profiles")
+        self.search.setPlaceholderText("Search by name, version or loader")
+        self.search.setToolTip("Search profiles  (Ctrl+F)")
         self.search.setAccessibleName("Search profiles")
         self.search.setClearButtonEnabled(True)
         self.search.setFixedHeight(theme.FIELD_HEIGHT)
@@ -95,9 +96,8 @@ class LibraryPage(QWidget):
         empty_layout.addStretch(1)
         self.results.addWidget(self.empty_host)
         body = QVBoxLayout()
-        body.setSpacing(theme.TOOLBAR_GAP)
+        body.setSpacing(theme.PAGE_SPACING)
         body.addLayout(filters)
-        body.addWidget(self.count)
         body.addWidget(self.results, 1)
         layout.addLayout(body, 1)
         self._reflow()
@@ -169,7 +169,9 @@ class LibraryPage(QWidget):
         if signature == self._layout_signature:
             return
         self._layout_signature = signature
-        self.count.setText(f"{len(profiles)} profile{'s' if len(profiles) != 1 else ''}")
+        total = len(self._profiles)
+        count = str(total) if len(profiles) == total else f"{len(profiles)} of {total}"
+        self.count.setText(f"{count} profile{'s' if total != 1 else ''}")
         if profiles:
             self.scroll.set_items([ContentItem(profile.id, profile.name,
                                               details=self._details(profile), payload=profile)
