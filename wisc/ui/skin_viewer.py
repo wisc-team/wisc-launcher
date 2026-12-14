@@ -8,8 +8,8 @@ import time
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QImage, QPainter, QPalette, QPen, QPixmap
-from PyQt6.QtWidgets import QScrollArea, QSizePolicy, QWidget
+from PyQt6.QtGui import QCursor, QImage, QPainter, QPalette, QPen, QPixmap
+from PyQt6.QtWidgets import QApplication, QScrollArea, QSizePolicy, QWidget
 
 from wisc.services.skins import CAPE_JOINTS, PREVIEW_HEIGHT, PREVIEW_SCALE, PREVIEW_WIDTH, PREVIEW_Y_OFFSET
 from wisc.ui import performance, theme
@@ -68,8 +68,10 @@ class SkinPreview(QWidget):
         self._drag = None
         self._last_drag_time = 0.0
         self._hover_pos: QPointF | None = None
+        self._last_global_cursor: QPoint | None = None
+        self._app_filter_installed = False
         self._idle_animations = True
-        self._cursor_tracking = False
+        self._cursor_tracking = True
         self._reduce_motion = False
         self._inspect_view = False
         self._animator = SkinAnimator()
@@ -249,6 +251,16 @@ class SkinPreview(QWidget):
 
         idle = self._idle_animations and not self._inspect_view and bool(renderer.rig_faces)
         gaze = None if self._inspect_view else self._pointer_gaze(renderer)
+        if self._cursor_tracking and not self._inspect_view and self._drag is None:
+            host = self.window()
+            if host is not None and host.isActiveWindow():
+                global_pos = QCursor.pos()
+                if self._last_global_cursor is None:
+                    self._last_global_cursor = global_pos
+                elif global_pos != self._last_global_cursor:
+                    self._last_global_cursor = global_pos
+                    self._hover_pos = QPointF(self.mapFromGlobal(global_pos))
+                    gaze = self._pointer_gaze(renderer)
         dragging = self._drag is not None
         if dragging:
             drag_decay = math.exp(-16.0 * (now - self._last_drag_time))
@@ -403,6 +415,22 @@ class SkinPreview(QWidget):
         self._gliding = False
         self._end_drag()
         self._hover_pos = None
+        self._last_global_cursor = None
+        self._remove_app_filter()
+
+    def _install_app_filter(self) -> None:
+        if not self._app_filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.installEventFilter(self)
+                self._app_filter_installed = True
+
+    def _remove_app_filter(self) -> None:
+        if self._app_filter_installed:
+            app = QApplication.instance()
+            if app is not None:
+                app.removeEventFilter(self)
+            self._app_filter_installed = False
 
     def shutdown(self) -> None:
         if self._closed:
@@ -426,6 +454,7 @@ class SkinPreview(QWidget):
                 self._host.removeEventFilter(self)
             self._host = host
             host.installEventFilter(self)
+        self._install_app_filter()
         self._sync_visibility()
 
     def resizeEvent(self, event) -> None:
@@ -435,9 +464,23 @@ class SkinPreview(QWidget):
             self.request_frame()
 
     def eventFilter(self, watched, event) -> bool:
-        if ((watched is self._host and event.type() == QEvent.Type.WindowStateChange)
-                or (watched is self._viewport and event.type() == QEvent.Type.Resize)):
+        event_type = event.type()
+        if ((watched is self._host and event_type == QEvent.Type.WindowStateChange)
+                or (watched is self._viewport and event_type == QEvent.Type.Resize)):
             self._sync_visibility()
+        elif watched is self._host and event_type == QEvent.Type.WindowDeactivate:
+            if self._hover_pos is not None or self._drag is not None:
+                self._end_drag()
+                self._hover_pos = None
+                self._last_global_cursor = None
+                self._start_animation()
+        elif (event_type == QEvent.Type.MouseMove and watched is not self
+              and self._active and self._cursor_tracking and not self._reduce_motion
+              and not self._inspect_view and self._drag is None):
+            if isinstance(watched, QWidget) and watched.window() is self.window() and hasattr(event, "globalPosition"):
+                self._hover_pos = QPointF(self.mapFromGlobal(event.globalPosition().toPoint()))
+                self._last_global_cursor = QCursor.pos()
+                self._start_animation()
         return super().eventFilter(watched, event)
 
     def _sync_visibility(self) -> None:
@@ -451,6 +494,7 @@ class SkinPreview(QWidget):
             return
         self._active = active
         if active:
+            self._install_app_filter()
             self._restore_thumbnail()
             self.request_frame()
             self._start_animation()
@@ -460,11 +504,12 @@ class SkinPreview(QWidget):
     def enterEvent(self, event) -> None:
         if self.hasMouseTracking():
             self._hover_pos = event.position()
+            self._last_global_cursor = QCursor.pos()
             self._start_animation()
         super().enterEvent(event)
 
     def leaveEvent(self, event) -> None:
-        if self._hover_pos is not None:
+        if self._hover_pos is not None and (not self._cursor_tracking or self._reduce_motion):
             self._hover_pos = None
             self._start_animation()
         super().leaveEvent(event)
@@ -526,6 +571,7 @@ class SkinPreview(QWidget):
         else:
             if self.hasMouseTracking():
                 self._hover_pos = event.position()
+                self._last_global_cursor = QCursor.pos()
                 self._start_animation()
             super().mouseMoveEvent(event)
 
@@ -533,7 +579,7 @@ class SkinPreview(QWidget):
         if event.button() == Qt.MouseButton.LeftButton and self._drag is not None:
             self._end_drag(coast=True)
             position = event.position()
-            self._hover_pos = position if self.hasMouseTracking() and QRectF(self.rect()).contains(position) else None
+            self._hover_pos = position if self.hasMouseTracking() else None
             self._start_animation()
             event.accept()
         else:

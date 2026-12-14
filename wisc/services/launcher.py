@@ -1994,6 +1994,111 @@ async def start_game(
 		launch_options["jvmArguments"].extend(skin_jvm_args)
 		launch_options["uuid"] = active_uuid
 
+	from wisc.services import client as wisc_client
+	from wisc.services import client_bridge as wisc_client_bridge
+	from wisc.services import perf_mods as wisc_perf_mods
+
+	client_bridge_instance = None
+	target_loader = str(target.get("loader") or "Vanilla")
+	target_mc_version = str(target.get("minecraft_version") or "")
+	target_loader_version = str(target.get("loader_version") or "")
+	client_enabled = wisc_client.is_client_enabled(settings, target)
+	fps_boost_enabled = bool(
+		target.get("wisc_client_fps_boost")
+		if isinstance(target, dict) and "wisc_client_fps_boost" in target
+		else (settings or {}).get("wisc_client_fps_boost", False)
+	)
+	if client_enabled and fps_boost_enabled and online_available:
+		try:
+			perf_result = await asyncio.to_thread(
+				wisc_perf_mods.ensure_perf_mods,
+				game_folder,
+				target_mc_version,
+				target_loader,
+				loader_version=target_loader_version,
+				progress=callback.get("setStatus"),
+			)
+			if perf_result.installed:
+				append_launcher_log(f"[WiscClient] Installed FPS mods: {', '.join(perf_result.installed)}")
+			for perf_err in perf_result.errors:
+				append_launcher_log(f"[WiscClient] FPS mod skipped: {perf_err}")
+		except Exception as exc:
+			append_launcher_log(f"[WiscClient] FPS boost check skipped: {exc}")
+
+	client_brackets_data = None
+	client_jar_dirs = None
+	if client_enabled and target_loader.lower() in {"fabric", "quilt"}:
+		remote_brackets, remote_cache = await asyncio.to_thread(
+			wisc_client.sync_remote_client_assets,
+			target_mc_version,
+			target_loader,
+			minecraft_dir=minecraft_directory,
+			online_available=online_available,
+		)
+		if remote_cache is not None:
+			client_jar_dirs = (
+				remote_cache,
+				wisc_client.BUNDLED_CLIENT_JARS_DIR,
+				wisc_client.SIBLING_CLIENT_REPO_DIR / "dist",
+			)
+		if remote_brackets is not None:
+			client_brackets_data = remote_brackets
+
+	staged_client_jar = await asyncio.to_thread(
+		wisc_client.stage_client_jar,
+		game_folder,
+		target_mc_version,
+		target_loader,
+		enabled=client_enabled,
+		brackets_data=client_brackets_data,
+		jar_dirs=client_jar_dirs,
+	)
+	if staged_client_jar is not None:
+		append_launcher_log(f"[WiscClient] Staged {staged_client_jar.name}")
+
+	if client_enabled and target_loader.lower() in {"fabric", "quilt"}:
+		try:
+			client_bridge_instance = wisc_client_bridge.ClientBridgeServer(
+				game_dir=game_folder,
+				session_info={
+					"username": account_username,
+					"accountType": account_type,
+					"uuid": active_uuid,
+					"minecraftVersion": target_mc_version,
+					"loader": target_loader,
+					"profileId": str(target.get("id") or ""),
+				},
+			)
+			bridge_port = await asyncio.to_thread(client_bridge_instance.start)
+			await asyncio.to_thread(
+				wisc_client.sync_client_config,
+				game_folder,
+				enabled=True,
+				username=account_username,
+				account_type=account_type,
+				account_uuid=active_uuid,
+				settings=settings,
+				profile=target,
+				bridge_port=bridge_port,
+				bridge_token_file=client_bridge_instance.token_file,
+			)
+		except Exception as exc:
+			append_launcher_log(f"[WiscClient] Bridge startup skipped: {exc}")
+			if client_bridge_instance is not None:
+				client_bridge_instance.stop()
+				client_bridge_instance = None
+	else:
+		await asyncio.to_thread(
+			wisc_client.sync_client_config,
+			game_folder,
+			enabled=False,
+			username=account_username,
+			account_type=account_type,
+			account_uuid=active_uuid,
+			settings=settings,
+			profile=target,
+		)
+
 	if cancel_event is not None and cancel_event.is_set():
 		raise DownloadCancelled("Launch cancelled.")
 
@@ -2061,6 +2166,11 @@ async def start_game(
 		if skin_server_instance is not None:
 			try:
 				skin_server_instance.stop()
+			except Exception:
+				pass
+		if client_bridge_instance is not None:
+			try:
+				client_bridge_instance.stop()
 			except Exception:
 				pass
 		raise DownloadCancelled("Launch cancelled.")
@@ -2151,6 +2261,11 @@ async def start_game(
 	except Exception:
 		if log_file is not None:
 			log_file.close()
+		if client_bridge_instance is not None:
+			try:
+				client_bridge_instance.stop()
+			except Exception:
+				pass
 		raise
 
 	def _sync_on_exit():
@@ -2158,6 +2273,8 @@ async def start_game(
 			process.wait()
 			if skin_server_instance is not None:
 				skin_server_instance.stop()
+			if client_bridge_instance is not None:
+				client_bridge_instance.stop()
 			if active_uuid != offline_uuid:
 				sync_playerdata_uuids(game_dir, active_uuid, offline_uuid)
 				if game_dir != str(minecraft_directory):

@@ -169,6 +169,7 @@ class WardrobePanel(QWidget):
         self._columns = 0
         self._tiles: list[QWidget] = []
         self._buttons: list[GlassButton] = []
+        self._entry_widgets: list[tuple[dict, QWidget, GlassButton]] = []
         self._signature = None
         layout = QVBoxLayout(self)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
@@ -187,9 +188,25 @@ class WardrobePanel(QWidget):
         layout.addLayout(self._grid)
 
     def set_entries(self, entries: list[dict], active: str | None, colors: dict) -> None:
-        signature = ([(row.get("id"), row.get("name"), row.get("model"), row.get("thumbnail"))
-                      for row in entries], active, dict(colors))
+        entries_signature = ([(row.get("id"), row.get("name"), row.get("model"), row.get("thumbnail"))
+                              for row in entries], dict(colors))
+        signature = (entries_signature, active)
         if signature == self._signature:
+            return
+        if self._signature is not None and self._signature[0] == entries_signature:
+            self._signature = signature
+            self._entries, self._active, self._colors = entries, active, colors
+            for row, tile, button in self._entry_widgets:
+                selected = row["id"] == active
+                tile.setProperty("equipped", selected)
+                button.setProperty("equipped", selected)
+                name = str(row.get("name") or "Skin")
+                button.setToolTip(
+                    name + (f" · {str(row.get('model', 'classic')).capitalize()}" if self.kind == "skin" else "")
+                    + (" · Equipped" if selected else " · Click to equip")
+                )
+                tile.update()
+                button.update()
             return
         self._signature = signature
         self._entries, self._active, self._colors = entries, active, colors
@@ -202,6 +219,7 @@ class WardrobePanel(QWidget):
             item.widget().deleteLater()
         self._tiles.clear()
         self._buttons.clear()
+        self._entry_widgets.clear()
         for row in entries:
             tile = _SkinCard(radius=theme.RADIUS_CARD)
             selected = row["id"] == active
@@ -248,6 +266,7 @@ class WardrobePanel(QWidget):
             column.addLayout(footer)
             self._buttons.extend((button, more))
             self._tiles.append(tile)
+            self._entry_widgets.append((row, tile, button))
         # Exactly one empty tile, and none when all ten cloud slots are occupied.
         if len(entries) < wardrobe.SKIN_LIMIT:
             tile = _SkinCard(radius=theme.RADIUS_CARD, border=False)

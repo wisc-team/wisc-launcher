@@ -1446,6 +1446,38 @@ class OptionsPage(QWidget):
             )
         )
 
+        self._wisc_client_switch = GlassSwitch(
+            "Enable Wisc Client companion",
+            bool(self._settings.get("wisc_client_enabled", True)),
+            self._colors["btn_primary"],
+        )
+        self._wisc_client_switch.toggled.connect(lambda v: self._persist("wisc_client_enabled", v))
+        self._switches.append(self._wisc_client_switch)
+        content.addWidget(
+            _setting_row(
+                "Wisc Client",
+                "Stage the Wisc Client companion mod, HUD overlays, and launcher bridge on compatible Fabric profiles.",
+                icon="material-extension",
+                control=self._wisc_client_switch,
+            )
+        )
+
+        self._fps_boost_switch = GlassSwitch(
+            "Auto-install FPS performance mods",
+            bool(self._settings.get("wisc_client_fps_boost", False)),
+            self._colors["btn_primary"],
+        )
+        self._fps_boost_switch.toggled.connect(lambda v: self._persist("wisc_client_fps_boost", v))
+        self._switches.append(self._fps_boost_switch)
+        content.addWidget(
+            _setting_row(
+                "FPS Boost",
+                "Automatically resolve compatible Sodium, Lithium, ImmediatelyFast, Entity Culling, FerriteCore, and ModernFix builds.",
+                icon="material-speed",
+                control=self._fps_boost_switch,
+            )
+        )
+
         self._skin_anim_switch = GlassSwitch(
             "Animate 3D skin preview",
             bool(self._settings.get("skin_idle_animations", True)),
@@ -1464,7 +1496,7 @@ class OptionsPage(QWidget):
 
         self._skin_cursor_switch = GlassSwitch(
             "Follow mouse cursor on hover",
-            bool(self._settings.get("skin_cursor_tracking", False)),
+            bool(self._settings.get("skin_cursor_tracking", True)),
             self._colors["btn_primary"],
         )
         self._skin_cursor_switch.toggled.connect(lambda v: self._persist("skin_cursor_tracking", v))
@@ -1520,8 +1552,10 @@ class OptionsPage(QWidget):
         self._height_input.setText(str(self._settings.get("window_height", DEFAULT_SETTINGS["window_height"])))
         self._fullscreen_switch.setChecked(bool(self._settings.get("fullscreen", False)))
         self._skins_switch.setChecked(bool(self._settings.get("enable_custom_skins", True)))
+        self._wisc_client_switch.setChecked(bool(self._settings.get("wisc_client_enabled", True)))
+        self._fps_boost_switch.setChecked(bool(self._settings.get("wisc_client_fps_boost", False)))
         self._skin_anim_switch.setChecked(bool(self._settings.get("skin_idle_animations", True)))
-        self._skin_cursor_switch.setChecked(bool(self._settings.get("skin_cursor_tracking", False)))
+        self._skin_cursor_switch.setChecked(bool(self._settings.get("skin_cursor_tracking", True)))
 
     def _commit_positive_int(self, field: GlassLineEdit, key: str) -> None:
         try:

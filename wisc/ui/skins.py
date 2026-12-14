@@ -215,6 +215,10 @@ class SkinsPage(QWidget):
         self._task = LatestServiceTask(runner)
         self._colors = colors
         self._state: _SkinState | None = None
+        self._committed_state: _SkinState | None = None
+        self._desired_equip: dict[str, str] = {}
+        self._equip_in_flight = False
+        self._equip_token: int | None = None
         self._locked_view: QWidget | None = None
         self._busy = False
         self._reload_pending = False
@@ -480,7 +484,7 @@ class SkinsPage(QWidget):
     def apply_settings(self, settings: dict) -> None:
         self.preview.set_animation_options(
             idle_animations=bool(settings.get("skin_idle_animations", True)),
-            cursor_tracking=bool(settings.get("skin_cursor_tracking", False)),
+            cursor_tracking=bool(settings.get("skin_cursor_tracking", True)),
             reduce_motion=bool(settings.get("reduce_motion", False)),
         )
 
@@ -628,34 +632,159 @@ class SkinsPage(QWidget):
                       changed=True, success="Skin refreshed." if force else "")
 
     def _equip_wisc_skin(self, texture_id: str) -> None:
+        self._equip_wisc_cosmetic("skin", texture_id)
+
+    def _equip_wisc_cape(self, texture_id: str) -> None:
+        self._equip_wisc_cosmetic("cape", texture_id)
+
+    def _build_optimistic_state(self, state: _SkinState, kind: str, row: dict) -> _SkinState | None:
+        from wisc.services import skins, wardrobe
+
+        account = state.account
+        skin_id = row["id"] if kind == "skin" else state.active_skin_id
+        cape_id = row["id"] if kind == "cape" else state.active_cape_id
+        skin_row = row if kind == "skin" else next((r for r in state.wardrobe if r["id"] == skin_id), None)
+        cape_row = row if kind == "cape" else next((r for r in state.capes if r["id"] == cape_id), None)
+
+        model = "slim" if (skin_row or {}).get("model") == "slim" or (skin_row is None and state.choice.get("model") == "slim") else "classic"
+        try:
+            if skin_row is not None:
+                _, raw_skin = skins.read_wisc_texture("skin", wardrobe._image_path(account, skin_row))
+                skin_img = skins.ensure_64x64(raw_skin)
+                status = "Custom skin"
+            else:
+                cached_skin = skins.get_wisc_texture_path(account, "skin")
+                if cached_skin is not None:
+                    _, raw_skin = skins.read_wisc_texture("skin", cached_skin)
+                    skin_img = skins.ensure_64x64(raw_skin)
+                    status = "Custom skin"
+                else:
+                    skin_img = skins.get_default_skin(model)
+                    status = "Default Alex" if model == "slim" else "Default Steve"
+            cape_img = None
+            if cape_row is not None:
+                _, cape_img = skins.read_wisc_texture("cape", wardrobe._image_path(account, cape_row))
+            elif state.has_cape:
+                cached_cape = skins.get_wisc_texture_path(account, "cape")
+                if cached_cape is not None:
+                    _, cape_img = skins.read_wisc_texture("cape", cached_cape)
+        except (OSError, ValueError):
+            return None
+
+        renderer = skins.SkinRenderer(skin_img, model, "standing", cape=cape_img)
+        avatar = skins.render_head_avatar_bytes(skin_img, scale=6) if kind == "skin" else state.avatar
+        return _SkinState(
+            account={**account, "skin_model": model},
+            choice={"model": model},
+            renderer=renderer,
+            status=status,
+            warning="",
+            avatar=avatar,
+            has_cape=cape_img is not None,
+            wardrobe=state.wardrobe,
+            active_skin_id=skin_id,
+            capes=state.capes,
+            active_cape_id=cape_id,
+        )
+
+    def _equip_wisc_cosmetic(self, kind: str, texture_id: str) -> None:
         state = self._state
         if self._busy or state is None or not state.wisc:
             return
-        if texture_id == state.active_skin_id:
-            self.wardrobe.set_entries(state.wardrobe, state.active_skin_id, self._colors)
+        current_id = state.active_skin_id if kind == "skin" else state.active_cape_id
+        if texture_id == current_id:
+            if kind == "skin":
+                self.wardrobe.set_entries(state.wardrobe, state.active_skin_id, self._colors)
             return
+        entries = state.wardrobe if kind == "skin" else state.capes
+        row = next((r for r in entries if r["id"] == texture_id), None)
+        if row is None:
+            return
+
+        optimistic = self._build_optimistic_state(state, kind, row)
+        if optimistic is None:
+            def save() -> _SkinState:
+                from wisc.services.wardrobe import activate_skin
+
+                account = _require_account(state.account)
+                activate_skin(account["id"], texture_id)
+                return _load_skin_state(account)
+
+            self._run(save, f"Applying {kind}…", changed=True, success=f"{kind.capitalize()} equipped.")
+            return
+
+        if self._committed_state is None and not self._equip_in_flight:
+            self._committed_state = state
+        self._set_message("")
+        self._display(optimistic)
+        self._desired_equip[kind] = texture_id
+        if not self._equip_in_flight:
+            self._pump_equip()
+
+    def _pump_equip(self) -> None:
+        if self._equip_in_flight or not self._desired_equip or self._state is None or not self._state.wisc:
+            return
+        kind = next(iter(self._desired_equip))
+        texture_id = self._desired_equip.pop(kind)
+        account = dict(self._state.account)
+        self._equip_in_flight = True
+        self.progress_changed.emit(f"Applying {kind}…", True)
 
         def save() -> _SkinState:
             from wisc.services.wardrobe import activate_skin
 
-            account = _require_account(state.account)
-            activate_skin(account["id"], texture_id)
-            return _load_skin_state(account)
+            acc = _require_account(account)
+            activate_skin(acc["id"], texture_id)
+            return _load_skin_state(acc)
 
-        self._run(save, "Applying skin…", changed=True, success="Skin equipped.")
+        def ready(server_state: _SkinState) -> None:
+            self._equip_token = None
+            self._equip_in_flight = False
+            try:
+                _require_account(account)
+            except ValueError:
+                self._desired_equip.clear()
+                self._committed_state = None
+                self._reload()
+                return
+            self._cloud_offline = False
+            self._committed_state = server_state
+            if self._desired_equip:
+                self._pump_equip()
+                return
+            self._committed_state = None
+            self.progress_changed.emit("", False)
+            self._display(server_state)
+            self._set_message(server_state.warning, error=bool(server_state.warning))
+            self._synced_account = tuple(server_state.account.get(k) for k in ("id", "type", "username"))
+            self.cosmetics_changed.emit(str(server_state.account["id"]))
+            if self._reload_pending:
+                self._reload_pending = False
+                self._reload()
 
-    def _equip_wisc_cape(self, texture_id: str) -> None:
-        state = self._state
-        if self._busy or state is None or not state.wisc or texture_id == state.active_cape_id:
-            return
+        def failed(error: Exception) -> None:
+            self._equip_token = None
+            self._equip_in_flight = False
+            try:
+                _require_account(account)
+            except ValueError:
+                self._desired_equip.clear()
+                self._committed_state = None
+                self._reload()
+                return
+            from wisc.services.wisc_auth import WiscNetworkError
+            if isinstance(error, WiscNetworkError) and self._state is not None and self._state.wisc:
+                self._cloud_offline = True
+                self._set_busy(False)
+            committed = self._committed_state
+            self._committed_state = None
+            self._desired_equip.clear()
+            self.progress_changed.emit("", False)
+            if committed is not None:
+                self._display(committed)
+            self._error_message(str(error))
 
-        def save() -> _SkinState:
-            from wisc.services.wardrobe import activate_skin
-            account = _require_account(state.account)
-            activate_skin(account["id"], texture_id)
-            return _load_skin_state(account)
-
-        self._run(save, "Applying cape…", changed=True, success="Cape equipped.")
+        self._equip_token = self._runner.submit(save, ready, failed)
 
     def _manage_wisc_skin(self, texture_id: str, action: str, *, kind: str = "skin") -> None:
         if self._busy or self._state is None or not self._state.wisc:
@@ -703,7 +832,7 @@ class SkinsPage(QWidget):
         self._open_skin_dialog(path=Path(path), row=row, kind=kind)
 
     def _reload(self, *, force: bool = False) -> None:
-        if self._busy:
+        if self._busy or self._equip_in_flight:
             self._reload_pending = True
             return
         self._run(_load_skin_state, "Loading skin\u2026", sync_after=True, force=force, foreground=True)
@@ -715,6 +844,14 @@ class SkinsPage(QWidget):
             self._state.account.get(key) == account.get(key) for key in keys
         ):
             return
+        self._desired_equip.clear()
+        self._committed_state = None
+        if self._equip_token is not None:
+            self._runner.cancel(self._equip_token)
+            self._equip_token = None
+        if self._equip_in_flight:
+            self._equip_in_flight = False
+            self.progress_changed.emit("", False)
         self._synced_account = None
         self._reload()
 
@@ -733,6 +870,12 @@ class SkinsPage(QWidget):
         self._reload()
 
     def shutdown(self) -> None:
+        self._desired_equip.clear()
+        self._committed_state = None
+        if self._equip_token is not None:
+            self._runner.cancel(self._equip_token)
+            self._equip_token = None
+        self._equip_in_flight = False
         self._load_task.close()
         self._task.close()
         self._set_busy(False)

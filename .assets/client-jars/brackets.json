@@ -1,0 +1,59 @@
+{
+  "_note": [
+    "Single source of truth for Wisc Client Minecraft brackets.",
+    "Uses one Intermediary/Yarn JAR for 1.20.0-1.21.11, one Mojang-mapped JAR for 26.1-26.3,",
+    "and a separately compiled Mojang-mapped JAR for 26.4.x."
+  ],
+  "default_version": "1.21.11",
+  "mod_version": "0.1.0",
+  "loader_version": "0.16.10",
+  "loader_min": "0.15.0",
+  "jar_name": "wisc-client-{version}+mc{key}.jar",
+  "brackets": [
+    {
+      "key": "1.20-1.21.11",
+      "compile_against": "1.21.11",
+      "min_version": "1.20.0",
+      "max_version": "1.21.11",
+      "jdk": 21,
+      "mappings": "yarn",
+      "yarn": "1.21.11+build.1",
+      "fabric_api": "0.141.0+1.21.11",
+      "depends": ">=1.20.0 <=1.21.11",
+      "overlays": [
+        "api-yarn"
+      ],
+      "sha256": "627250a6a17253ce6d2a388f39f192df1e773199eb1f5075359ac6ba90096d7a"
+    },
+    {
+      "key": "26.1",
+      "compile_against": "26.1",
+      "min_version": "26.1.0",
+      "max_version": "26.3.99",
+      "jdk": 25,
+      "mappings": "none",
+      "fabric_api": "0.144.0+26.1",
+      "depends": ">=26.1 <=26.3.99",
+      "overlays": [
+        "api-mojang",
+        "hud-26.1"
+      ]
+    },
+    {
+      "key": "26.4",
+      "compile_against": "26.4",
+      "min_version": "26.4.0",
+      "max_version": "26.4.99",
+      "jdk": 25,
+      "mappings": "none",
+      "fabric_api": "0.169.3+26.4",
+      "loader_version": "0.20.1",
+      "depends": "~26.4",
+      "overlays": [
+        "api-mojang",
+        "hud-26.4"
+      ],
+      "sha256": "ed8628ffcf1e9acfb5a53fe9d729998c4674e7cd1a173b4cc0d6b856470e5931"
+    }
+  ]
+}
