@@ -39,16 +39,22 @@ class ProviderBadge(QWidget):
         painter.save()
         painter.setClipPath(path)
         if self._kind == "wisc":
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             dark = QLinearGradient(bounds.topLeft(), bounds.bottomRight())
             dark.setColorAt(0.0, QColor("#111316"))
             dark.setColorAt(1.0, QColor("#242629"))
             painter.fillRect(bounds, dark)
-            mark_height = bounds.height() * 0.54
+            mark_height = bounds.height() * 0.72
             mark_width = mark_height * self._mark.width() / max(1, self._mark.height())
             mark_bounds = QRectF(bounds.center().x() - mark_width / 2,
                                  bounds.center().y() - mark_height / 2,
                                  mark_width, mark_height)
-            painter.drawPixmap(mark_bounds, self._mark, QRectF(self._mark.rect()))
+            mark = self._mark.scaled(
+                max(1, round(mark_width * self.devicePixelRatioF())),
+                max(1, round(mark_height * self.devicePixelRatioF())),
+                Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawPixmap(mark_bounds, mark, QRectF(mark.rect()))
         else:
             painter.drawPixmap(bounds, self._mark, QRectF(self._mark.rect()))
         painter.restore()

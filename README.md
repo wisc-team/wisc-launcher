@@ -1,5 +1,5 @@
 <div align="center">
-  <img src=".assets/icons/wisc.png" alt="Wisc logo" width="140">
+  <img src=".assets/icons/wisc.svg" alt="Wisc logo" width="140">
   <h1>Wisc · Minecraft Java Edition Launcher</h1>
   <p><strong>The quietest way into Minecraft.</strong></p>
   <p>

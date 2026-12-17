@@ -112,8 +112,6 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "enable_custom_skins": True,
     "skin_idle_animations": True,
     "skin_cursor_tracking": True,
-    "wisc_client_enabled": True,
-    "wisc_client_fps_boost": False,
     "wisc_client_modules": {},
     "discord_rpc": True,
     "discord_rpc_show_skin": True,

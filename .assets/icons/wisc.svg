@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   viewBox="0 0 256 256"
+   width="256"
+   height="256"
+   role="img"
+   aria-label="Asymmetric Bunny Face Logo"
+   version="1.1"
+   id="svg10"
+   sodipodi:docname="gemini-svg.svg"
+   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <defs
+     id="defs10" />
+  <sodipodi:namedview
+     id="namedview10"
+     pagecolor="#505050"
+     bordercolor="#eeeeee"
+     borderopacity="1"
+     inkscape:showpageshadow="0"
+     inkscape:pageopacity="0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#505050"
+     showguides="true"
+     inkscape:zoom="1.4142136"
+     inkscape:cx="125.1579"
+     inkscape:cy="151.6744"
+     inkscape:window-width="1366"
+     inkscape:window-height="745"
+     inkscape:window-x="-8"
+     inkscape:window-y="-8"
+     inkscape:window-maximized="1"
+     inkscape:current-layer="svg10">
+    <sodipodi:guide
+       position="-98.677207,-22.029698"
+       orientation="0,-1"
+       id="guide10"
+       inkscape:locked="false" />
+  </sodipodi:namedview>
+  <path
+     id="rect1"
+     d="M 57.583871,0.03337003 C 45.512758,0.30333552 33.558732,4.3777409 23.873211,11.594583 12.786672,19.7702 4.7277329,31.950232 1.6076608,45.37283 0.32591516,50.659677 -0.09106136,56.117839 0.01607974,61.546886 0.02299088,106.97249 0.00224959,152.39826 0.02644841,197.82374 c 0.14470715,12.98768 4.73372439,25.87969 12.88101659,36.0009 8.443948,10.63632 20.683455,18.17553 33.988142,20.9086 4.938802,1.0607 10.004942,1.34099 15.045027,1.25104 45.262096,-0.007 90.524386,0.0137 135.786386,-0.0102 12.71127,-0.12226 25.33874,-4.4957 35.37073,-12.30954 10.67456,-8.20921 18.36532,-20.19177 21.3639,-33.3217 1.2344,-5.23163 1.62639,-10.62331 1.52237,-15.98777 -0.007,-45.3606 0.0138,-90.7214 -0.0102,-136.081883 C 255.85145,45.495128 251.4302,32.804123 243.54459,22.74406 235.13839,11.89556 222.82722,4.1510514 209.39119,1.3297778 204.3952,0.22566571 199.26289,-0.07796972 194.15792,0.01606449 148.83082,0.02298055 103.50354,0.00223443 58.176549,0.02643356 c -0.197557,0.0023126 -0.395119,0.0046242 -0.592678,0.0069365 z"
+     style="stroke-width:0.984493" />
+  <g
+     transform="rotate(-8,217.53474,150.22335)"
+     id="g10">
+    <path
+       d="M 88,106 C 74,72 66,36 78,22 c 8,-9 20,0 25,20 l -5,6 8,5 c 5,19 7,37 6,53 z"
+       fill="#ffffff"
+       id="path1" />
+    <path
+       d="m 134,106 c 4,-24 13,-50 26,-59 13,-6 30,7 38,29 4,9 -3,16 -11,10 -8,-7 -9.57098,-5.79309 -14.57098,-11.79309 -4,16 -10.96666,22.166934 -14.96666,36.16693 z"
+       fill="#ffffff"
+       id="path2"
+       sodipodi:nodetypes="ccccccc" />
+    <path
+       d="m 124,96 c 34,0 64,18 67,48 3,28 -17,52 -45,54 -14,1 -24,-4 -36,-3 -28,2 -47,-18 -45,-47 2,-32 27,-52 59,-52 z"
+       fill="#ffffff"
+       id="path3" />
+    <path
+       d="m 70,154 -24,-5 c -2,-0.5 -2.5,2.5 -0.5,3.5 L 69,159 Z"
+       fill="#ffffff"
+       id="path4" />
+    <path
+       d="m 71,165 -21,1 c -2,0 -2,3 0,3.5 l 22,0.5 z"
+       fill="#ffffff"
+       id="path5" />
+    <path
+       d="m 186,151 24,-6 c 2,-0.5 2.5,2.5 0.5,3.5 L 187,156 Z"
+       fill="#ffffff"
+       id="path6" />
+    <path
+       d="m 185,162 21,1 c 2,0 2,3 0,3.5 l -22,0.5 z"
+       fill="#ffffff"
+       id="path7" />
+    <g
+       transform="rotate(9,-897.11225,703.45713)"
+       id="g8">
+      <path
+         d="M 0,-20 C 11,-20 16,-8 15,6 14,17 7,22 -1,22 -10,22 -16,15 -15,4 -14,-9 -9,-20 0,-20 Z"
+         fill="#000000"
+         id="path8" />
+      <rect
+         x="2.5"
+         y="-9"
+         width="4.1999998"
+         height="17"
+         rx="2.0999999"
+         fill="#ffffff"
+         id="rect8" />
+    </g>
+    <g
+       transform="rotate(-9,1029.9654,-903.37776)"
+       id="g9">
+      <path
+         d="M -15,1 C -6,-9 7,-9 16,2 17.5,3.8 15.5,6.5 13.5,5 6,-1.5 -5,-1.5 -12.5,5 c -2,1.5 -4,-1.2 -2.5,-4 z"
+         fill="#000000"
+         id="path9" />
+    </g>
+  </g>
+</svg>

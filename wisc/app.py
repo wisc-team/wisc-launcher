@@ -164,6 +164,8 @@ def _load_saved_profiles() -> tuple[list[HomeProfile], dict[str, dict]]:
                     if isinstance(item.get("last_played"), (int, float))
                     else None
                 ),
+                wisc_client=(item.get("wisc_client_enabled") is True),
+                fps_boost=(item.get("wisc_client_enabled") is True and item.get("wisc_client_fps_boost") is True),
             )
         )
     if not profiles:
@@ -371,6 +373,7 @@ class QtLauncherWindow(FramelessWindow):
         self._loading_painted = False
         self._pending_options_subpage: str | None = None
         self._requested_mod_profile = None
+        self._pack_request: tuple[str, Path | str | None] | None = None
         self._launch_token: int | None = None
         self._game_running = False
         self._focus_search_page: str | None = None
@@ -608,6 +611,7 @@ class QtLauncherWindow(FramelessWindow):
                                   layout_mode=str(self._settings.get("mods_layout", "cards")))
             self._mods.progress_changed.connect(self._content_progress_changed)
             self._mods.loading_changed.connect(self._content_loading_changed)
+            self._mods.pack_installed.connect(self._reload_profiles)
             self._mods.body.currentChanged.connect(lambda _index: self._sync_back_button())
             if self._requested_mod_profile is not None:
                 self._mods.enter(self._requested_mod_profile)
@@ -1011,6 +1015,10 @@ class QtLauncherWindow(FramelessWindow):
 
     def _show_page(self, page: str, target: QWidget) -> None:
         self._apply_page_backdrop(page)
+        if target is self._mods and self._pack_request is not None:
+            choice, source = self._pack_request
+            self._pack_request = None
+            self._mods.enter_modpacks(source, packwiz=choice == "packwiz")
         self.pages.setCurrentWidget(target)
         self._tab_reveal.raise_overlay()
         loading = target is self._loading_page
@@ -1048,6 +1056,7 @@ class QtLauncherWindow(FramelessWindow):
             self._pending_options_subpage = None
         if page != "mods":
             self._requested_mod_profile = None
+            self._pack_request = None
         performance.action("page." + page)
         if page == "home":
             widget = self.home
@@ -1536,11 +1545,36 @@ class QtLauncherWindow(FramelessWindow):
         if blocked := self._profile_mutation_blocked_reason():
             self.notify(blocked, "info", "Busy")
             return
+        from wisc.ui.profile_dialog import NewInstanceDialog, PackwizDialog, choose_pack_file
+
+        chooser = NewInstanceDialog(self, self._colors)
+        accepted = chooser.exec()
+        choice = chooser.source
+        chooser.deleteLater()
+        if not accepted or self._closing:
+            return
+        if choice in ("browse", "import", "packwiz"):
+            source = None
+            if choice == "import":
+                source = choose_pack_file(self)
+                if source is None:
+                    return
+            elif choice == "packwiz":
+                dialog = PackwizDialog(self)
+                accepted = dialog.exec()
+                source = dialog.source
+                dialog.deleteLater()
+                if not accepted or source is None:
+                    return
+            self._pack_request = (choice, source)
+            self.navigate("mods")
+            return
         self._profile_return_page = self._current_page
         self.background.set_frosted(True)
         self.profile_editor.open_profile(
             None,
             existing_profiles=list(self._raw_profiles.values()),
+            wisc_client=choice == "wisc",
         )
         self._tab_reveal.stop()
         self.pages.setCurrentWidget(self.profile_editor)

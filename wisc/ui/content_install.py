@@ -462,7 +462,7 @@ class PackInstallReview(ReviewDialog):
                  images: ContentImages, parent: QWidget, *, folder_name: str, ready_ids: set[str]):
         super().__init__("Install " + plan.name, runner, parent)
         self.plan, self.installer = plan, installer
-        self.selected: set[str] = set()
+        self.selected: set[str] = set(plan.default_paths)
         self._ready_ids = ready_ids
         self.body.addWidget(text_label(f"Pack {plan.pack_version} · Minecraft {plan.minecraft_version} / {plan.loader} {plan.loader_version}", theme.FONT_BODY))
         for label, attr, value in (("Instance name", "name_input", plan.name), ("Instance folder", "folder_input", folder_name)):
@@ -491,7 +491,9 @@ class PackInstallReview(ReviewDialog):
 
     def refresh(self) -> None:
         selection = tuple(sorted(self.selected))
-        self.summary.setText(f"{len(self.plan.selected_files(selection))} files · {format_size(self.plan.download_size(selection))} to download")
+        size = self.plan.download_size(selection)
+        detail = f"{format_size(size)} to download" if size is not None else "Download size unknown"
+        self.summary.setText(f"{len(self.plan.selected_files(selection))} files · {detail}")
         rows = [ContentItem(file.path, file.label or file.path.rsplit("/", 1)[-1],
                             format_size(file.size), "Optional", actions=(ContentAction("toggle", "Include"),),
                             checked=file.path in self.selected, payload=file) for file in self.plan.optional_files]

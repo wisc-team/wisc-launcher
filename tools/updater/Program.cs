@@ -681,11 +681,11 @@ namespace WiscUpdater
             Image logoImage = LoadLogo();
             if (logoImage != null)
             {
-                PictureBox logo = new PictureBox { Image = logoImage, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent, Location = new Point(S(24), S(18)), Size = new Size(S(31), S(22)) };
+                PictureBox logo = new PictureBox { Image = logoImage, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent, Location = new Point(S(24), S(18)), Size = new Size(S(22), S(22)) };
                 logo.MouseDown += Drag;
                 Controls.Add(logo);
             }
-            Label brand = new Label { Text = "Wisc", ForeColor = textPrimary, BackColor = Color.Transparent, Font = primary, Location = new Point(S(logoImage != null ? 64 : 24), S(17)), AutoSize = true };
+            Label brand = new Label { Text = "Wisc", ForeColor = textPrimary, BackColor = Color.Transparent, Font = primary, Location = new Point(S(logoImage != null ? 56 : 24), S(17)), AutoSize = true };
             brand.MouseDown += Drag;
             Controls.Add(brand);
             close = new Button { Text = "\u2715", ForeColor = Color.FromArgb(200, 208, 220), BackColor = Color.Transparent, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 11), Location = new Point(S(498), S(13)), Size = new Size(S(32), S(32)), Enabled = false, TabStop = false, TextAlign = ContentAlignment.MiddleCenter };

@@ -124,6 +124,7 @@ class _RefreshButton(GlassButton):
 
 class ModsPage(QWidget):
     content_changed = pyqtSignal()
+    pack_installed = pyqtSignal(str)
     profile_requested = pyqtSignal(str, str)
     progress_changed = pyqtSignal(str, object, object, bool)
     loading_changed = pyqtSignal(bool)
@@ -559,6 +560,21 @@ class ModsPage(QWidget):
             self.list.verticalScrollBar().setValue(0)
             self._render_feedback()
 
+    def enter_modpacks(self, source: Path | str | None = None, *, packwiz: bool = False) -> None:
+        """Set up the requested view before showEvent starts loading content."""
+        if self._pending_review or self._review or self._busy:
+            self._notify("Finish the current installation review before starting another pack.")
+            return
+        self.close_details()
+        self._save_view_state()
+        self._invalidate_reads()
+        self.kind = "modpacks"
+        self.view = self._modes[self.kind] = "browse"
+        self._kind_buttons[self.kind].setChecked(True)
+        self._restore_fields()
+        if source is not None and self._can_operate():
+            self._prepare_pack(path=source, packwiz=packwiz)
+
     def enter(self, profile_id: str | None = None) -> None:
         """Library shortcuts request only their actual saved profile."""
         if self._busy or self._review:
@@ -606,8 +622,13 @@ class ModsPage(QWidget):
             self.profile_selector.blockSignals(True)
             self.profile_selector.clear()
             for row, (profile, icon_source) in enumerate(entries):
+                tags = ""
+                if profile.get("wisc_client_enabled") is True:
+                    tags += " · Wisc Client"
+                    if profile.get("wisc_client_fps_boost") is True:
+                        tags += " · FPS Boost"
                 self.profile_selector.addItem(
-                    f"{profile.get('name', 'Profile')} · {profile.get('minecraft_version', '')} / {profile.get('loader', '')}",
+                    f"{profile.get('name', 'Profile')} · {profile.get('minecraft_version', '')} / {profile.get('loader', '')}{tags}",
                     profile["id"],
                 )
                 self.profile_selector.setItemData(row, icon_source, LauncherComboBox.ICON_SOURCE_ROLE)
@@ -1432,9 +1453,9 @@ class ModsPage(QWidget):
         if not self._can_operate():
             return
         if self.kind == "modpacks":
-            files, _ = QFileDialog.getOpenFileNames(self, "Import Minecraft modpack", "", "Modpacks (*.mrpack *.zip)")
-            if files:
-                self._prepare_pack(path=Path(files[0]))
+            from wisc.ui.profile_dialog import choose_pack_file
+            if path := choose_pack_file(self):
+                self._prepare_pack(path=path)
             return
         files, _ = QFileDialog.getOpenFileNames(self, "Add Minecraft mod JARs", "", "JAR files (*.jar)")
         if not files:
@@ -1640,12 +1661,15 @@ class ModsPage(QWidget):
                 continue
         raise ValueError("Choose a different instance folder name for this pack.")
 
-    def _prepare_pack(self, *, project: dict | None = None, version: dict | None = None, path: Path | None = None) -> None:
+    def _prepare_pack(self, *, project: dict | None = None, version: dict | None = None,
+                      path: Path | str | None = None, packwiz: bool = False) -> None:
         def operation(progress):
             installer = self._installer()
             plan = None
             try:
-                if path is not None:
+                if path is not None and packwiz:
+                    plan = installer.prepare_packwiz(path, progress=progress, cancel_event=progress.cancel_event)
+                elif path is not None:
                     plan = installer.prepare_local(path, progress=progress, cancel_event=progress.cancel_event)
                 else:
                     identifier = project.get("project_id") or project["id"]
@@ -1662,7 +1686,7 @@ class ModsPage(QWidget):
                         return {"archive": True, "project": full, "versions": [selected]}
                     plan = installer.prepare_remote(full, selected, progress=progress, cancel_event=progress.cancel_event)
                 folder = self._suggest_folder(installer, plan)
-                ids = manual_ready_ids(self.client, plan.manual_files())
+                ids = manual_ready_ids(self.client, plan.manual_files(plan.default_paths))
                 self._pack_plan = plan
                 progress.check_cancelled()
                 if self._closing:
@@ -1717,9 +1741,10 @@ class ModsPage(QWidget):
 
                     def installed(profile: dict) -> None:
                         self._pack_plan = None
-                        self._profiles.append(profile)
+                        self.pack_installed.emit(profile["id"])
                         self.close_details()
                         self.set_view("installed")
+                        self._reload_profiles()
                         self._changed("Installed " + profile.get("name", "modpack") + ".")
 
                     self._execute(operation, "Installing " + plan.name + "…", installed)

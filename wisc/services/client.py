@@ -1,9 +1,9 @@
 """Wisc Client companion-mod staging, bracket matching, and config sync.
 
-Fail-safe by design: an unsupported Minecraft version, missing Fabric API, or
-absent companion JAR never blocks a game launch. Stale or duplicate
-``wisc-client-*.jar`` files are always swept from ``mods/`` before launch so
-Fabric never hits a duplicate-mod-id or wrong-version classload crash.
+Only explicitly marked Wisc profiles enable the companion. Asset helpers
+return None when unavailable so the launch service can report the missing
+required client. Stale or duplicate ``wisc-client-*.jar`` files are swept from
+``mods/`` before launch to avoid duplicate-mod-id or wrong-version crashes.
 """
 
 from __future__ import annotations
@@ -359,6 +359,8 @@ def stage_client_jar(
 def _atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    if len(data) > 1_048_576:
+        raise ValueError("Wisc Client configuration exceeds the supported size limit")
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".wisc-cfg-", suffix=".tmp", delete=False) as tmp:
@@ -385,39 +387,163 @@ def sync_client_config(
     bridge_token_file: Path | None = None,
 ) -> Path:
     """Write ``<game_dir>/config/wisc-client.json`` for the companion mod."""
+    config_path = Path(game_dir) / "config" / CLIENT_CONFIG_FILENAME
+    previous = _read_client_config(config_path)
+
     merged_modules = DEFAULT_CLIENT_MODULES.copy()
+    previous_modules = previous.get("modules")
+    saved_module_ids: set[str] = set()
+    if isinstance(previous_modules, dict):
+        saved_values = {
+            key: value for key, value in previous_modules.items()
+            if isinstance(key, str) and isinstance(value, bool)
+        }
+        merged_modules.update(saved_values)
+        saved_module_ids = set(saved_values)
     if isinstance(settings, dict) and isinstance(settings.get("wisc_client_modules"), dict):
         for key, value in settings["wisc_client_modules"].items():
-            if key in merged_modules:
-                merged_modules[key] = bool(value)
+            if key in merged_modules and key not in saved_module_ids and isinstance(value, bool):
+                merged_modules[key] = value
     if isinstance(profile, dict) and isinstance(profile.get("wisc_client_modules"), dict):
         for key, value in profile["wisc_client_modules"].items():
-            if key in merged_modules:
-                merged_modules[key] = bool(value)
+            if key in merged_modules and key not in saved_module_ids and isinstance(value, bool):
+                merged_modules[key] = value
 
-    payload = {
-        "schema": 1,
+    from wisc.core import storage
+    from wisc.core.themes import get_theme, get_theme_names
+
+    theme_name = storage.load_theme_choice(get_theme_names())
+    theme_colors = get_theme(theme_name)
+    resolved_settings = settings if isinstance(settings, dict) else storage.load_settings()
+    appearance = _client_appearance(resolved_settings)
+
+    # The launcher uses one near-black glass palette across all selectable
+    # themes. Selected themes supply action, selection, and keyboard-focus color.
+    theme_payload = _merge_client_section(previous.get("theme"), {
+        "contractVersion": 1,
+        "name": theme_name,
+    })
+    theme_payload["colors"] = _merge_client_section(theme_payload.get("colors"), {
+        "surface": "#0B0D0A",
+        "card": "#20251D",
+        "text": "#F1F5EC",
+        "muted": "#B1BAAD",
+        "accent": theme_colors["btn_primary"],
+        "accentText": theme_colors["btn_primary_text"],
+        "hover": "#262923",
+        "pressed": "#161A14",
+        "focus": theme_colors["btn_primary"],
+    })
+    theme_payload["appearance"] = _merge_client_section(theme_payload.get("appearance"), appearance)
+
+    account = _merge_client_section(previous.get("account"), {
+        "username": _bounded_text(username, "Player", 64),
+        "type": _bounded_text(account_type, "offline", 32),
+        "uuid": _bounded_text(account_uuid, "", 64),
+    })
+    bridge = _merge_client_section(previous.get("bridge"), {
+        "port": _valid_bridge_port(bridge_port),
+        "tokenFile": _bounded_text(str(bridge_token_file) if bridge_token_file else "", "", 2048),
+    })
+
+    payload = dict(previous)
+    previous_schema = previous.get("schema")
+    schema_version = (
+        max(2, int(previous_schema))
+        if isinstance(previous_schema, int) and not isinstance(previous_schema, bool)
+        else 2
+    )
+    payload.update({
+        "schema": schema_version,
         "enabled": bool(enabled),
-        "account": {
-            "username": str(username or "Player"),
-            "type": str(account_type or "offline"),
-            "uuid": str(account_uuid or ""),
-        },
+        "account": account,
         "modules": merged_modules,
-        "bridge": {
-            "port": int(bridge_port) if bridge_port else 0,
-            "tokenFile": str(bridge_token_file) if bridge_token_file else "",
-        },
-    }
-    config_path = Path(game_dir) / "config" / CLIENT_CONFIG_FILENAME
+        "bridge": bridge,
+        "theme": theme_payload,
+    })
     _atomic_write_json(config_path, payload)
     return config_path
 
 
-def is_client_enabled(settings: dict | None = None, profile: dict | None = None) -> bool:
-    """Resolve whether Wisc Client is enabled for *profile* or global *settings*."""
-    if isinstance(profile, dict) and "wisc_client_enabled" in profile:
-        return bool(profile.get("wisc_client_enabled"))
-    if isinstance(settings, dict) and "wisc_client_enabled" in settings:
-        return bool(settings.get("wisc_client_enabled"))
-    return True
+def _read_client_config(config_path: Path) -> dict:
+    if not config_path.is_file():
+        return {}
+    try:
+        size = config_path.stat().st_size
+        if size > _MAX_CLIENT_CONFIG_BYTES:
+            raise ValueError("Existing Wisc Client configuration is too large to update safely")
+        raw = config_path.read_bytes()
+        if len(raw) > _MAX_CLIENT_CONFIG_BYTES:
+            raise ValueError("Existing Wisc Client configuration is too large to update safely")
+        saved = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        _backup_corrupt_client_config(config_path)
+        return {}
+    except OSError:
+        raise
+    if not isinstance(saved, dict):
+        _backup_corrupt_client_config(config_path)
+        return {}
+
+    schema = saved.get("schema")
+    if type(schema) is not int or schema not in (1, 2):
+        raise ValueError("Existing Wisc Client configuration has an unsupported schema and was preserved")
+    return saved
+
+
+_MAX_CLIENT_CONFIG_BYTES = 1_048_576
+
+
+def _backup_corrupt_client_config(config_path: Path) -> Path:
+    """Keep a bounded copy before replacing malformed client configuration."""
+    raw = config_path.read_bytes()
+    if len(raw) > _MAX_CLIENT_CONFIG_BYTES:
+        raise ValueError("Malformed Wisc Client configuration is too large to back up safely")
+    backup_path = config_path.with_name(f"{config_path.name}.corrupt-{time.time_ns()}")
+    with backup_path.open("xb") as backup:
+        backup.write(raw)
+        backup.flush()
+        os.fsync(backup.fileno())
+    return backup_path
+
+
+def _merge_client_section(previous: object, updates: dict) -> dict:
+    merged = dict(previous) if isinstance(previous, dict) else {}
+    merged.update(updates)
+    return merged
+
+
+def _bounded_text(value: object, fallback: str, maximum: int) -> str:
+    text = value if isinstance(value, str) else fallback
+    return text[:maximum]
+
+
+def _valid_bridge_port(value: int | None) -> int:
+    try:
+        port = int(value) if value else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return port if 0 <= port <= 65535 else 0
+
+
+def _client_appearance(settings: dict) -> dict:
+    opacity_offsets = {"Clearer": -0.12, "Balanced": 0.0, "More opaque": 0.17, "Darker": 0.28}
+    corner_scales = {"Compact": 0.72, "Rounded": 1.0, "Rounder": 1.32}
+    border_widths = {"Off": 0.0, "Thin": 1.0, "Medium": 1.25, "Thick": 1.65}
+    opacity = max(0.0, min(1.0, 0.62 + opacity_offsets.get(str(settings.get("glass_opacity")), 0.17)))
+    return {
+        "glassOpacity": opacity,
+        "cornerScale": corner_scales.get(str(settings.get("glass_corners")), 1.32),
+        "borderWidth": border_widths.get(str(settings.get("glass_border")), 1.25),
+        "reduceMotion": settings.get("reduce_motion") is True,
+    }
+
+
+def is_client_enabled(profile: dict | None = None) -> bool:
+    """Only profiles explicitly created with Wisc Client require the companion."""
+    return isinstance(profile, dict) and profile.get("wisc_client_enabled") is True
+
+
+def is_fps_boost_enabled(profile: dict | None = None) -> bool:
+    """The optional FPS mod preset belongs to an individual Wisc profile."""
+    return is_client_enabled(profile) and profile.get("wisc_client_fps_boost") is True

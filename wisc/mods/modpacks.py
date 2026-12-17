@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import hashlib
 import json
@@ -30,7 +31,7 @@ MAX_PACK_FILES = 20000
 MAX_EXPANDED_BYTES = 8 * 1024 * 1024 * 1024
 MAX_CONTENT_BYTES = 1024 * 1024 * 1024
 PACK_METADATA = "modpack.json"
-_HASH_LENGTHS = {"sha512": 128, "sha1": 40, "md5": 32}
+_HASH_LENGTHS = {"sha512": 128, "sha256": 64, "sha1": 40, "md5": 32}
 _PROTECTED_NAMES = {*DATA_DIRECTORY_NAMES, "instance.json", "profile.json", "minecraft_instance.json",
                     *profile_creation.PACK_PENDING_MARKERS}
 _MODRINTH_HOSTS = {"cdn.modrinth.com", "github.com", "raw.githubusercontent.com", "gitlab.com",
@@ -84,7 +85,9 @@ def _hashes(value: object, *, allow_md5: bool = False) -> dict[str, str]:
     if not isinstance(value, dict):
         raise ValueError("A modpack file has no verification checksum.")
     hashes = {}
-    for algorithm in ("sha512", "sha1", "md5") if allow_md5 else ("sha512", "sha1"):
+    for algorithm in _HASH_LENGTHS:
+        if algorithm == "md5" and not allow_md5:
+            continue
         if algorithm in value:
             digest = value[algorithm]
             if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{" + str(_HASH_LENGTHS[algorithm]) + "}", digest):
@@ -125,13 +128,15 @@ def _content_file(version: dict) -> dict:
 @dataclass(frozen=True)
 class PackFile:
     path: str
-    size: int
+    size: int | None
     hashes: dict[str, str]
     urls: tuple[str, ...]
     required: bool = True
     provider: str = "modrinth"
     version: dict | None = None
     label: str = ""
+    packwiz_path: str = ""
+    fingerprint: int | None = None
 
     def download_record(self) -> dict:
         record = deepcopy(_content_file(self.version)) if self.version else {}
@@ -149,7 +154,7 @@ class PackOverride:
 
 @dataclass(frozen=True)
 class PackPlan:
-    archive: Path
+    archive: Path | None
     archive_sha512: str
     provider: str
     name: str
@@ -163,6 +168,8 @@ class PackPlan:
     project: dict | None = None
     source_version_id: str = ""
     owned_archive: Path | None = None
+    packwiz_index: str | Path | None = None
+    default_paths: tuple[str, ...] = ()
 
     @property
     def optional_files(self) -> tuple[PackFile, ...]:
@@ -174,8 +181,9 @@ class PackPlan:
             raise ValueError("The optional modpack selection changed. Review the pack again.")
         return tuple(file for file in self.files if file.required or file.path in selected)
 
-    def download_size(self, optional_paths: tuple[str, ...] = ()) -> int:
-        return sum(file.size for file in self.selected_files(optional_paths))
+    def download_size(self, optional_paths: tuple[str, ...] = ()) -> int | None:
+        sizes = [file.size for file in self.selected_files(optional_paths)]
+        return None if None in sizes else sum(sizes)
 
     def manual_files(self, optional_paths: tuple[str, ...] = ()) -> list[dict]:
         return [file.download_record() for file in self.selected_files(optional_paths)
@@ -331,6 +339,11 @@ def _curseforge_manifest(document: dict, client: ModPlatformClient,
     records = document.get("files")
     if not isinstance(records, list) or len(records) > MAX_PACK_FILES:
         raise ValueError("The CurseForge pack has an invalid file list.")
+    return minecraft_version, loader, loader_version, _curseforge_files(records, client, cancel_event)
+
+
+def _curseforge_files(records: list[dict], client: ModPlatformClient,
+                      cancel_event: threading.Event | None) -> tuple[PackFile, ...]:
     pins = []
     required = []
     for record in records:
@@ -358,7 +371,7 @@ def _curseforge_manifest(document: dict, client: ModPlatformClient,
                               needed, "curseforge", deepcopy(version), version.get("_project_name", "")))
     if len({file.path.casefold() for file in files}) != len(files):
         raise ValueError("The CurseForge pack contains conflicting filenames.")
-    return minecraft_version, loader, loader_version, tuple(files)
+    return tuple(files)
 
 
 def _sha512(path: Path, cancel_event: threading.Event | None = None) -> str:
@@ -386,6 +399,8 @@ class PackInstaller:
     def prepare_local(self, path: str | Path, *, progress: Callable = lambda message: None,
                       cancel_event: threading.Event | None = None) -> PackPlan:
         source = Path(path)
+        if source.suffix.lower() == ".toml":
+            return self.prepare_packwiz(source, progress=progress, cancel_event=cancel_event)
         if source.is_symlink() or not source.is_file() or not 0 < source.stat().st_size <= MAX_PACK_BYTES:
             raise ValueError("Choose a regular modpack file within the 2 GB archive size limit.")
         safe_archive_name(source.name, ("mrpack", "zip"))
@@ -423,6 +438,11 @@ class PackInstaller:
         return PackPlan(source.resolve(), checksum, provider,
                         _text(document.get("name"), "pack name", default=source.stem), pack_version,
                         mc_version, loader, loader_version, files, overrides, deepcopy(document))
+
+    def prepare_packwiz(self, source: Path | str, *, progress: Callable = lambda message: None,
+                        cancel_event: threading.Event | None = None) -> PackPlan:
+        from wisc.mods.packwiz import prepare_packwiz
+        return prepare_packwiz(self.client, source, progress, cancel_event)
 
     @staticmethod
     def archive_file(version: dict, provider: str) -> dict:
@@ -472,11 +492,15 @@ class PackInstaller:
             shutil.rmtree(holder, ignore_errors=True)
 
     def _transfer(self, file: dict, destination: Path, chunks, progress: Callable,
-                  cancel_event: threading.Event | None) -> str:
-        hashes = _hashes(file.get("hashes"), allow_md5=file.get("provider") == "curseforge")
+                  cancel_event: threading.Event | None, *, packwiz_limit: int | None = None) -> str:
+        hashes = _hashes(file.get("hashes"), allow_md5=file.get("provider") in {"curseforge", "packwiz"})
         size_limit = MAX_PACK_BYTES if file.get("content_type") == "modpack" else MAX_CONTENT_BYTES
-        if type(file.get("size")) is not int or not 0 <= file["size"] <= size_limit:
+        if packwiz_limit is not None:
+            size_limit = min(size_limit, packwiz_limit)
+        elif type(file.get("size")) is not int or not 0 <= file["size"] <= size_limit:
             raise ValueError("The content has an invalid download size.")
+        else:
+            size_limit = file["size"]
         digests = {key: hashlib.new(key) for key in {*hashes, "sha512"}}
         size = 0
         created = False
@@ -486,7 +510,7 @@ class PackInstaller:
                 for chunk in chunks:
                     _check_cancel(cancel_event)
                     size += len(chunk)
-                    if size > file["size"]:
+                    if size > size_limit:
                         raise ValueError("A modpack file exceeds its declared size.")
                     output.write(chunk)
                     for digest in digests.values():
@@ -495,7 +519,8 @@ class PackInstaller:
                     if callable(on_bytes):
                         on_bytes(size, file["size"])
             _check_cancel(cancel_event)
-            if size != file["size"] or any(digests[key].hexdigest() != expected for key, expected in hashes.items()):
+            if ((file["size"] is not None and size != file["size"])
+                    or any(digests[key].hexdigest() != expected for key, expected in hashes.items())):
                 raise ValueError("A modpack file failed checksum or size verification.")
             if destination.suffix.lower() in {".jar", ".zip", ".mrpack"} and not zipfile.is_zipfile(destination):
                 raise ValueError("A downloaded modpack archive or mod is not a valid ZIP/JAR.")
@@ -607,17 +632,18 @@ class PackInstaller:
         if isinstance(icon_url, str) and icon_url.startswith(("http://", "https://")):
             profile["icon"] = self._cache_pack_icon(icon_url, profile["id"])
         profile_creation.new_instance_directory(self.minecraft_directory, folder_name, name, self.storage.load_installations())
-        if (plan.archive.is_symlink() or not plan.archive.is_file()
-                or _sha512(plan.archive, cancel_event) != plan.archive_sha512):
+        if plan.archive is not None and (plan.archive.is_symlink() or not plan.archive.is_file()
+                                         or _sha512(plan.archive, cancel_event) != plan.archive_sha512):
             raise ValueError("The modpack archive changed since the review. Import or select it again.")
         for file in plan.manual_files(optional_paths):
             if self.client.curseforge.manual_file(file) is None:
                 raise ValueError("A required manual CurseForge file is missing or changed. Select it again.")
         self.stage_root.mkdir(parents=True, exist_ok=True)
-        required_bytes = plan.archive.stat().st_size + sum(file.size for file in files) + sum(item.size for item in plan.overrides)
+        archive_bytes = plan.archive.stat().st_size if plan.archive is not None else 0
+        required_bytes = archive_bytes + sum(file.size or 0 for file in files) + sum(item.size for item in plan.overrides)
         if shutil.disk_usage(self.stage_root).free < required_bytes + 64 * 1024 * 1024:
             raise OSError("There is not enough free disk space to install this modpack.")
-        total_bytes = sum(file.size for file in files)
+        total_bytes = plan.download_size(optional_paths)
         completed = 0
         on_bytes = getattr(progress, "on_bytes", None)
 
@@ -635,14 +661,15 @@ class PackInstaller:
             # Extract from an owned snapshot so the user's archive cannot change
             # underneath a long download or override extraction.
             snapshot = Path(holder) / "source.zip"
-            digest = hashlib.sha512()
-            with plan.archive.open("rb") as source, snapshot.open("xb") as output:
-                for chunk in iter(lambda: source.read(256 * 1024), b""):
-                    _check_cancel(cancel_event)
-                    output.write(chunk)
-                    digest.update(chunk)
-            if digest.hexdigest() != plan.archive_sha512:
-                raise ValueError("The modpack archive changed since the review. Import or select it again.")
+            if plan.archive is not None:
+                digest = hashlib.sha512()
+                with plan.archive.open("rb") as source, snapshot.open("xb") as output:
+                    for chunk in iter(lambda: source.read(256 * 1024), b""):
+                        _check_cancel(cancel_event)
+                        output.write(chunk)
+                        digest.update(chunk)
+                if digest.hexdigest() != plan.archive_sha512:
+                    raise ValueError("The modpack archive changed since the review. Import or select it again.")
             game = Path(holder) / "game"
             game.mkdir()
             records = {}
@@ -651,18 +678,31 @@ class PackInstaller:
                 target = game.joinpath(*file.path.split("/"))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 progress("Downloading " + (file.label or target.name) + "...")
-                checksum = self.download_file(file.download_record(), target, FileProgress(),
-                                              cancel_event=cancel_event, urls=file.urls)
-                completed += file.size
+                if file.provider == "packwiz":
+                    from wisc.mods.packwiz import open_content
+                    with open_content(self.client, plan.packwiz_index, file, cancel_event) as chunks:
+                        checksum = self._transfer(file.download_record(), target, chunks, FileProgress(), cancel_event,
+                                                  packwiz_limit=MAX_EXPANDED_BYTES - completed)
+                else:
+                    if completed + file.size > MAX_EXPANDED_BYTES:
+                        raise ValueError("The pack exceeds the installation size limit.")
+                    checksum = self.download_file(file.download_record(), target, FileProgress(),
+                                                  cancel_event=cancel_event, urls=file.urls)
+                actual_size = target.stat().st_size
+                if file.fingerprint is not None:
+                    from wisc.mods.curseforge import curseforge_fingerprint
+                    if curseforge_fingerprint(target) != file.fingerprint:
+                        raise ValueError("A CurseForge file failed packwiz fingerprint verification.")
+                completed += actual_size
                 if callable(on_bytes):
                     on_bytes(completed, total_bytes)
-                records[file.path] = {"sha512": checksum, "size": file.size, "source": "download"}
+                records[file.path] = {"sha512": checksum, "size": actual_size, "source": "download"}
                 if file.version:
                     records[file.path].update({"project_id": file.version["project_id"], "version_id": file.version["id"],
                                                "name": file.label or file.version.get("name", target.stem),
                                                "version": file.version.get("version_number", "")})
             progress("Applying bundled configs and client files...")
-            with zipfile.ZipFile(snapshot) as archive:
+            with (zipfile.ZipFile(snapshot) if plan.archive is not None else nullcontext()) as archive:
                 for item in plan.overrides:
                     _check_cancel(cancel_event)
                     target = game.joinpath(*item.path.split("/"))

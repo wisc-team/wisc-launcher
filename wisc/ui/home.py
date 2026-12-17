@@ -34,6 +34,8 @@ class HomeProfile:
     icon: Path
     installed: bool = True
     last_played: float | None = None
+    wisc_client: bool = False
+    fps_boost: bool = False
 
 
 class _ActionPillOverlay(QWidget):
@@ -347,8 +349,6 @@ class HomePage(QWidget):
         """Update launch controls and publish progress to the window's shared host."""
         self._busy = bool(label)
         self._notice.stop()
-        if self._busy and self.switch_profile_button.isEnabled():
-            self.switch_profile_button.hidePopup(animate=False)
         self.switch_profile_button.setEnabled(not self._busy)
         self._refresh_actions()
         self._restore_status()
@@ -375,9 +375,15 @@ class HomePage(QWidget):
         self._refresh_actions()
 
     def _details_text(self, profile: HomeProfile) -> str:
-        text = f"Minecraft {profile.version}  ·  {profile.loader}"
+        parts = [f"Minecraft {profile.version}", profile.loader]
+        if profile.wisc_client:
+            parts.append("Wisc Client")
+        if profile.fps_boost:
+            parts.append("FPS Boost")
         played = played_ago(profile.last_played)
-        return f"{text}  \u00b7  {played}" if played else text
+        if played:
+            parts.append(played)
+        return "  \u00b7  ".join(parts)
 
     @staticmethod
     def _empty_details_text() -> str:
@@ -488,7 +494,7 @@ class HomePage(QWidget):
         selected = self._selected is not None
         has_profiles = bool(self._profiles)
         if not has_profiles:
-            text = "New profile"
+            text = "New instance"
         elif self._busy:
             text = "Cancel"
         elif self._running:

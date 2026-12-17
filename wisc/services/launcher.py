@@ -2002,28 +2002,27 @@ async def start_game(
 	target_loader = str(target.get("loader") or "Vanilla")
 	target_mc_version = str(target.get("minecraft_version") or "")
 	target_loader_version = str(target.get("loader_version") or "")
-	client_enabled = wisc_client.is_client_enabled(settings, target)
-	fps_boost_enabled = bool(
-		target.get("wisc_client_fps_boost")
-		if isinstance(target, dict) and "wisc_client_fps_boost" in target
-		else (settings or {}).get("wisc_client_fps_boost", False)
-	)
-	if client_enabled and fps_boost_enabled and online_available:
+	client_enabled = wisc_client.is_client_enabled(target)
+	fps_boost_enabled = wisc_client.is_fps_boost_enabled(target)
+	if client_enabled:
 		try:
-			perf_result = await asyncio.to_thread(
-				wisc_perf_mods.ensure_perf_mods,
+			transition_result = await asyncio.to_thread(
+				wisc_perf_mods.reconcile_auto_perf_mods,
 				game_folder,
-				target_mc_version,
-				target_loader,
-				loader_version=target_loader_version,
-				progress=callback.get("setStatus"),
+				fps_boost_enabled,
 			)
-			if perf_result.installed:
-				append_launcher_log(f"[WiscClient] Installed FPS mods: {', '.join(perf_result.installed)}")
-			for perf_err in perf_result.errors:
-				append_launcher_log(f"[WiscClient] FPS mod skipped: {perf_err}")
+			if transition_result.disabled:
+				append_launcher_log(
+					f"[WiscClient] Disabled FPS Boost mods: {', '.join(transition_result.disabled)}"
+				)
+			if transition_result.enabled:
+				append_launcher_log(
+					f"[WiscClient] Enabled FPS Boost mods: {', '.join(transition_result.enabled)}"
+				)
+			for perf_err in transition_result.errors:
+				append_launcher_log(f"[WiscClient] FPS mod state unchanged: {perf_err}")
 		except Exception as exc:
-			append_launcher_log(f"[WiscClient] FPS boost check skipped: {exc}")
+			append_launcher_log(f"[WiscClient] FPS mod state check skipped: {exc}")
 
 	client_brackets_data = None
 	client_jar_dirs = None
@@ -2053,8 +2052,53 @@ async def start_game(
 		brackets_data=client_brackets_data,
 		jar_dirs=client_jar_dirs,
 	)
+	if client_enabled and staged_client_jar is None:
+		if skin_server_instance is not None:
+			with contextlib.suppress(Exception):
+				skin_server_instance.stop()
+		if cancel_event is not None and cancel_event.is_set():
+			raise DownloadCancelled("Launch cancelled.")
+		raise RuntimeError(
+			f"Wisc Client is required for this profile but could not be installed for "
+			f"Minecraft {target_mc_version} ({target_loader}). Check your connection "
+			"and that this Minecraft version is supported, then try again."
+		)
 	if staged_client_jar is not None:
 		append_launcher_log(f"[WiscClient] Staged {staged_client_jar.name}")
+
+	if client_enabled and target_loader.lower() in {"fabric", "quilt"} and online_available:
+		try:
+			fapi_result = await asyncio.to_thread(
+				wisc_perf_mods.ensure_fabric_api,
+				game_folder,
+				target_mc_version,
+				target_loader,
+				loader_version=target_loader_version,
+				progress=callback.get("setStatus"),
+			)
+			if fapi_result.installed:
+				append_launcher_log("[WiscClient] Installed Fabric API")
+			for fapi_err in fapi_result.errors:
+				append_launcher_log(f"[WiscClient] Fabric API skipped: {fapi_err}")
+		except Exception as exc:
+			append_launcher_log(f"[WiscClient] Fabric API check skipped: {exc}")
+
+	if fps_boost_enabled and online_available:
+		try:
+			perf_result = await asyncio.to_thread(
+				wisc_perf_mods.ensure_perf_mods,
+				game_folder,
+				target_mc_version,
+				target_loader,
+				loader_version=target_loader_version,
+				progress=callback.get("setStatus"),
+			)
+			if perf_result.installed:
+				append_launcher_log(f"[WiscClient] Installed FPS mods: {', '.join(perf_result.installed)}")
+			for perf_err in perf_result.errors:
+				append_launcher_log(f"[WiscClient] FPS mod skipped: {perf_err}")
+		except Exception as exc:
+			append_launcher_log(f"[WiscClient] FPS boost check skipped: {exc}")
 
 	if client_enabled and target_loader.lower() in {"fabric", "quilt"}:
 		try:

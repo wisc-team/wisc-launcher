@@ -34,7 +34,7 @@ class LibraryPage(QWidget):
         heading = PageHeader("Library")
         self.count = text_label("", theme.FONT_BODY, muted=True)
         heading.add_action(self.count)
-        create = GlassButton("New profile", accented=True)
+        create = GlassButton("New instance", accented=True)
         create.setFixedHeight(theme.PRIMARY_BUTTON_HEIGHT)
         bind_button_icon(create, "plus", size=theme.ICON_BTN, colors=colors)
         create.clicked.connect(self.create_requested.emit)
@@ -87,7 +87,7 @@ class LibraryPage(QWidget):
         self.empty_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_note.setWordWrap(True)
         card_layout.addWidget(self.empty_note)
-        self.empty_create = GlassButton("New profile", accented=True)
+        self.empty_create = GlassButton("New instance", accented=True)
         self.empty_create.setFixedHeight(theme.BUTTON_HEIGHT)
         bind_button_icon(self.empty_create, "plus", size=theme.ICON_BTN, colors=colors)
         self.empty_create.clicked.connect(self.create_requested.emit)
@@ -158,7 +158,11 @@ class LibraryPage(QWidget):
         loader = self.loader_filter.currentText()
         profiles = [profile for profile in self._profiles
                     if (loader == "All loaders" or profile.loader == loader)
-                    and (not query or query in f"{profile.name} {profile.version} {profile.loader}".casefold())]
+                    and (not query or query in (
+                        f"{profile.name} {profile.version} {profile.loader}"
+                        f"{' wisc client' if profile.wisc_client else ''}"
+                        f"{' fps boost' if profile.fps_boost else ''}"
+                    ).casefold())]
         if self.sort.currentIndex():
             profiles.sort(key=lambda profile: profile.name.casefold(), reverse=self.sort.currentIndex() == 2)
         return profiles
@@ -189,6 +193,12 @@ class LibraryPage(QWidget):
 
     @staticmethod
     def _details(profile: HomeProfile) -> str:
-        text = f"{profile.version} \u00b7 {profile.loader}"
+        parts = [profile.version, profile.loader]
+        if profile.wisc_client:
+            parts.append("Wisc Client")
+        if profile.fps_boost:
+            parts.append("FPS Boost")
         played = played_ago(profile.last_played)
-        return f"{text} \u00b7 {played}" if played else text
+        if played:
+            parts.append(played)
+        return " \u00b7 ".join(parts)

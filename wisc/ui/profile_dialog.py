@@ -3,33 +3,202 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 import uuid
 
-from PyQt6.QtCore import QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QButtonGroup, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-    QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from wisc.core.paths import ASSETS_DIR
+from wisc.mods.compatibility import fabric_loader_satisfies
 from wisc.services import artwork as artwork_service
 from wisc.services import banners as banner_service
-from wisc.services import launcher
+from wisc.services import client, launcher
 from wisc.services import profiles as profile_service
 from wisc.ui import theme as theme
+from wisc.ui.account_welcome import ProviderBadge
 from wisc.ui.components import (
-    GlassButton, GlassLineEdit, GlassPanel, LauncherComboBox, PageHeader,
+    GlassButton, GlassLineEdit, GlassPanel, IconTile, LauncherComboBox, PageHeader,
     ProfileCard, enable_smooth_scroll, resolve_profile_icon_path, text_label,
 )
 from wisc.ui.components import build_profile_actions_menu as build_profile_actions_menu
-from wisc.ui.icons import bind_button_icon
-from wisc.ui.dialogs import LauncherDialog
+from wisc.ui.icons import bind_button_icon, empty_state_icon, ui_pixmap
 from wisc.ui.dialogs import LauncherDialog
 from wisc.ui.options import GlassSwitch
 from wisc.ui.tasks import LatestServiceTask, ServiceRunner
 
 LOADERS = ("Vanilla", "Fabric", "Forge", "Quilt", "NeoForge")
+
+
+class NewInstanceDialog(LauncherDialog):
+    """Choose a creation path before loading a catalog or opening an editor."""
+
+    def __init__(self, parent: QWidget, colors: dict[str, str]):
+        super().__init__("New instance", parent, width=576)
+        self._colors = colors
+        self.source = ""
+        self._header = QWidget()
+        header = QHBoxLayout(self._header)
+        header.setContentsMargins(0, 0, 0, 0)
+        heading = QVBoxLayout()
+        heading.setSpacing(3)
+        self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        heading.addWidget(self.title_label)
+        heading.addWidget(text_label("How would you like to start?", theme.FONT_BODY, muted=True))
+        header.addLayout(heading, 1)
+        close = GlassButton()
+        close.setFixedSize(theme.COMPACT_HEIGHT, theme.COMPACT_HEIGHT)
+        close.setAccessibleName("Close")
+        bind_button_icon(close, "close", role="muted")
+        close.clicked.connect(self.reject)
+        header.addWidget(close)
+        self.panel.layout().insertWidget(0, self._header)
+
+        self.body.setSpacing(theme.CONTENT_ROW_GAP)
+        self._choices: dict[str, GlassButton] = {}
+        self._choice_tiles: dict[str, tuple[str, IconTile]] = {}
+        self._choice_arrows: dict[str, QLabel] = {}
+        for source, icon, title, detail in (
+            ("wisc", "account-wisc", "Wisc Client", "Play on Fabric with the Wisc HUD, zoom and other tools."),
+            ("custom", "sliders", "Custom", "Choose a Minecraft version and loader, then add your own mods."),
+            ("browse", "package", "Browse modpacks", "Find a ready-made pack on Modrinth or CurseForge."),
+            ("import", "file-plus", "Import a pack file", "Open a .mrpack, CurseForge ZIP or local pack.toml file."),
+            ("packwiz", "material-link", "Install from packwiz", "Use a hosted pack.toml URL or choose a local pack.toml file."),
+        ):
+            button = GlassButton(radius=theme.RADIUS_CARD)
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setAccessibleName(title)
+            button.setAccessibleDescription(detail)
+            button.setMinimumHeight(68)
+            row = QHBoxLayout(button)
+            row.setContentsMargins(16, 12, 16, 12)
+            row.setSpacing(14)
+            if source == "wisc":
+                row.addWidget(ProviderBadge("wisc", 42))
+            else:
+                tile = IconTile(icon)
+                row.addWidget(tile)
+                self._choice_tiles[source] = (icon, tile)
+            labels = QVBoxLayout()
+            labels.setSpacing(3)
+            title_row = QHBoxLayout()
+            title_row.setSpacing(8)
+            title_row.addWidget(text_label(title, theme.FONT_ROW_TITLE, bold=True))
+            title_row.addStretch(1)
+            labels.addLayout(title_row)
+            description = text_label(detail, theme.FONT_DETAIL, muted=True)
+            description.setFont(theme.ui_font(theme.FONT_DETAIL, family=theme.WINDOWS_FONT_FAMILY))
+            description.setWordWrap(True)
+            labels.addWidget(description)
+            row.addLayout(labels, 1)
+            arrow = empty_state_icon("arrow-right", size=theme.ICON_BTN)
+            row.addWidget(arrow)
+            self._choice_arrows[source] = arrow
+            button.clicked.connect(lambda checked=False, key=source: self._select(key))
+            self.body.addWidget(button)
+            self._choices[source] = button
+            button.toggled.connect(self._refresh_choice_appearance)
+        self._choices["wisc"].setChecked(True)
+        self._choices["wisc"].setFocus()
+
+        self.footer.addStretch(1)
+        cancel = GlassButton("Cancel")
+        cancel.setFixedHeight(theme.BUTTON_HEIGHT)
+        cancel.clicked.connect(self.reject)
+        self.footer.addWidget(cancel)
+        next_button = GlassButton("Next", accented=True)
+        next_button.setFixedHeight(theme.BUTTON_HEIGHT)
+        bind_button_icon(next_button, "arrow-right", size=theme.ICON_BTN)
+        next_button.clicked.connect(lambda: self._choose(self._selected_source))
+        self.footer.addWidget(next_button)
+        self._selected_source = "wisc"
+
+    def _refresh_choice_appearance(self) -> None:
+        for source, button in self._choices.items():
+            checked = button.isChecked()
+            foreground = self._colors["btn_primary_text"]
+            for label in button.findChildren(QLabel):
+                label.setStyleSheet(f"color: {foreground};" if checked else "")
+            if source in self._choice_tiles:
+                icon, tile = self._choice_tiles[source]
+                tile.set_icon(icon, color=foreground if checked else theme.MUTED)
+            self._choice_arrows[source].setPixmap(ui_pixmap(
+                "arrow-right", foreground if checked else theme.MUTED, theme.ICON_BTN,
+            ))
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.PaletteChange and hasattr(self, "_choice_arrows"):
+            palette = self.palette()
+            self._colors = {
+                **self._colors,
+                "btn_primary": palette.highlight().color().name(),
+                "btn_primary_text": palette.highlightedText().color().name(),
+            }
+            self._refresh_choice_appearance()
+
+    def _choose(self, source: str) -> None:
+        self.source = source
+        self.accept()
+
+    def _select(self, source: str) -> None:
+        self._selected_source = source
+        for key, button in self._choices.items():
+            button.setChecked(key == source)
+
+
+def choose_pack_file(parent: QWidget) -> Path | None:
+    file, _ = QFileDialog.getOpenFileName(parent, "Import Minecraft modpack", "", "Modpacks (*.mrpack *.zip *.toml)")
+    return Path(file) if file else None
+
+
+class PackwizDialog(LauncherDialog):
+    def __init__(self, parent: QWidget):
+        super().__init__("Install from packwiz", parent, width=504)
+        self.source: Path | str | None = None
+        self.body.addWidget(text_label("Enter a pack.toml URL from a source you trust.", theme.FONT_BODY))
+        self.url = GlassLineEdit()
+        self.url.setAccessibleName("Packwiz URL")
+        self.url.setPlaceholderText("https://example.com/pack.toml")
+        self.url.setFixedHeight(theme.FIELD_HEIGHT)
+        self.body.addWidget(self.url)
+        self.url.returnPressed.connect(self._use_url)
+        self.url.setFocus()
+        self.error = text_label("Enter an HTTPS address for the pack manifest.", theme.FONT_DETAIL)
+        self.error.hide()
+        self.body.addWidget(self.error)
+        local = GlassButton("Choose local file")
+        bind_button_icon(local, "folder")
+        local.clicked.connect(self._browse)
+        self.footer.addWidget(local)
+        self.footer.addStretch()
+        cancel = GlassButton("Cancel")
+        cancel.clicked.connect(self.reject)
+        self.footer.addWidget(cancel)
+        review = GlassButton("Review pack", accented=True)
+        review.clicked.connect(self._use_url)
+        self.footer.addWidget(review)
+        for button in (local, cancel, review):
+            button.setFixedHeight(theme.BUTTON_HEIGHT)
+
+    def _use_url(self) -> None:
+        value = self.url.text().strip()
+        if not value.lower().startswith("https://"):
+            self.error.show()
+            return
+        self.source = value
+        self.accept()
+
+    def _browse(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Choose pack.toml", "", "Packwiz manifest (*.toml)")
+        if path:
+            self.source = Path(path)
+            self.accept()
 
 
 def bundled_profile_icons() -> list[tuple[str, Path]]:
@@ -62,6 +231,8 @@ class ProfileEditorPage(QWidget):
         self._colors = colors
         self._existing_profile: dict | None = None
         self._is_new = True
+        self._wisc = False
+        self._brackets: dict = {}
         self._existing_profiles: list[dict] = []
         self._versions_task = LatestServiceTask(runner)
         self._loader_task = LatestServiceTask(runner)
@@ -93,8 +264,11 @@ class ProfileEditorPage(QWidget):
 
         scroll_body = QWidget()
         scroll_body.setObjectName("contentScrollBody")
-        center_wrap = QHBoxLayout(scroll_body)
-        center_wrap.setContentsMargins(0, 4, 8, 12)
+        body_layout = QVBoxLayout(scroll_body)
+        body_layout.setContentsMargins(0, 4, 8, 12)
+        body_layout.addStretch(1)
+        center_wrap = QHBoxLayout()
+        center_wrap.setContentsMargins(0, 0, 0, 0)
         center_wrap.addStretch(1)
 
         container = QWidget()
@@ -218,7 +392,9 @@ class ProfileEditorPage(QWidget):
         form.addLayout(name_group)
 
         # Mod Loader (Segmented Pills)
-        loader_group = QVBoxLayout()
+        self.loader_host = QWidget()
+        loader_group = QVBoxLayout(self.loader_host)
+        loader_group.setContentsMargins(0, 0, 0, 0)
         loader_group.setSpacing(6)
         loader_group.addWidget(text_label("Mod loader", theme.FONT_DETAIL, muted=True))
         loader_row = QHBoxLayout()
@@ -235,7 +411,7 @@ class ProfileEditorPage(QWidget):
             self._loader_buttons[name] = btn
             loader_row.addWidget(btn, 1)
         loader_group.addLayout(loader_row)
-        form.addLayout(loader_group)
+        form.addWidget(self.loader_host)
 
         # Minecraft Version + Loader Version side-by-side
         ver_row = QHBoxLayout()
@@ -258,7 +434,8 @@ class ProfileEditorPage(QWidget):
         lv_col = QVBoxLayout(self.loader_version_host)
         lv_col.setContentsMargins(0, 0, 0, 0)
         lv_col.setSpacing(6)
-        lv_col.addWidget(text_label("Loader version", theme.FONT_DETAIL, muted=True))
+        self.loader_label = text_label("Loader version", theme.FONT_DETAIL, muted=True)
+        lv_col.addWidget(self.loader_label)
         self.loader_version_combo = LauncherComboBox(
             height=theme.FIELD_HEIGHT,
             min_width=160,
@@ -272,6 +449,25 @@ class ProfileEditorPage(QWidget):
         self.snapshots_switch = GlassSwitch("Show snapshots and older versions", False, colors["btn_primary"])
         self.snapshots_switch.toggled.connect(self._populate_mc_versions)
         form.addWidget(self.snapshots_switch)
+
+        self.wisc_options = QWidget()
+        wisc_options_layout = QVBoxLayout(self.wisc_options)
+        wisc_options_layout.setContentsMargins(0, 0, 0, 0)
+        wisc_options_layout.setSpacing(theme.CONTENT_ROW_GAP)
+        self.client_hint = text_label(
+            "Wisc Client is included and required for this instance.",
+            theme.FONT_DETAIL, muted=True,
+        )
+        self.client_hint.setWordWrap(True)
+        wisc_options_layout.addWidget(self.client_hint)
+        self.fps_boost_switch = GlassSwitch(
+            "FPS Boost",
+            True,
+            colors["btn_primary"],
+        )
+        wisc_options_layout.addWidget(self.fps_boost_switch)
+        self.wisc_options.hide()
+        form.addWidget(self.wisc_options)
 
         # Instance & Folder
         self.instance_switch = GlassSwitch("Isolated instance folder", True, colors["btn_primary"])
@@ -360,6 +556,8 @@ class ProfileEditorPage(QWidget):
 
         center_wrap.addWidget(container, 1)
         center_wrap.addStretch(1)
+        body_layout.addLayout(center_wrap)
+        body_layout.addStretch(1)
         scroll.setWidget(scroll_body)
         root.addWidget(scroll, 1)
 
@@ -368,18 +566,30 @@ class ProfileEditorPage(QWidget):
         accent = colors["btn_primary"]
         self.snapshots_switch.set_accent(accent)
         self.instance_switch.set_accent(accent)
+        self.fps_boost_switch.set_accent(accent)
         self._refresh_preview()
 
     def open_profile(
         self,
         profile: dict | None = None,
         existing_profiles: list[dict] | None = None,
+        *,
+        wisc_client: bool = False,
     ) -> None:
         """Reset and populate the page for creating or editing a profile."""
         self._versions_task.invalidate()
         self._loader_task.invalidate()
         self._existing_profile = dict(profile) if profile else None
         self._is_new = self._existing_profile is None
+        self._wisc = bool(wisc_client) if self._is_new else client.is_client_enabled(self._existing_profile)
+        self._brackets = client.load_brackets() if self._wisc else {}
+        self._catalog = []
+        self._latest_release = None
+        self.loader_host.setVisible(not self._wisc)
+        self.snapshots_switch.setVisible(not self._wisc)
+        self.wisc_options.setVisible(self._wisc)
+        fps_enabled = (self._is_new and self._wisc) or client.is_fps_boost_enabled(self._existing_profile)
+        self.fps_boost_switch.setChecked(fps_enabled)
         self._existing_profiles = list(existing_profiles or [])
         self._show_error("")
         self.mc_combo.blockSignals(True)
@@ -388,7 +598,7 @@ class ProfileEditorPage(QWidget):
         self.loader_version_combo.clear()
 
         title = "New profile" if self._is_new else f"Edit {self._existing_profile.get('name', 'profile')}"
-        self.page_title.setText(title)
+        self.page_title.setText("New Wisc Client instance" if self._is_new and self._wisc else title)
         self.save_btn.setText("Create profile" if self._is_new else "Save changes")
 
         self._icon_value = str((self._existing_profile or {}).get("icon") or "grass_block.png")
@@ -406,7 +616,10 @@ class ProfileEditorPage(QWidget):
         self.name_edit.setPlaceholderText("Defaults to the selected version")
 
         initial_loader = str((self._existing_profile or {}).get("loader") or "Vanilla")
+        if self._is_new and self._wisc:
+            initial_loader = "Fabric"
         self._current_loader = initial_loader if initial_loader in LOADERS else "Vanilla"
+        self.loader_label.setText(f"{self._current_loader} Loader version" if self._wisc else "Loader version")
         for loader_name, btn in self._loader_buttons.items():
             btn.setChecked(loader_name == self._current_loader)
 
@@ -417,7 +630,7 @@ class ProfileEditorPage(QWidget):
         initial_instance = bool((self._existing_profile or {}).get("is_instance", True))
         self.instance_switch.blockSignals(True)
         self.instance_switch.setChecked(initial_instance)
-        self.instance_switch.setEnabled(self._is_new)
+        self.instance_switch.setEnabled(self._is_new and not self._wisc)
         self.instance_switch.blockSignals(False)
 
         self._folder_customized = False
@@ -454,7 +667,7 @@ class ProfileEditorPage(QWidget):
         mc_ver = self.mc_combo.currentText().strip() or str(
             (self._existing_profile or {}).get("minecraft_version") or "Latest"
         )
-        display_name = self.name_edit.text().strip() or mc_ver
+        display_name = self.name_edit.text().strip() or self._default_name(mc_ver)
         details = f"{mc_ver} \u00b7 {self._current_loader}"
         icon_path = resolve_profile_icon_path(self._icon_value)
         if self._custom_banner and Path(self._custom_banner).is_file():
@@ -503,8 +716,11 @@ class ProfileEditorPage(QWidget):
     def _on_folder_edited(self, text: str) -> None:
         self._folder_customized = bool(text.strip())
 
+    def _default_name(self, version: str) -> str:
+        return f"Wisc Client {version}".strip() if self._wisc else version
+
     def _suggest_folder_name(self) -> None:
-        raw = self.name_edit.text().strip() or self.mc_combo.currentText().strip() or "instance"
+        raw = self.name_edit.text().strip() or self._default_name(self.mc_combo.currentText().strip()) or "instance"
         try:
             suggested = profile_service.instance_folder_name("", raw)
         except ValueError:
@@ -549,6 +765,8 @@ class ProfileEditorPage(QWidget):
             self._catalog = versions
             self._latest_release = latest_release
             self._populate_mc_versions()
+        if self._wisc and not self.mc_combo.count():
+            self._show_error("No supported Wisc Client releases found. Check your connection or choose Custom.")
 
     def _populate_mc_versions(self) -> None:
         show_all = self.snapshots_switch.isChecked()
@@ -561,6 +779,9 @@ class ProfileEditorPage(QWidget):
             filtered.insert(0, current)
         if not filtered and self._latest_release:
             filtered = [self._latest_release]
+        if self._wisc:
+            filtered = [v for v in filtered if re.fullmatch(r"[0-9]+(?:[.][0-9]+){1,2}", v)
+                        and client.match_bracket(v, "Fabric", self._brackets)]
 
         self.mc_combo.blockSignals(True)
         self.mc_combo.clear()
@@ -574,7 +795,7 @@ class ProfileEditorPage(QWidget):
 
     def _on_mc_version_changed(self, mc_version: str) -> None:
         if not self._name_customized and mc_version:
-            self.name_edit.setPlaceholderText(mc_version)
+            self.name_edit.setPlaceholderText(self._default_name(mc_version))
             if self._is_new and not self._folder_customized and self.instance_switch.isChecked():
                 self._suggest_folder_name()
         self._refresh_loader_versions()
@@ -592,9 +813,11 @@ class ProfileEditorPage(QWidget):
         self.loader_version_combo.addItem("Loading\u2026")
         self.loader_version_combo.setEnabled(False)
 
-        def fetch():
+        stable_only = self._wisc
+
+        def fetch() -> list[str]:
             mod_loader = launcher.get_mod_loader(loader_name)
-            return mod_loader.get_loader_versions(mc_version, False)
+            return mod_loader.get_loader_versions(mc_version, stable_only)
 
         self._loader_task.submit(fetch, self._on_loader_versions_loaded, self._on_loader_versions_failed)
 
@@ -603,6 +826,8 @@ class ProfileEditorPage(QWidget):
         self.loader_version_combo.clear()
         existing_lv = str((self._existing_profile or {}).get("loader_version") or "")
         items = list(versions or [])
+        if self._wisc and (minimum := self._brackets.get("loader_min")):
+            items = [v for v in items if fabric_loader_satisfies(v, f">={minimum}")]
         if existing_lv and existing_lv not in items:
             items.insert(0, existing_lv)
         if not items:
@@ -627,6 +852,34 @@ class ProfileEditorPage(QWidget):
         self.error.setText(message)
         self.error.setVisible(bool(message))
 
+    def _reconcile_fps_boost(self, profile: dict) -> None:
+        if not client.is_client_enabled(profile):
+            return
+        from wisc.services import perf_mods
+
+        try:
+            game_dir = launcher.get_profile_game_directory(profile)
+            enabled = client.is_fps_boost_enabled(profile)
+
+            def report(result) -> None:
+                if result.disabled:
+                    launcher.append_launcher_log(
+                        f"[WiscClient] Disabled FPS Boost mods: {', '.join(result.disabled)}"
+                    )
+                for error in result.errors:
+                    launcher.append_launcher_log(f"[WiscClient] FPS mod state unchanged: {error}")
+
+            def report_error(error: Exception) -> None:
+                launcher.append_launcher_log(f"[WiscClient] FPS mod setting could not be applied: {error}")
+
+            self._runner.submit(
+                lambda: perf_mods.reconcile_auto_perf_mods(game_dir, enabled),
+                report,
+                report_error,
+            )
+        except Exception as exc:
+            launcher.append_launcher_log(f"[WiscClient] FPS mod setting could not be applied: {exc}")
+
     def _save(self) -> None:
         self._show_error("")
         mc_version = self.mc_combo.currentText().strip()
@@ -635,6 +888,9 @@ class ProfileEditorPage(QWidget):
             return
 
         loader_name = self._current_loader
+        if self._wisc and client.match_bracket(mc_version, loader_name, self._brackets) is None:
+            self._show_error("Select a supported Minecraft version and loader for this Wisc Client instance.")
+            return
         loader_version = ""
         if loader_name != "Vanilla":
             lv = self.loader_version_combo.currentText().strip()
@@ -654,7 +910,7 @@ class ProfileEditorPage(QWidget):
                 self._show_error("Memory override must be an integer of at least 512 MB.")
                 return
 
-        name = self.name_edit.text().strip() or mc_version
+        name = self.name_edit.text().strip() or self._default_name(mc_version)
         is_instance = self.instance_switch.isChecked()
         folder_name = self.folder_edit.text().strip()
 
@@ -665,6 +921,8 @@ class ProfileEditorPage(QWidget):
         record["minecraft_version"] = mc_version
         record["loader"] = loader_name
         record["loader_version"] = loader_version
+        record["wisc_client_enabled"] = self._wisc
+        record["wisc_client_fps_boost"] = self._wisc and self.fps_boost_switch.isChecked()
         record["icon"] = self._icon_value
         if self._custom_banner and Path(self._custom_banner).is_file():
             cache_dir = banner_service.get_banner_cache_dir()
@@ -706,6 +964,7 @@ class ProfileEditorPage(QWidget):
             except Exception as exc:
                 self._show_error(str(exc) or "Could not create profile.")
                 return
+            self._reconcile_fps_boost(saved)
             self.profile_saved.emit(saved, True)
         else:
             installations = storage.load_installations()
@@ -718,6 +977,7 @@ class ProfileEditorPage(QWidget):
             if not updated:
                 installations.append(record)
             storage.save_installations(installations)
+            self._reconcile_fps_boost(record)
             self.profile_saved.emit(record, False)
 
 
