@@ -265,6 +265,8 @@ class HomePage(QWidget):
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.FastTransformation,
         )
+        # The scaled pixels already include the display scale. Match the painter's DPR.
+        scaled.setDevicePixelRatio(dpr)
         rounded = QPixmap(scaled.size())
         rounded.setDevicePixelRatio(dpr)
         rounded.fill(Qt.GlobalColor.transparent)

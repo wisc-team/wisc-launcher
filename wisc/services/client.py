@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import threading
 import time
 import zipfile
 
@@ -178,7 +179,7 @@ def find_client_jar(
     )
     for directory in search_dirs:
         candidate = Path(directory) / expected_name
-        if verify_client_jar(candidate):
+        if _verified(candidate, bracket):
             return candidate
     return None
 
@@ -228,6 +229,124 @@ def _is_fresh(path: Path, ttl_seconds: int = _REMOTE_TTL_SECONDS) -> bool:
         return False
 
 
+_SYNC_LOCK = threading.Lock()
+_JAR_TEMPLATE = "wisc-client-{version}+mc{key}.jar"
+
+
+def _release_version(data: dict) -> tuple[int, ...]:
+    value = data.get("mod_version")
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}", value):
+        return tuple(map(int, value.split(".")))
+    return ()
+
+
+def _valid_release(data: object) -> bool:
+    if not isinstance(data, dict) or not _release_version(data) or data.get("jar_name") != _JAR_TEMPLATE:
+        return False
+    entries = data.get("brackets")
+    return isinstance(entries, list) and 0 < len(entries) <= 100 and all(
+        isinstance(entry, dict)
+        and re.fullmatch(r"[0-9][0-9.-]{0,63}", str(entry.get("key")))
+        and re.fullmatch(r"[a-f0-9]{64}", str(entry.get("sha256")))
+        and all(isinstance(entry.get(field, ""), str) and len(entry.get(field, "")) <= 64
+                for field in ("key", "min_version", "max_version", "compile_against", "depends"))
+        for entry in entries
+    )
+
+
+def _verified(path: Path, bracket: dict) -> bool:
+    try:
+        return verify_client_jar(path) and (not bracket.get("sha256") or _sha256(path) == bracket["sha256"])
+    except OSError:
+        return False
+
+
+def _fetch_release(getter, base: str) -> dict:
+    try:
+        response = getter(f"{base}/brackets.json", timeout=_REMOTE_TIMEOUT)
+        response.raise_for_status()
+        data = response.json()
+        if _valid_release(data):
+            return data
+    except (requests.RequestException, OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def _download_jar(getter, base: str, path: Path, bracket: dict) -> None:
+    tmp_path = None
+    response = getter(f"{base}/{path.name}", timeout=_REMOTE_TIMEOUT, stream=True)
+    try:
+        response.raise_for_status()
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".wisc-dl-", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            for chunk in response.iter_content(chunk_size=65536):
+                if tmp.tell() + len(chunk) > _MAX_REMOTE_JAR_BYTES:
+                    raise ValueError("Remote client JAR exceeds size limit.")
+                tmp.write(chunk)
+        if _verified(tmp_path, bracket):
+            tmp_path.replace(path)
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _sync_target(mc_version: str, loader: str, cache: Path, release: dict, getter, base: str) -> dict | None:
+    # Keep the last working manifest per Minecraft version even if another bracket updates first.
+    target = parse_mc_version(mc_version)
+    if target is None:
+        return None
+    snapshot = cache / ("verified-" + ".".join(map(str, target)) + ".json")
+    manifest = cache / "brackets.json"
+    bundled = load_brackets()
+    candidates = [release, load_brackets(snapshot), load_brackets(manifest)]
+    for data in sorted(filter(_valid_release, candidates), key=_release_version, reverse=True):
+        if _release_version(data) < _release_version(bundled):
+            break
+        bracket = match_bracket(mc_version, loader, data)
+        if not bracket:
+            continue
+        name = _JAR_TEMPLATE.format(version=data["mod_version"], key=bracket["key"])
+        path = cache / name
+        if (data is release and getter and not _verified(path, bracket)
+                and not _verified(BUNDLED_CLIENT_JARS_DIR / name, bracket)):
+            try:
+                pinned = (base.replace("/latest/download", "/download/v" + data["mod_version"])
+                          if base == REMOTE_RELEASE_BASE else base)
+                _download_jar(getter, pinned, path, bracket)
+            except (requests.RequestException, OSError, ValueError):
+                continue
+        if not (_verified(path, bracket) or _verified(BUNDLED_CLIENT_JARS_DIR / name, bracket)):
+            continue
+        if data is release:
+            try:
+                _atomic_write_json(snapshot, data)
+                if not _is_fresh(manifest) or data != candidates[-1]:
+                    _atomic_write_json(manifest, data)
+            except (OSError, ValueError):
+                pass
+        return data
+    return None
+
+
+def prefetch_client_assets(profiles: list[dict], minecraft_dir: str | Path) -> None:
+    """Refresh once per startup, leaving game directories untouched until Play."""
+    targets = {(str(p.get("minecraft_version") or p.get("version_id") or ""), str(p.get("loader")).lower())
+               for p in profiles if is_client_enabled(p) and str(p.get("loader")).lower() in _SUPPORTED_LOADERS}
+    if not targets:
+        return
+    cache = client_cache_dir(minecraft_dir)
+    with _SYNC_LOCK:
+        release = _fetch_release(requests.get, REMOTE_RELEASE_BASE)
+        if not release or cache is None:
+            return
+        cache.mkdir(parents=True, exist_ok=True)
+        for version, loader in sorted(targets):
+            _sync_target(version, loader, cache, release, requests.get, REMOTE_RELEASE_BASE)
+
+
 def sync_remote_client_assets(
     mc_version: str | None,
     loader: str | None,
@@ -238,75 +357,24 @@ def sync_remote_client_assets(
     release_base: str = REMOTE_RELEASE_BASE,
     http_get=None,
 ) -> tuple[dict | None, Path | None]:
-    """Fetch/cache ``brackets.json`` and matching companion JAR from GitHub Releases.
-
-    Fail-safe: network errors or missing remote assets return cached/None cleanly.
-    """
-    normalized_loader = str(loader or "").strip().lower()
-    if normalized_loader not in _SUPPORTED_LOADERS or parse_mc_version(mc_version) is None:
+    """Resolve the latest verified target, falling back to local assets on failure."""
+    if not loader or loader.strip().lower() not in _SUPPORTED_LOADERS or not mc_version:
         return None, None
-
-    target_cache = cache_dir if cache_dir is not None else client_cache_dir(minecraft_dir)
-    if target_cache is None:
+    cache = cache_dir if cache_dir is not None else client_cache_dir(minecraft_dir)
+    if cache is None or not parse_mc_version(mc_version):
         return None, None
-    target_cache.mkdir(parents=True, exist_ok=True)
-    cached_brackets_path = target_cache / "brackets.json"
-    getter = http_get if http_get is not None else requests.get
-
-    brackets_data = load_brackets(cached_brackets_path) if cached_brackets_path.is_file() else {}
-    if online_available and (not brackets_data or not _is_fresh(cached_brackets_path)):
-        try:
-            resp = getter(f"{release_base.rstrip('/')}/brackets.json", timeout=_REMOTE_TIMEOUT)
-            resp.raise_for_status()
-            fetched = resp.json()
-            if isinstance(fetched, dict) and isinstance(fetched.get("brackets"), list):
-                _atomic_write_json(cached_brackets_path, fetched)
-                brackets_data = fetched
-        except Exception:
-            pass
-
-    if not brackets_data:
-        return None, target_cache
-
-    bracket = match_bracket(mc_version, loader, brackets_data)
-    if bracket is None:
-        return brackets_data, target_cache
-
-    mod_version = str(brackets_data.get("mod_version") or "0.1.0")
-    key = str(bracket.get("key") or bracket.get("compile_against") or "")
-    template = str(brackets_data.get("jar_name") or "wisc-client-{version}+mc{key}.jar")
-    jar_name = template.format(version=mod_version, key=key)
-    expected_sha = str(bracket.get("sha256") or "").strip().lower()
-    cached_jar = target_cache / jar_name
-
-    needs_download = not verify_client_jar(cached_jar)
-    if not needs_download and expected_sha:
-        needs_download = _sha256(cached_jar).lower() != expected_sha
-
-    if online_available and needs_download:
-        tmp_path: Path | None = None
-        try:
-            resp = getter(f"{release_base.rstrip('/')}/{jar_name}", timeout=_REMOTE_TIMEOUT, stream=True)
-            resp.raise_for_status()
-            with tempfile.NamedTemporaryFile(dir=target_cache, prefix=".wisc-dl-", suffix=".tmp", delete=False) as tmp:
-                tmp_path = Path(tmp.name)
-                total = 0
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > _MAX_REMOTE_JAR_BYTES:
-                        raise ValueError("Remote client JAR exceeds size limit.")
-                    tmp.write(chunk)
-            if verify_client_jar(tmp_path) and (not expected_sha or _sha256(tmp_path).lower() == expected_sha):
-                tmp_path.replace(cached_jar)
-        except Exception:
-            pass
-        finally:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-
-    return brackets_data, target_cache
+    base = release_base.rstrip("/")
+    getter = (http_get or requests.get) if online_available else None
+    try:
+        with _SYNC_LOCK:
+            cache.mkdir(parents=True, exist_ok=True)
+            manifest = cache / "brackets.json"
+            data = load_brackets(manifest)
+            if getter and (not _is_fresh(manifest) or not _valid_release(data)):
+                data = _fetch_release(getter, base)
+            return _sync_target(mc_version, loader, cache, data, getter, base), cache
+    except OSError:
+        return None, None
 
 
 def stage_client_jar(

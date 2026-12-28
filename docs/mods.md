@@ -80,15 +80,15 @@ The custom title bar and top navigation stay visible. The content has the classi
   Modrinth project/version IDs retain their existing format. CurseForge IDs are
   namespaced as `cf:project` and `cf:project:file`, preventing collisions in
   installed identities, dependency planning, and update caches.
-- Official releases can include Wisc's CurseForge key. To add or replace a
+- To add or replace a
   personal key, open **Settings → Launcher → CurseForge API key**, follow the
   CurseForge console link, and choose **Verify and save**. Wisc checks that the
   key can search Minecraft mods before replacing any saved key. The native
   credential vault stores personal keys separately from account sessions. If
   the vault is unavailable, the key lasts for the current launcher session.
-  **Remove personal key** returns to the default connection.
+  **Remove personal key** clears this credential.
 - Wisc uses the personal key first, then the `WISC_CURSEFORGE_API_KEY` environment
-  variable (or its legacy alias), then the key included in the build. Source
+  variable (or its legacy alias). Source
   builds can use the same personal key setting or environment variable. Wisc
   sends keys only to the CurseForge API, with redirects disabled.
 - CurseForge files without an API download URL require a manual download, as

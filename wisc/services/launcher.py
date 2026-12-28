@@ -569,7 +569,7 @@ def get_installed_versions(force_refresh: bool = False) -> list[dict[str, str]]:
 		except (OSError, UnicodeError, json.JSONDecodeError):
 			metadata = {}
 
-		minecraft_version = metadata.get("inheritsFrom", version_id)
+		minecraft_version = metadata.get("inheritsFrom") or metadata.get("_minecraftVersion") or version_id
 		main_class = metadata.get("mainClass", "").lower()
 		lowered_id = version_id.lower()
 		loader = "Vanilla"
@@ -640,6 +640,82 @@ def verify_installed_version(version_id: str) -> bool:
 		return bool(parent_version)
 	except (OSError, UnicodeError, TypeError, ValueError):
 		return False
+
+
+def _external_client_metadata(version_id: str, minecraft_dir: str | Path) -> dict | None:
+	root = Path(minecraft_dir)
+	metadata_path = root / "versions" / version_id / f"{version_id}.json"
+	try:
+		metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+		if not isinstance(metadata, dict):
+			return None
+		if metadata.get("inheritsFrom"):
+			return minecraft_launcher_lib.command.inherit_json(metadata, root)
+		return metadata
+	except (OSError, UnicodeError, TypeError, ValueError, KeyError):
+		return None
+
+
+def _client_library_records(metadata: dict) -> list[dict]:
+	"""Return libraries enabled for this platform in client version metadata."""
+	libraries = metadata.get("libraries", [])
+	if not isinstance(libraries, list):
+		return []
+	return [
+		library for library in libraries
+		if isinstance(library, dict)
+		and ("rules" not in library or minecraft_launcher_lib.command.parse_rule_list(library["rules"], {}))
+	]
+
+
+def _missing_external_client_libraries(version_id: str, minecraft_dir: str | Path) -> list[Path]:
+	"""Find absent libraries declared by an imported third-party client version."""
+	root = Path(minecraft_dir)
+	metadata = _external_client_metadata(version_id, root)
+	if not metadata or not (metadata.get("inheritsFrom") or metadata.get("_minecraftVersion")):
+		return []
+	missing = []
+	for library in _client_library_records(metadata):
+		artifact = library.get("downloads", {}).get("artifact", {})
+		artifact_path = artifact.get("path") if isinstance(artifact, dict) else None
+		try:
+			path = root / "libraries" / artifact_path if artifact_path else Path(
+				minecraft_launcher_lib.command.get_library_path(library["name"], root)
+			)
+		except (KeyError, TypeError, ValueError):
+			continue
+		if not path.is_file():
+			missing.append(path)
+	return missing
+
+
+def _correct_external_client_classpath(command: list[str], version_id: str, minecraft_dir: str | Path) -> None:
+	"""Use declared artifact paths when third-party Maven coordinates are nonstandard."""
+	metadata = _external_client_metadata(version_id, minecraft_dir)
+	if not metadata or not (metadata.get("inheritsFrom") or metadata.get("_minecraftVersion")):
+		return
+	root = Path(minecraft_dir)
+	path_rewrites: dict[str, str] = {}
+	for library in _client_library_records(metadata):
+		artifact = library.get("downloads", {}).get("artifact", {})
+		artifact_path = artifact.get("path") if isinstance(artifact, dict) else None
+		if not artifact_path:
+			continue
+		try:
+			derived_path = minecraft_launcher_lib.command.get_library_path(library["name"], root)
+		except (KeyError, TypeError, ValueError):
+			continue
+		declared_path = str(root / "libraries" / artifact_path)
+		path_rewrites[os.path.normcase(os.path.normpath(derived_path))] = declared_path
+	for index, arg in enumerate(command[:-1]):
+		if arg.casefold() not in {"-cp", "-classpath", "--class-path"}:
+			continue
+		entries = command[index + 1].split(os.pathsep)
+		command[index + 1] = os.pathsep.join(
+			path_rewrites.get(os.path.normcase(os.path.normpath(entry)), entry)
+			for entry in entries
+		)
+		return
 
 
 def _loader_version_from_id(
@@ -796,7 +872,7 @@ def import_external_installations(
 			if ver_path.is_file():
 				try:
 					vmeta = json.loads(ver_path.read_text(encoding="utf-8"))
-					mc_ver = vmeta.get("inheritsFrom", version_id)
+					mc_ver = vmeta.get("inheritsFrom") or vmeta.get("_minecraftVersion") or version_id
 					main_cls = vmeta.get("mainClass", "").lower()
 					lowered = version_id.lower()
 					ldr = "Vanilla"
@@ -1628,7 +1704,16 @@ def prepare_launch_profile(profile, installed_versions):
 			actual = installed.get(key, "")
 			configured = target.get(key)
 			if configured and str(configured).casefold() != str(actual).casefold():
-				raise ValueError("This profile's version ID conflicts with its Minecraft or loader version. Correct the profile before launching.")
+				metadata = _external_client_metadata(version_id, minecraft_directory) if key == "minecraft_version" else None
+				metadata_mc = (metadata or {}).get("inheritsFrom") or (metadata or {}).get("_minecraftVersion")
+				stale_external_version = (
+					key == "minecraft_version"
+					and str(target.get("loader", "Vanilla")).casefold() == "vanilla"
+					and str(configured).casefold() == version_id.casefold()
+					and str(metadata_mc or "").casefold() == str(actual).casefold()
+				)
+				if not stale_external_version:
+					raise ValueError("This profile's version ID conflicts with its Minecraft or loader version. Correct the profile before launching.")
 			target[key] = actual
 	elif str(target.get("loader", "Vanilla")).casefold() != "vanilla":
 		if not target.get("loader_version"):
@@ -1769,6 +1854,16 @@ async def start_game(
 		append_launcher_log(f"[Doctor] Fixed: {fix}")
 	for warning in doctor_report.warnings:
 		append_launcher_log(f"[Doctor] Warning: {warning}")
+	external_client_metadata = (
+		str(target.get("loader") or "Vanilla").casefold() == "vanilla"
+		and version_id != str(target.get("minecraft_version") or "")
+		and (Path(minecraft_directory) / "versions" / version_id / f"{version_id}.json").is_file()
+	)
+	missing_client_libraries = (
+		await asyncio.to_thread(_missing_external_client_libraries, version_id, minecraft_directory)
+		if external_client_metadata
+		else []
+	)
 	if doctor_report.needs_version_repair:
 		if not online_available:
 			raise RuntimeError(
@@ -1776,10 +1871,14 @@ async def start_game(
 			)
 		installed_ids.discard(version_id)
 		callback["setStatus"](f"Repairing {version_id}...")
-	if version_id not in installed_ids:
+	if version_id not in installed_ids or missing_client_libraries:
 		if not online_available:
 			raise RuntimeError(
-				"This version is not installed. Reconnect to install it."
+				"This version is missing required files. Reconnect to repair it."
+			)
+		if missing_client_libraries:
+			append_launcher_log(
+				f"Repairing {len(missing_client_libraries)} missing library file(s) for {version_id}"
 			)
 		append_launcher_log(
 			f"Installing version {version_id} (loader={target.get('loader')}, "
@@ -1813,7 +1912,7 @@ async def start_game(
 			def _install_vanilla():
 				with cancellable_downloads(cancel_event):
 					minecraft_launcher_lib.install.install_minecraft_version(
-						target["minecraft_version"],
+						version_id if external_client_metadata else target["minecraft_version"],
 						minecraft_directory,
 						install_callback,
 					)
@@ -2187,6 +2286,8 @@ async def start_game(
 		minecraft_directory,
 		launch_options,
 	)
+	if external_client_metadata:
+		_correct_external_client_classpath(command, version_id, minecraft_directory)
 	if (settings or {}).get("fullscreen", False):
 		command.append("--fullscreen")
 

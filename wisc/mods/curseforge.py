@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import struct
-import sys
 import threading
 from typing import Callable
 from urllib.parse import urlparse
@@ -26,13 +25,6 @@ LOADER_TYPES = {"forge": 1, "fabric": 4, "quilt": 5, "neoforge": 6}
 RELATIONS = {1: "embedded", 2: "optional", 3: "required", 4: "tool", 5: "incompatible", 6: "include"}
 CONTENT_CLASSES = {"mod": (6, "mc-mods"), "modpack": (4471, "modpacks"),
                    "resourcepack": (12, "texture-packs"), "shader": (6552, "shaders")}
-
-_BUNDLED_API_KEY = ""
-if getattr(sys, "frozen", False):
-    try:
-        from _wisc_release_config import CURSEFORGE_API_KEY as _BUNDLED_API_KEY
-    except ImportError:
-        pass
 
 _UNVERIFIED_FILE_ERROR = "CurseForge returned a file without a valid size and checksum."
 
@@ -114,8 +106,7 @@ class CurseForgeClient(ModrinthClient):
             return self._api_key
         return (self._credentials.get("api-key").get("access_token", "").strip()
                 or os.environ.get("WISC_CURSEFORGE_API_KEY", "").strip()
-                or os.environ.get("GR8_CURSEFORGE_API_KEY", "").strip()
-                or _BUNDLED_API_KEY)
+                or os.environ.get("GR8_CURSEFORGE_API_KEY", "").strip())
 
     def set_api_key(self, value: str) -> bool:
         value = value.strip()

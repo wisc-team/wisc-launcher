@@ -2025,7 +2025,7 @@ class OptionsPage(QWidget):
         remove.clicked.connect(lambda: submit(None))
         return _setting_row(
             "CurseForge API key",
-            "A personal key takes priority over the key included in official builds. Wisc uses the system credential vault when available.",
+            "Enter a personal key to use CurseForge. Wisc uses the system credential vault when available.",
             icon="material-key",
             extra=extra,
         )

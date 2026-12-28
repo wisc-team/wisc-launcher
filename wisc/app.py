@@ -63,8 +63,8 @@ def preview_profiles() -> list[HomeProfile]:
     icons = ASSETS_DIR / "icons" / "icon_blocks"
     covers = ASSETS_DIR / "version-art"
     return [
-        HomeProfile("latest", "Latest Release", "1.21.11", "Vanilla",
-                    covers / "mounts-of-mayhem.webp", icons / "grass_block.png", False),
+        HomeProfile("latest", "Latest Release", "26.4.1", "Vanilla",
+                    covers / "deep-freeze.webp", icons / "grass_block.png", False),
         HomeProfile("survival", "Survival", "1.21.1", "Vanilla",
                     covers / "tricky-trials.webp", icons / "grass_block.png"),
         HomeProfile("fabric", "Fabric Adventure", "1.20.1", "Fabric",
@@ -724,6 +724,12 @@ class QtLauncherWindow(FramelessWindow):
     def _start_background_maintenance(self) -> None:
         from wisc.services import instances, launcher, skins
 
+        def refresh_client() -> None:
+            from wisc.core.storage import load_installations
+            from wisc.services.client import prefetch_client_assets
+            prefetch_client_assets(load_installations(), launcher.minecraft_directory)
+
+        self.services.submit(refresh_client, lambda _result: None, lambda _error: None)
         self.services.submit(skins.prune_skin_cache, lambda _n: None, lambda _e: None)
 
         def sync_initial():

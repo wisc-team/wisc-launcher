@@ -5,7 +5,7 @@
     "and a separately compiled Mojang-mapped JAR for 26.4.x."
   ],
   "default_version": "1.21.11",
-  "mod_version": "0.1.1",
+  "mod_version": "0.2.0",
   "loader_version": "0.16.10",
   "loader_min": "0.15.0",
   "jar_name": "wisc-client-{version}+mc{key}.jar",
@@ -23,7 +23,7 @@
       "overlays": [
         "api-yarn"
       ],
-      "sha256": "2a9344d002b3645e52161b0a9916addb89b43a31b696588e09a92a4327613e55"
+      "sha256": "551f3943a8f458334ad0eea4e257581a6fc8dc68c9803fc4dfd8d0505195cd79"
     },
     {
       "key": "26.1",
@@ -37,7 +37,8 @@
       "overlays": [
         "api-mojang",
         "hud-26.1"
-      ]
+      ],
+      "sha256": "2f6c1ff08945bd76d5b5f278d60e4b36d5eb82e10acb92251c2cd8bbf7125284"
     },
     {
       "key": "26.4",
@@ -52,7 +53,8 @@
       "overlays": [
         "api-mojang",
         "hud-26.4"
-      ]
+      ],
+      "sha256": "efca16046bd9c3c4991add8df5826c524dc9e946d8d81c1e3e62b21a3e998377"
     }
   ]
 }

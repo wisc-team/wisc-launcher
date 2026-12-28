@@ -92,6 +92,9 @@ jobs:
           python -m pip install -r requirements-build.txt
           python -m pip check
 
+      - name: Bundle pinned Wisc Client releases
+        run: python tools/bundle_client.py
+
       - name: Cache Inno Setup compiler
         uses: actions/cache@v4
         with:
@@ -127,7 +130,6 @@ jobs:
       - name: Build portable ZIP and installer
         env:
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
-          WISC_BUILD_CURSEFORGE_API_KEY: ${{ needs.plan.outputs.publish == 'true' && secrets.CURSEFORGE_API_KEY || '' }}
         run: python tools/build_windows.py --version "$env:BUILD_VERSION"
 
       - name: Capture launcher screenshot
@@ -141,22 +143,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/capture_screenshot.py --route skins --output dist/wisc-skins.png
 
-      - name: Upload preview screenshot
-        if: >-
-          github.event_name == 'push' &&
-          github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: preview-screenshot
-          path: |
-            dist/wisc-home.png
-            dist/wisc-library.png
-            dist/wisc-mods.png
-            dist/wisc-skins.png
-          if-no-files-found: error
-          retention-days: 1
-          compression-level: 0
-
       - name: Upload build downloads
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -166,7 +152,7 @@ jobs:
             dist/*-setup.exe
             dist/*.blockmap.json
             dist/SHA256SUMS.txt
-            dist/wisc-home.png
+            dist/wisc-*.png
             dist/release-notes.md
             dist/release-notes.json
           if-no-files-found: error
@@ -205,6 +191,9 @@ jobs:
           python -m pip install -r requirements-build.txt
           python -m pip check
 
+      - name: Bundle pinned Wisc Client releases
+        run: python tools/bundle_client.py
+
       - name: Cache appimagetool
         uses: actions/cache@v4
         with:
@@ -223,7 +212,6 @@ jobs:
       - name: Build Linux portable archive, AppImage, and deb
         env:
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
-          WISC_BUILD_CURSEFORGE_API_KEY: ${{ needs.plan.outputs.publish == 'true' && secrets.CURSEFORGE_API_KEY || '' }}
         run: python tools/build_linux.py --version "$BUILD_VERSION"
 
       - name: Upload Linux build downloads
@@ -278,10 +266,12 @@ jobs:
           python -m pip install -r requirements-build.txt
           python -m pip check
 
+      - name: Bundle pinned Wisc Client releases
+        run: python tools/bundle_client.py
+
       - name: Build macOS (${{ matrix.arch }}) .app, .tar.gz, and .dmg
         env:
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
-          WISC_BUILD_CURSEFORGE_API_KEY: ${{ needs.plan.outputs.publish == 'true' && secrets.CURSEFORGE_API_KEY || '' }}
         run: python tools/build_macos.py --arch "${{ matrix.arch }}" --version "$BUILD_VERSION"
 
       - name: Upload macOS (${{ matrix.arch }}) build downloads
@@ -296,48 +286,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
-
-  preview:
-    if: >-
-      needs.build.result == 'success' && needs.plan.outputs.publish == 'true' &&
-      github.event_name == 'push' &&
-      github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: [plan, build]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - name: Check out screenshot publisher
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-
-      - name: Download built preview
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: preview-screenshot
-          path: dist
-
-      - name: Refresh README screenshot
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          SOURCE_COMMIT: ${{ needs.plan.outputs.commit }}
-          SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
-          BUILD_VERSION: ${{ needs.plan.outputs.version }}
-        run: python tools/publish_screenshot.py preview
-
-      - name: Trigger Wisc-web rebuild
-        env:
-          VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
-        run: |
-          if [[ -n "$VERCEL_DEPLOY_HOOK_URL" ]]; then
-            curl -fsSL -X POST "$VERCEL_DEPLOY_HOOK_URL"
-          fi
 
   release:
     if: >-
@@ -431,6 +379,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
         run: python tools/publish_screenshot.py release --tag "$RELEASE_TAG"
+
+      - name: Publish HD screenshots for the website and README
+        if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !contains(needs.plan.outputs.version, '-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ needs.plan.outputs.commit }}
+          SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
+          BUILD_VERSION: ${{ needs.plan.outputs.version }}
+        run: python tools/publish_screenshot.py preview
 
       - name: Archive published notes and reset consumed fragments
         env:

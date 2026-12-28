@@ -26,7 +26,7 @@ _DROP_COVERS = {
          (4, "the-garden-awakens"), (5, "spring-to-life"),
          (6, "chase-the-skies"), (9, "the-copper-age"), (11, "mounts-of-mayhem")),
 }
-_YEAR_COVERS = {1: "tiny-takeover", 2: "chaos-cubed", 3: "wilderness-bound"}
+_YEAR_COVERS = {1: "tiny-takeover", 2: "chaos-cubed", 3: "wilderness-bound", 4: "deep-freeze"}
 _RELEASE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?(?:-(?:pre|rc)\d+)?")
 _LOADER_VERSION = re.compile(r"(?<![\d.])((?:1|26)\.\d+(?:\.\d+)?(?:-(?:pre|rc)\d+)?)(?![\d.])")
 

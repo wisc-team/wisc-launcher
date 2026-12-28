@@ -19,7 +19,7 @@ navigation.
   Versions view supports search, release filters, and pagination. Install uses
   the latest stable release by default, falling back to a prerelease when no
   stable release exists; a specific version can be selected in Versions.
-- CurseForge uses the key included in official builds when available. Personal
+- CurseForge requires a personal API key. Personal
   keys can be managed in **Settings → Launcher → CurseForge API key**. Local
   CurseForge exports also need API access to resolve files referenced by their
   manifest.

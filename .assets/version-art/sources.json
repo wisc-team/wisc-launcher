@@ -128,6 +128,23 @@
       1440
     ]
   },
+  "deep-freeze": {
+    "title": "Deep Freeze",
+    "source": "https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/software/wallpapers_deep_freeze_drop.zip",
+    "source_page": "https://www.minecraft.net/en-us/collectibles",
+    "source_sha256": "56a62d6a45da7df5d2c273550372db788fd10f92390ea4f7b2f118ae22fe6913",
+    "archive_member": "Minecraft_DeepFreeze_NetWallpaper_2560x1440.png",
+    "source_size": [
+      2560,
+      1440
+    ],
+    "text_free": true,
+    "attribution": "Mojang/Microsoft; official wallpaper bundle",
+    "size": [
+      2560,
+      1440
+    ]
+  },
   "java-edition": {
     "title": "Java Edition (shared cover for legacy/unknown versions)",
     "source": "https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/software/wallpapers_minecraft_pc_bundle.zip",

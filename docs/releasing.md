@@ -11,27 +11,20 @@ Minecraft still requires a suitable Java runtime.
 | Trigger | Result |
 | --- | --- |
 | Push to `main` with a new version in `VERSION` | Build packages, refresh the README screenshot, automatically create the version tag, and publish downloads and an illustrated release note. |
-| Push to `main` without changing a released version | Build preview downloads and refresh the README screenshot; keep the published release as it is. |
-| Push to `master`, or open/update a pull request | Build a Windows x64 ZIP, installer, and screenshot; upload them to the workflow run. |
+| Push to `main` without changing a released version | Check the release plan and keep the current release and previews. |
+| Push to `master`, or open/update a pull request | Check the release plan. |
 | Run the workflow manually | Build downloads and a screenshot using the supplied preview version. |
 | Use a prerelease version such as `2.2.0-beta.1` in `VERSION` | Automatically publish a GitHub prerelease on the next push to `main`. |
 | Push a tag such as `v2.2.0` manually | Build and publish that tagged version; manual tags are also supported. |
 
-The workflow is [release.yml](../.github/workflows/release.yml). Its release and preview jobs
-use GitHub's built-in token with `contents: write` for publication and screenshot updates.
+The workflow is [release.yml](../.github/workflows/release.yml). Its release job
+uses GitHub's built-in token with `contents: write` for publication and screenshot updates.
 
-## CurseForge key for official packages
+## Credentials and offline client
 
-In the GitHub repository, open **Settings → Secrets and variables → Actions**
-and add a repository secret named `CURSEFORGE_API_KEY` with the application key
-issued to Wisc. Confirm with CurseForge that Wisc's key can be distributed in
-public builds. The key is recoverable from the published packages.
-
-The workflow passes the secret as `WISC_BUILD_CURSEFORGE_API_KEY` to the Windows
-and Linux packaging steps on runs that publish a release. Those steps compile
-the value into the launcher from a temporary module under the ignored `build/`
-directory. Preview builds and releases built without the secret can use the
-personal key in **Settings → Launcher**.
+Public builds never embed a CurseForge key. Users can configure a personal key in **Settings → Launcher**.
+Each build runs `python tools/bundle_client.py` to download and verify the pinned client JARs.
+After updating the client matrix, use `python tools/bundle_client.py --refresh` to pin the published hashes.
 
 ## Publish a release
 
@@ -138,19 +131,13 @@ repository's normal review process.
 
 ## Automatic screenshots
 
-Every build runs [capture_screenshot.py](../tools/capture_screenshot.py) after
-packaging. It opens the real Flet launcher in headless Edge or Chrome at 1100×650,
-using a temporary offline `Player` account and sample Survival/Fabric profiles.
-It uses bundled artwork and skins, disables Discord presence and ambient motion,
-and waits for the home screen to render before saving the PNG. Local launcher
-accounts, settings, caches, and Minecraft installations are kept in a separate
-directory from this fixture. Capture failures fail the build, so a blank preview
-cannot replace the published image. The screenshot is included in the Actions
-build artifact; `SHA256SUMS.txt` covers the downloadable ZIP and installer.
+The Windows build captures Home, Library, Mods and Skins with the offscreen Qt launcher
+at 2200×1300 using isolated sample profiles, example mods and a bundled skin.
+Only a successful stable release on the default branch updates the public previews.
+The four PNGs are included in the Windows workflow artifact.
 
-After a successful push build on the repository's default branch (`main`),
 [publish_screenshot.py](../tools/publish_screenshot.py) updates the generated
-`launcher-preview` branch with the PNG and a `source.json` identifying the built
+`launcher-preview` branch with the PNGs and a `source.json` identifying the built
 commit and version. The README loads its image from that branch. The workflow
 creates the branch automatically on its first successful run; no personal token
 or manual branch setup is needed. The branch contains only preview files, and
@@ -174,10 +161,6 @@ To capture a preview locally after installing `requirements-build.txt`:
 ```powershell
 python tools/capture_screenshot.py --output docs/screenshots/wisc-home.png
 ```
-
-Edge or Chrome must be installed. Pass `--browser "C:\path\to\msedge.exe"` if
-auto-detection cannot find it. `docs/screenshots/wisc-home.png` remains a
-bundled preview for offline viewing; the online README uses the generated branch.
 
 ## Build locally on Windows
 

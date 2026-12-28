@@ -63,11 +63,12 @@ def card_artwork_thumbnail(path: str) -> QPixmap:
 @lru_cache(maxsize=8)
 def card_frosted_thumbnail(path: str) -> QPixmap:
     """Card-sized blurred artwork thumbnail for the caption."""
-    source = Path(path)
-    bundled = source.parent / "blurred" / source.name
-    if bundled.is_file():
-        return card_artwork_thumbnail(str(bundled))
-    return card_artwork_thumbnail(path)
+    source, needs_blur = _profile_soft_source(path)
+    if not needs_blur:
+        thumbnail = card_artwork_thumbnail(source)
+        if not thumbnail.isNull():
+            return thumbnail
+    return blur_pixmap(card_artwork_thumbnail(path))
 
 
 def asset_icon(path: Path, color: str | None = None) -> QIcon:
@@ -1894,8 +1895,6 @@ def compose_profile_surface(artwork_path: str, icon_path: str, w: int, h: int, s
         artwork = images.get(artwork_path, 480)
         frosted = images.get(frosted_path, 480, blur=needs_blur)
         icon = images.get(icon_path, 32)
-    if images is None and frosted is None and artwork is not None:
-        frosted = blur_pixmap(artwork, 18.0)
     if artwork is not None:
         draw_cover(p, artwork, bounds)
     caption = QRectF(bounds.left(), h - 60, bounds.width(), 59)

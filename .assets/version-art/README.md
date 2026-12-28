@@ -9,7 +9,8 @@ The Bats and Pots image uses the Contentful image CDN linked in Mojang's release
 Patch releases share the appropriate update/drop cover. Legacy versions and unrecognized release
 IDs share the official Java Edition cover, without claiming a separate illustration for every old update.
 
-The `blurred/` directory contains pre-blurred copies for fixed glass chrome and feature-page backgrounds.
+The `blurred/` directory speeds up profile card captions. Cards can also generate the blur from
+the original image. The window and glass surfaces generate their own blur using the appearance settings.
 
 | Java releases | Cover | Bundled dimensions | Official source |
 | --- | --- | --- | --- |
@@ -35,6 +36,7 @@ The `blurred/` directory contains pre-blurred copies for fixed glass chrome and 
 | 26.1.x | Tiny Takeover | 2560 x 1440 | [Download](https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/software/wallpapers_tiny_takeover_drop.zip) |
 | 26.2.x | Chaos Cubed | 2560 x 1440 | [Download](https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/software/wallpapers_chaos_cubed_drop.zip) |
 | 26.3.x | Wilderness Bound | 2560 x 1440 | [Download](https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/software/wallpapers_wilderness_bound_drop.zip) |
+| 26.4.x | Deep Freeze | 2560 x 1440 | [Download](https://www.minecraft.net/content/dam/minecraftnet/games/minecraft/software/wallpapers_deep_freeze_drop.zip) |
 
 `sources.json` records original dimensions and exact archive members for wallpaper bundles.
 
