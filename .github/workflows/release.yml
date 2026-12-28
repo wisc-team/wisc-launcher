@@ -388,7 +388,11 @@ jobs:
           SOURCE_COMMIT: ${{ needs.plan.outputs.commit }}
           SOURCE_BRANCH: ${{ github.event.repository.default_branch }}
           BUILD_VERSION: ${{ needs.plan.outputs.version }}
-        run: python tools/publish_screenshot.py preview
+        run: |
+          for tab in home library mods skins; do
+            test -s "dist/wisc-$tab.png"
+          done
+          python tools/publish_screenshot.py preview
 
       - name: Archive published notes and reset consumed fragments
         env:
