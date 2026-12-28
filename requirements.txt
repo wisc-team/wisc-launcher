@@ -1,7 +1,11 @@
-PyQt6>=6.11,<7
+PyQt6>=6.11,<7 ; sys_platform != "darwin"
+# Keep Mac source runs on the same Monterey-compatible Qt pair as the app.
+PyQt6==6.8.1 ; sys_platform == "darwin"
+PyQt6-Qt6==6.8.2 ; sys_platform == "darwin"
 minecraft-launcher-lib
 pillow
 requests
+certifi
 tomli>=2; python_version < '3.11'
 keyring>=25
 pypresence>=4.6.2,<5

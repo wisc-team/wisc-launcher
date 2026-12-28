@@ -122,6 +122,46 @@ def default_arch() -> str:
     return "arm64" if machine in ("arm64", "aarch64") else "x64"
 
 
+def verify_macos_runtime(app_bundle: Path, machine: str) -> None:
+    """Reject newer deployment targets even if this runner can launch them."""
+    from macholib import mach_o
+    from macholib.MachO import MachO
+    from macholib.SymbolTable import SymbolTable
+    from macholib.util import iter_platform_files
+
+    major, minor = map(int, MIN_MACOS_VERSION.split("."))
+    limit = (major << 16) | (minor << 8)
+    required = {"Wisc", "updater", "QtCore.abi3.so", "QtCore", "QtGui", "QtWidgets", "libqcocoa.dylib"}
+    count = 0
+    for path in iter_platform_files(str(app_bundle / "Contents")):
+        binary = MachO(path, allow_unknown_load_commands=True)
+        header = next((h for h in binary.headers
+                       if mach_o.CPU_TYPE_NAMES.get(h.header.cputype, "").lower() == machine), None)
+        name = Path(path).name
+        if header is None:
+            raise RuntimeError(f"{name} has no {machine} slice.")
+        target = None
+        for command, data, _ in header.commands:
+            if command.cmd == mach_o.LC_BUILD_VERSION and data.platform == mach_o.PLATFORM_MACOS:
+                target = data.minos
+            elif command.cmd == mach_o.LC_VERSION_MIN_MACOSX:
+                target = data.version
+        if target is None:
+            raise RuntimeError(f"{name} has no macOS deployment target.")
+        if target > limit:
+            version = f"{target >> 16}.{(target >> 8) & 255}.{target & 255}"
+            raise RuntimeError(f"{name} needs macOS {version}, above the declared {MIN_MACOS_VERSION}.")
+        if name == "QtCore.abi3.so":
+            for symbol, imported in SymbolTable(binary, header).undefsyms:
+                if b"__libcpp_verbose_abort" in imported and not symbol.n_desc & mach_o.N_WEAK_REF:
+                    raise RuntimeError(f"{name} needs a newer libc++ than macOS {MIN_MACOS_VERSION} provides.")
+        required.discard(name)
+        count += 1
+    if required:
+        raise RuntimeError(f"Missing native app components: {', '.join(sorted(required))}")
+    print(f"Verified {count} {machine} deployment targets for macOS {MIN_MACOS_VERSION}.", flush=True)
+
+
 def adhoc_codesign(app_bundle: Path) -> None:
     """Sign the added updater and reseal the bundle after modifying its resources."""
     codesign = shutil.which("codesign")
@@ -359,6 +399,7 @@ def verify_packages(archive: Path, dmg: Path | None, version: str, work_dir: Pat
         print(f"Verifying update archive {archive.name}.", flush=True)
         extract_macos_app_bundle(archive, staged, version, Event())
         app_bundle = staged / f"{APP_NAME}.app"
+        smoke_test_bundle(app_bundle, work_dir)
         if dmg is not None:
             print(f"Verifying installation from {dmg.name}.", flush=True)
             hdiutil = shutil.which("hdiutil")
@@ -376,7 +417,7 @@ def verify_packages(archive: Path, dmg: Path | None, version: str, work_dir: Pat
             finally:
                 detach_dmg(hdiutil, device)
             verify_macos_app_bundle(app_bundle, version)
-        smoke_test_bundle(app_bundle, work_dir)
+            smoke_test_bundle(app_bundle, work_dir)
 
 
 def build(version: str, *, arch: str | None = None, portable_only: bool = False, skip_codesign: bool = False) -> list[Path]:
@@ -449,6 +490,7 @@ def build(version: str, *, arch: str | None = None, portable_only: bool = False,
     os.chmod(updater_dst, 0o755)
 
     patch_info_plist(app_bundle / "Contents" / "Info.plist", version, numeric_version)
+    verify_macos_runtime(app_bundle, expected_machine)
 
     from wisc.services.update_blocks import write_blockmap
 

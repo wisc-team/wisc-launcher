@@ -321,10 +321,10 @@ class UpdateController(QObject):
             self._check_token = None
             if self._closed:
                 return
-            msg = str(error) if manual else "Update check unavailable. You can try again manually."
+            msg = str(error) if isinstance(error, updates.UpdateError) else "Update check failed. Try again later."
             self._set_state("idle", msg)
             if manual:
-                self.notify(str(error), "warning", "Could not check for updates")
+                self.notify(msg, "warning", "Could not check for updates")
             elif (
                 fresh
                 and self._startup_retry_index < len(self._STARTUP_RETRY_DELAYS_MS)

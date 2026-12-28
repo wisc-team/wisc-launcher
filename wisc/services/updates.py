@@ -7,6 +7,7 @@ mock runs never download executables or modify an application installation.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import hashlib
 import json
 import math
@@ -15,14 +16,15 @@ from pathlib import Path, PurePosixPath
 import platform
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import threading
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 import uuid
 import zipfile
 
@@ -478,6 +480,16 @@ def trusted_url(value: str, *, api: bool = False) -> str:
     return value
 
 
+@lru_cache(maxsize=1)
+def _update_tls_context() -> ssl.SSLContext:
+    """Use bundled public roots alongside local roots, including on asset redirects."""
+    import certifi
+
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.load_default_certs()
+    return context
+
+
 class _ReleaseRedirect(HTTPRedirectHandler):
     def __init__(self, *, api: bool):
         self.api = api
@@ -778,7 +790,15 @@ class UpdateService:
             headers["If-None-Match"] = etag
         if extra_headers:
             headers.update(extra_headers)
-        response = build_opener(_ReleaseRedirect(api=api)).open(Request(url, headers=headers), timeout=10)
+        opener = build_opener(_ReleaseRedirect(api=api), HTTPSHandler(context=_update_tls_context()))
+        try:
+            response = opener.open(Request(url, headers=headers), timeout=10)
+        except URLError as error:
+            if isinstance(error.reason, ssl.SSLCertVerificationError):
+                raise UpdateError(
+                    "Could not verify GitHub’s certificate. Check your system clock and network, then retry."
+                ) from None
+            raise
         trusted_url(response.geturl(), api=api)
         return response
 

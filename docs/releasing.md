@@ -83,15 +83,21 @@ downloads to Actions without creating a release.
 ## Verify macOS packages
 
 In **Actions → Build and release desktop packages**, choose the `macos` platform
-for a preview build on the Intel and Apple Silicon runners. Both jobs verify the
-update archive, copy Wisc from the finished DMG, and require the native Home
-window to appear after macOS opens the app. Download `macos-x64` for Intel or
+for a preview build on the Intel and Apple Silicon runners. Both jobs require
+the native Home window to open from the extracted update archive and again
+after copying Wisc from the finished DMG. Download `macos-x64` for Intel or
 `macos-arm64` for Apple Silicon from the completed run.
 
 Build locally from a macOS desktop session with the release dependencies and Go
 installed. Run `python tools/build_macos.py` to build and check the native
 packages for that Mac. With `--portable-only`, the launch check opens the app
 from the extracted update archive.
+
+The Mac package targets macOS 12.0. Keep PyQt6 and its Qt runtime pinned
+together in `requirements.txt`. The build checks native CPU slices, deployment
+targets and the QtCore binding's libc++ import before signing. When changing
+the pins, also try the installed app on the oldest supported OS. A launch
+on a newer runner alone cannot verify that boundary.
 
 Macs with Wisc 3.4.5 or earlier need to install the new signed bundle from the
 DMG once. Later updates verify the app bundle signature in place of the old
