@@ -237,7 +237,7 @@ jobs:
           - arch: x64
             runner: macos-15-intel
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     needs: plan
