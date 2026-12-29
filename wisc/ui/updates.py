@@ -6,14 +6,14 @@ import time
 from typing import Callable
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import QObject, QUrl, QTimer, pyqtSignal
-from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import QHBoxLayout, QLabel, QWidget
+from PyQt6.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QColor, QDesktopServices, QPainter, QPainterPath, QPen
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from wisc.core.storage import load_settings
 from wisc.services import updates
 from wisc.ui import theme as theme
-from wisc.ui.components import GlassButton, text_label
+from wisc.ui.components import GlassButton, GlassPanel, text_label
 from wisc.ui.content import ContentMarkdown
 from wisc.ui.dialogs import LauncherDialog
 from wisc.ui.icons import bind_button_icon, ui_pixmap
@@ -268,7 +268,7 @@ class UpdateController(QObject):
                     "info",
                     "Launcher update",
                 )
-            QTimer.singleShot(0, self.ready_to_restart.emit)
+                QTimer.singleShot(0, self.ready_to_restart.emit)
             return
         settings = load_settings()
         if settings.get("check_updates_automatically", True) and self.phase == "idle":
