@@ -34,6 +34,8 @@ _MARKERS = (
     "glfw",
     "glx",
     "opengl",
+    "inputconstants.iskeydown",
+    "keymapping.setall",
     "mixin",
     "symbol lookup",
     "lzma",
@@ -50,6 +52,15 @@ class CrashRule:
 
 
 _RULES: tuple[CrashRule, ...] = (
+    CrashRule(
+        category="controls",
+        patterns=(
+            r"indexoutofboundsexception[\s\S]{0,1200}?inputconstants\.iskeydown\("
+            r"[\s\S]{0,250}?keymapping\.setall\(",
+        ),
+        summary="Minecraft tried to read an invalid key binding while returning to the game.",
+        action="If you use Wisc Client, update it and relaunch. Otherwise check your key bindings in Controls.",
+    ),
     CrashRule(
         category="installation",
         patterns=(
@@ -109,10 +120,9 @@ _RULES: tuple[CrashRule, ...] = (
             r"pixel format not accelerated",
             r"failed to create window",
             r"glfw error",
-            r"opengl",
-            r"org\.lwjgl",
-            r"wgpu",
-            r"vulkan",
+            r"(?:opengl|vulkan|wgpu) (?:error|failure|initialization failed|is not supported)",
+            r"(?:failed to|could not|unable to|does not support|unsupported) [^\n]{0,80}?\b(?:opengl|vulkan|wgpu)\b",
+            r"org\.lwjgl\.lwjglexception",
         ),
         summary="The graphics driver or OpenGL/GLX window system could not initialize Minecraft's window.",
         action="Update your GPU drivers, close overlays, and on Linux ensure native OpenGL/Mesa drivers are available.",
@@ -256,18 +266,7 @@ def analyze_crash(
     mc_path = Path(minecraft_dir) if minecraft_dir else game_path
 
     sources: list[tuple[str, str]] = []
-    newest_report = _newest_crash_report(game_path)
-    if newest_report is not None:
-        text = _read_tail(newest_report)
-        if text:
-            sources.append((str(newest_report), text))
-
-    latest_log = game_path / "logs" / "latest.log"
-    if latest_log.is_file():
-        text = _read_tail(latest_log)
-        if text:
-            sources.append((str(latest_log), text))
-
+    # A previous crash report can outlive many sessions. Prefer this run's output.
     if session_log_path:
         sess_path = Path(session_log_path)
         if sess_path.is_file():
@@ -280,27 +279,31 @@ def analyze_crash(
         if tail_text.strip():
             sources.append(("live-output", tail_text))
 
-    wisc_log = mc_path / "logs" / "wisc.log"
-    if wisc_log.is_file():
+    for path in (_newest_crash_report(game_path), game_path / "logs" / "latest.log"):
+        if path is None:
+            continue
+        text = _read_tail(path)
+        if text:
+            sources.append((str(path), text))
+
+    if not sources:
+        wisc_log = mc_path / "logs" / "wisc.log"
         text = _read_tail(wisc_log)
         if text:
             sources.append((str(wisc_log), text))
 
-    combined = "\n".join(chunk for _, chunk in sources)
-    lowered = combined.lower()
-    primary_source = sources[0][0] if sources else ""
-
-    for rule in _RULES:
-        for pattern in rule.patterns:
-            if re.search(pattern, lowered):
+    for source, text in sources:
+        lowered = text.lower()
+        for rule in _RULES:
+            if any(re.search(pattern, lowered) for pattern in rule.patterns):
                 return CrashDiagnosis(
                     category=rule.category,
                     summary=rule.summary,
                     action=rule.action,
                     return_code=return_code,
-                    source=primary_source,
-                    implicated_mods=_extract_implicated_mods(combined),
-                    evidence_tail=_extract_evidence_tail(combined, sensitive_values),
+                    source=source,
+                    implicated_mods=_extract_implicated_mods(text) if rule.category == "mods" else (),
+                    evidence_tail=_extract_evidence_tail(text, sensitive_values),
                 )
 
     return CrashDiagnosis(
@@ -312,9 +315,8 @@ def analyze_crash(
         ),
         action="Export a Diagnostic Bundle from the Logs window to inspect the full logs and crash report.",
         return_code=return_code,
-        source=primary_source,
-        implicated_mods=_extract_implicated_mods(combined),
-        evidence_tail=_extract_evidence_tail(combined, sensitive_values),
+        source=sources[0][0] if sources else "",
+        evidence_tail=_extract_evidence_tail(sources[0][1], sensitive_values) if sources else "",
     )
 
 
